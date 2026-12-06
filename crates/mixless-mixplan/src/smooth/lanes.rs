@@ -70,7 +70,8 @@ pub(super) fn shape(
         // spread across 8 bars created a long bass hole; exchange within one beat.
         // Smooth both sides independently, so the actual exchange is centered
         // at unity-power even when its phrase is away from n/2.
-        lanes.xfader.nodes = (0..=n as usize * 64)
+        let count = n as usize * 64 + 1;
+        lanes.xfader.nodes = (0..count)
             .map(|j| {
                 let u = j as f32 / 64.;
                 let value = if u <= middle {
@@ -87,8 +88,16 @@ pub(super) fn shape(
         lanes.eq_b.low.nodes.clear();
         lanes.eq_a.high.nodes.clear();
         lanes.eq_b.high.nodes.clear();
-        for j in 0..=n as usize * 64 {
-            let u = j as f32 / 64.;
+        lanes.eq_a.low.nodes.reserve(count);
+        lanes.eq_b.low.nodes.reserve(count);
+        lanes.eq_a.high.nodes.reserve(count);
+        lanes.eq_b.high.nodes.reserve(count);
+        let half_middle = middle * 0.5;
+        let high_span = n - half_middle;
+        let handoff_start = middle - width;
+        let two_width = 2. * width;
+        for j in 0..count {
+            let (u, xf) = lanes.xfader.nodes[j];
             // Introduce the incoming hats gently before exchanging the bass.
             // A's initial tone and B's final tone stay neutral.
             lanes
@@ -100,11 +109,13 @@ pub(super) fn shape(
                 .eq_a
                 .high
                 .nodes
-                .push((u, -3. * ease((u - middle * 0.5) / (n - middle * 0.5))));
-            let x = (lanes.xfader.sample(u) + 1.) * std::f32::consts::FRAC_PI_4;
-            let handoff = ease((u - (middle - width)) / (2. * width)) * std::f32::consts::FRAC_PI_2;
-            let low_a = handoff.cos().max(0.);
-            let low_b = handoff.sin().max(0.);
+                .push((u, -3. * ease((u - half_middle) / high_span)));
+            let x = (xf + 1.) * std::f32::consts::FRAC_PI_4;
+            let handoff = ease((u - handoff_start) / two_width) * std::f32::consts::FRAC_PI_2;
+            let (low_b_sin, low_a_cos) = handoff.sin_cos();
+            let low_a = low_a_cos.max(0.);
+            let low_b = low_b_sin.max(0.);
+            let (x_sin, x_cos) = x.sin_cos();
             let to_db = |gain: f32| {
                 if gain < 0.00002 {
                     KILL
@@ -116,12 +127,12 @@ pub(super) fn shape(
                 .eq_a
                 .low
                 .nodes
-                .push((u, to_db(low_a / x.cos().max(0.001)).clamp(KILL, 6.)));
+                .push((u, to_db(low_a / x_cos.max(0.001)).clamp(KILL, 6.)));
             lanes
                 .eq_b
                 .low
                 .nodes
-                .push((u, to_db(low_b / x.sin().max(0.001)).clamp(KILL, 6.)));
+                .push((u, to_db(low_b / x_sin.max(0.001)).clamp(KILL, 6.)));
         }
         // Do not overlap two midrange foregrounds. Mild ducking only on the
         // secondary instrumental layer, never repeated modulation of a vocal.

@@ -16,6 +16,7 @@ thread_local! { static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None
 
 pub(crate) struct Scope<'a> {
     previous: Option<Cache>,
+    reused: bool,
     // Restoring thread-local state must happen on the thread that entered it.
     borrowed: PhantomData<(&'a TrackAnalysis, Rc<()>)>,
 }
@@ -29,15 +30,30 @@ impl<'a> Scope<'a> {
         b: &'a TrackAnalysis,
         shared: Arc<Shared<Option<VocalPattern>>>,
     ) -> Self {
+        let already = CACHE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|cur| cur.matches(a, b, &shared))
+        });
+        if already {
+            return Self {
+                previous: None,
+                reused: true,
+                borrowed: PhantomData,
+            };
+        }
         Self {
             previous: CACHE.with(|c| c.replace(Some(Cache::new(a, b, shared)))),
+            reused: false,
             borrowed: PhantomData,
         }
     }
 }
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        CACHE.with(|c| c.replace(self.previous.take()));
+        if !self.reused {
+            CACHE.with(|c| c.replace(self.previous.take()));
+        }
     }
 }
 

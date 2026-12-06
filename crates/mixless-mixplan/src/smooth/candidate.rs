@@ -141,7 +141,8 @@ pub(super) fn direct(
     let end = ga.sec(out);
     // A locally repeated vocal motif may be layered rhythmically. Repetition
     // evidence must cover the window; short notes alone do not suffice.
-    let chop_a = crate::vocals::chops(a, start, end);
+    let mut chop_a_cell = None;
+    let mut chop_a_fn = || *chop_a_cell.get_or_insert_with(|| crate::vocals::chops(a, start, end));
     // A short phrase need not fit the entire tempo migration. Keep A's
     // sounding clock and carry B's offset into the next pair instead of
     // rejecting a safe overlap until the outro. 1.875 is the maximum slope
@@ -221,85 +222,83 @@ pub(super) fn direct(
     } else {
         bin + (end - start) / ctx.offset_a.rate * ctx.offset_b.rate
     };
-    let (key, shift, key_reliable) = crate::score::overlap_key_match(
-        a,
-        b,
-        (start, end),
-        (bin, incoming_end.min(b.duration_sec)),
-        ctx.offset_a.pitch_semitones,
-        ctx.offset_b.pitch_semitones,
-    )
-    .unwrap_or_else(|| {
-        window_key_match(
-            a,
-            b,
-            end,
-            bin,
-            ctx.offset_a.pitch_semitones,
-            ctx.offset_b.pitch_semitones,
-        )
-    });
-    let measured = (options.harmonic_key_shift && !key_reliable && blend)
-        .then(|| {
-            crate::score::measured_shift(
-                a,
-                b,
-                (start, end),
-                (bin, incoming_end.min(b.duration_sec)),
-                ctx.offset_a.pitch_semitones,
-                ctx.offset_b.pitch_semitones,
-            )
-        })
-        .flatten();
-    let key_shift = if options.harmonic_key_shift && key_reliable && key > 0. {
-        shift
-    } else {
-        measured.unwrap_or(0.)
-    };
-    // The overlap holds B at one speed. Where that speed is itself the
-    // transposition the keys need, B plays with key lock off instead of
-    // being stretched and shifted.
-    let unlocked = (options.harmonic_key_shift && hold)
-        .then(|| {
-            let bpm = ga.bpm(start_beat) * ctx.offset_a.rate;
-            let rates: Vec<f32> = (0..=4)
-                .map(|i| bpm * factor / gb.bpm(input + n * ga.meter() * factor * i as f32 / 4.))
-                .collect();
-            crate::varispeed::fit(
-                a,
-                b,
-                (start, end),
-                (bin, incoming_end.min(b.duration_sec)),
-                ctx.offset_a.pitch_semitones,
-                ctx.offset_b.pitch_semitones,
-                &rates,
-                (key, shift, key_reliable),
-            )
-        })
-        .flatten();
-    let harmonic =
-        unlocked.is_some() || key_reliable && ((shift == 0. && key >= 0.85) || key_shift != 0.);
-    // From here both name what is heard: the sounding shift and its match.
-    let (key, key_shift) = match unlocked {
-        Some(pitch) => (0.5 / pitch.abs().round().max(1.), pitch),
-        None => (key, key_shift),
-    };
-    if carry && !harmonic {
-        return miss!();
-    }
-    let tonality = crate::score::tonality(
-        harmonic,
-        key_reliable,
-        crate::score::overlap_dissonance(
+    let resolve_tonal = || {
+        let (key, shift, key_reliable) = crate::score::overlap_key_match(
             a,
             b,
             (start, end),
             (bin, incoming_end.min(b.duration_sec)),
             ctx.offset_a.pitch_semitones,
-            ctx.offset_b.pitch_semitones + key_shift,
-        ),
-    );
-    let recovery = crate::recovery::contains(a, start, end);
+            ctx.offset_b.pitch_semitones,
+        )
+        .unwrap_or_else(|| {
+            window_key_match(
+                a,
+                b,
+                end,
+                bin,
+                ctx.offset_a.pitch_semitones,
+                ctx.offset_b.pitch_semitones,
+            )
+        });
+        let measured = (options.harmonic_key_shift && !key_reliable && blend)
+            .then(|| {
+                crate::score::measured_shift(
+                    a,
+                    b,
+                    (start, end),
+                    (bin, incoming_end.min(b.duration_sec)),
+                    ctx.offset_a.pitch_semitones,
+                    ctx.offset_b.pitch_semitones,
+                )
+            })
+            .flatten();
+        let key_shift = if options.harmonic_key_shift && key_reliable && key > 0. {
+            shift
+        } else {
+            measured.unwrap_or(0.)
+        };
+        // The overlap holds B at one speed. Where that speed is itself the
+        // transposition the keys need, B plays with key lock off instead of
+        // being stretched and shifted.
+        let unlocked = (options.harmonic_key_shift && hold)
+            .then(|| {
+                let bpm = ga.bpm(start_beat) * ctx.offset_a.rate;
+                let rates: Vec<f32> = (0..=4)
+                    .map(|i| bpm * factor / gb.bpm(input + n * ga.meter() * factor * i as f32 / 4.))
+                    .collect();
+                crate::varispeed::fit(
+                    a,
+                    b,
+                    (start, end),
+                    (bin, incoming_end.min(b.duration_sec)),
+                    ctx.offset_a.pitch_semitones,
+                    ctx.offset_b.pitch_semitones,
+                    &rates,
+                    (key, shift, key_reliable),
+                )
+            })
+            .flatten();
+        let harmonic =
+            unlocked.is_some() || key_reliable && ((shift == 0. && key >= 0.85) || key_shift != 0.);
+        // From here both name what is heard: the sounding shift and its match.
+        let (key, key_shift) = match unlocked {
+            Some(pitch) => (0.5 / pitch.abs().round().max(1.), pitch),
+            None => (key, key_shift),
+        };
+        (key, key_shift, key_reliable, unlocked, harmonic)
+    };
+    let mut cached_tonal = None;
+    if carry {
+        let tonal = resolve_tonal();
+        if !tonal.4 {
+            return miss!();
+        }
+        cached_tonal = Some(tonal);
+    }
+    let mut recovery_cell = None;
+    let mut recovery_fn =
+        || *recovery_cell.get_or_insert_with(|| crate::recovery::contains(a, start, end));
     if (!part_candidate
         && (!detailed || (!blend && !loop_roll))
         && !crate::vocals::safe_exit(a, end))
@@ -353,8 +352,8 @@ pub(super) fn direct(
     if !blend
         && !loop_roll
         && !explicit_out
-        && !chop_a
         && !part_candidate
+        && !chop_a_fn()
         && !crate::continuity::voice_released(a, end)
     {
         return miss!();
@@ -396,7 +395,7 @@ pub(super) fn direct(
     // Compare against the track's usual level, not its average: a long quiet
     // intro would drag an average down far enough to legalise ending the mix
     // inside the outgoing track's own fade.
-    let floor = {
+    let floor = crate::memo::bar_floor(a, |a| {
         let mut levels: Vec<f32> = a
             .bars
             .iter()
@@ -408,7 +407,7 @@ pub(super) fn direct(
             .get((levels.len().saturating_sub(1)) * 4 / 5)
             .copied()
             .map_or(0., |usual| usual * 0.05)
-    };
+    });
     if feature(b, bin + 0.001).is_some_and(|bar| bar.rms <= 0.001)
         || feature(a, end - 0.001).is_some_and(|bar| bar.rms <= 0.001)
         || (end < a.duration_sec - 0.5
@@ -434,6 +433,8 @@ pub(super) fn direct(
     if !covers_user_range(start, end, ctx.cues_out, a.sample_rate) {
         return miss!();
     }
+    let (key, key_shift, key_reliable, unlocked, harmonic) =
+        cached_tonal.unwrap_or_else(resolve_tonal);
     let timing::Timing {
         mut lanes,
         clock,
@@ -521,8 +522,9 @@ pub(super) fn direct(
     // Exiting onto the downbeat that resolves A's build throws the tension
     // away unless B's own drop lands exactly where A leaves (a build-up
     // swap). A short suspension at a peak end still owes its next downbeat.
+    let suspension = !explicit_out && mixless_protocol::drop_suspension(a, end).is_some();
     let leaving_into_drop = !explicit_out
-        && (mixless_protocol::drop_suspension(a, end).is_some()
+        && (suspension
             || crate::drops::next_peak_start(a, end).is_some_and(|p| (p - end).abs() < 0.08)
             || a.sections.iter().any(|s| {
                 s.label == mixless_protocol::SectionLabel::BuildUp
@@ -531,7 +533,7 @@ pub(super) fn direct(
             }));
     if leaving_into_drop {
         let lands = if blend || loop_roll { b_end } else { bin };
-        if mixless_protocol::drop_suspension(a, end).is_some()
+        if suspension
             || !(crate::drops::peaks(b).iter().any(|p| (p.0 - lands).abs() < 0.08)
                 // A single, continuous peak has no surrounding sections for
                 // peak_ranges to merge, but can still receive a build-up swap.
@@ -570,11 +572,6 @@ pub(super) fn direct(
     // is the part that must be vocal-safe unless stems strip it anyway.
     let loop_bars = if n >= 8. { 2. } else { 1. };
     let loop_end = ga.sec(start_beat + loop_bars * ga.meter());
-    let loop_vocal_safe = a
-        .bars
-        .iter()
-        .filter(|bar| bar.start_sec < loop_end - 0.01 && bar.end_sec > start + 0.01)
-        .all(|bar| crate::vocals::risk(bar) < 0.5);
     let loop_out = blend
         && (n == 4. || n == 8.)
         && options.strategy.is_none_or(|s| s == S::LoopOut)
@@ -586,7 +583,11 @@ pub(super) fn direct(
         // loop must not reveal an empty incoming low end.
         && feature(b, source_b.sample(n / 2.) + 0.01)
             .is_some_and(|f| f.kick_salience >= 0.35)
-        && (loop_vocal_safe || stem_pair)
+        && (stem_pair
+            || a.bars
+                .iter()
+                .filter(|bar| bar.start_sec < loop_end - 0.01 && bar.end_sec > start + 0.01)
+                .all(|bar| crate::vocals::risk(bar) < 0.5))
         && (crate::drops::peaks(b)
             .iter()
             .any(|p| (p.0 - b_end).abs() < 0.08)
@@ -606,26 +607,25 @@ pub(super) fn direct(
             length_src_frames: ((loop_end - start) * a.sample_rate as f32).round().max(1.) as u64,
         });
     }
-    let layer_peak = blend
-        && n >= 8.
-        && a.sections.iter().any(|s| {
-            matches!(
-                s.label,
-                mixless_protocol::SectionLabel::Drop | mixless_protocol::SectionLabel::Chorus
-            ) && start < s.end_sec - 0.05
-                && end > s.end_sec + 0.05
-        });
-    let quiet_layer = layer_peak
-        && (average_rms(b, bin, b_end).unwrap_or(0.)
-            < average_rms(a, start, end).unwrap_or(1.) * 0.6
-            || feature(b, bin + 0.01).is_some_and(|f| f.kick_salience < 0.35));
     let filtered = blend
         && !stem_pair
         && !carry
         && !loop_out
-        && (!harmonic || quiet_layer)
         && n >= 4.
         && options.strategy.is_none()
+        && (!harmonic
+            || (n >= 8.
+                && a.sections.iter().any(|s| {
+                    matches!(
+                        s.label,
+                        mixless_protocol::SectionLabel::Drop
+                            | mixless_protocol::SectionLabel::Chorus
+                    ) && start < s.end_sec - 0.05
+                        && end > s.end_sec + 0.05
+                })
+                && (average_rms(b, bin, b_end).unwrap_or(0.)
+                    < average_rms(a, start, end).unwrap_or(1.) * 0.6
+                    || feature(b, bin + 0.01).is_some_and(|f| f.kick_salience < 0.35))))
         && (crate::filtered::eligible(b, bin, b_end)
             || (n >= 8. && crate::filtered::layerable(b, bin, b_end)));
     // A filtered blend that runs for many phrases layers two full tracks; it
@@ -653,7 +653,8 @@ pub(super) fn direct(
     // Do not let a long intro blend consume the start of an incoming vocal hook
     // merely because the outgoing side is instrumental. End it on a phrase.
     let end_phrase = boundary_quality(b, b_end).max(
-        if recovery && feature(b, b_end - 0.01).is_some_and(|f| crate::vocals::risk(f) < 0.35) {
+        if feature(b, b_end - 0.01).is_some_and(|f| crate::vocals::risk(f) < 0.35) && recovery_fn()
+        {
             0.65 // leave the remaining instrumental phrase playing on B
         } else {
             0.
@@ -664,10 +665,12 @@ pub(super) fn direct(
         && !b.phrase_boundaries.is_empty()
         && !explicit_in
         && end_phrase < 0.5
-        && !(recovery && feature(b, b_end - 0.01).is_some_and(|f| crate::vocals::risk(f) < 0.35))
+        && !(feature(b, b_end - 0.01).is_some_and(|f| crate::vocals::risk(f) < 0.35)
+            && recovery_fn())
     {
         return miss!();
     }
+    let chop_a = chop_a_fn();
     let chop_b = crate::vocals::chops(b, bin, b_end);
     let mut clash = 0.;
     let mut vocal_a = 0.;
@@ -838,7 +841,7 @@ pub(super) fn direct(
         && !loop_roll
         && !boundary_only
         && n == 1.
-        && recovery
+        && recovery_fn()
         && !a.moments.is_empty()
         && (0..32).all(|i| {
             let sec = start + (end - start) * (i as f32 + 0.5) / 32.;
@@ -1385,11 +1388,28 @@ pub(super) fn direct(
             summary.strategy = S::VocalRide;
         }
     }
+    let mut composed_metrics = None;
     if composed {
-        composed = crate::composition::arrange(&mut plan, ctx, tonality, |bars| {
+        let tonality = crate::score::tonality(
+            harmonic,
+            key_reliable,
+            (!harmonic && !key_reliable)
+                .then(|| {
+                    crate::score::overlap_dissonance(
+                        a,
+                        b,
+                        (start, end),
+                        (bin, incoming_end.min(b.duration_sec)),
+                        ctx.offset_a.pitch_semitones,
+                        ctx.offset_b.pitch_semitones + key_shift,
+                    )
+                })
+                .flatten(),
+        );
+        composed_metrics = crate::composition::arrange(&mut plan, ctx, tonality, |bars| {
             ranking::blend_duration_reward(bars, key, rank_clash) / 1.4
-        })
-        .is_some();
+        });
+        composed = composed_metrics.is_some();
         if !composed {
             // A failed fit leaves the original lanes intact. Restore their
             // normal level checks before evaluating a legacy arrangement.
@@ -1532,14 +1552,20 @@ pub(super) fn direct(
     if composition_candidate && !composed && crate::level::worst_dip(&plan, a, b) > 9. {
         return miss!();
     }
-    if !crate::foreground::preserved(&plan, ctx) {
+    if composed_metrics.is_none() && !crate::foreground::preserved(&plan, ctx) {
         return miss!();
     }
-    let uncertain = crate::foreground::uncertainty(&plan, ctx);
+    let uncertain = composed_metrics.map_or_else(
+        || crate::foreground::uncertainty(&plan, ctx),
+        |m| m.uncertainty,
+    );
     let arrival = if explicit_in {
         0.
     } else {
-        crate::experience::arrival_debt(&plan, b)
+        composed_metrics.map_or_else(
+            || crate::experience::arrival_debt(&plan, b),
+            |m| m.arrival_debt,
+        )
     };
     if let Some(summary) = &mut plan.summary {
         summary.score = (summary.score - uncertain - arrival).max(0.);
@@ -1553,7 +1579,9 @@ pub(super) fn direct(
         return miss!();
     }
     if !explicit_out {
-        let loss = crate::energy::loss_cost(&plan, a, b);
+        let loss = composed_metrics
+            .and_then(|m| m.loss_cost)
+            .unwrap_or_else(|| crate::energy::loss_cost(&plan, a, b));
         if let Some(summary) = &mut plan.summary {
             summary.score = (summary.score - loss).max(0.);
         }

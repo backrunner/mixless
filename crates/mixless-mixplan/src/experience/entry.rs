@@ -18,14 +18,21 @@ fn present(raw: [f32; 4], heard: [f32; 4], voice: bool, reference: f32) -> bool 
     content && (!voice || raw[0] <= total * 0.01 || heard[0] >= raw[0] * 0.5)
 }
 
-fn covered(p: &MixPlan, b: &TrackAnalysis, lo: f32, hi: f32, reference: f32) -> Option<bool> {
+fn covered(
+    sampler: &mut signal::Sampler<'_>,
+    p: &MixPlan,
+    b: &TrackAnalysis,
+    lo: f32,
+    hi: f32,
+    reference: f32,
+) -> Option<bool> {
     let n = p.summary.as_ref()?.length_bars as f32;
     let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
     let mut raw = [0.; 4];
     let mut heard = [0.; 4];
     let mut voice = false;
     for i in 0..16 {
-        let f = signal::sample(p, b, 1, lo + (hi - lo) * (i as f32 + 0.5) / 16.)?;
+        let f = sampler.sample_incoming(b, lo + (hi - lo) * (i as f32 + 0.5) / 16.)?;
         for s in 0..4 {
             raw[s] += f.raw[s] / 16.;
             heard[s] += f.heard[s] / (16. * trim);
@@ -38,20 +45,20 @@ fn covered(p: &MixPlan, b: &TrackAnalysis, lo: f32, hi: f32, reference: f32) -> 
 /// Start of the final established incoming passage, in source seconds. Missing
 /// source/stem evidence retains the conservative control-only interpretation.
 pub fn established_entry(p: &MixPlan, b: &TrackAnalysis) -> f32 {
-    let fallback = super::control_entry(p);
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     if n < 1. || p.incoming_source.nodes.is_empty() || p.lanes.loop_b.is_some() {
-        return fallback;
+        return super::control_entry(p);
     }
     let Some(reference) = signal::reference(b) else {
-        return fallback;
+        return super::control_entry(p);
     };
     let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
+    let mut sampler = signal::Sampler::new(p);
     let mut entry = p.t_in_b;
     for i in (0..(n * 16.) as usize).rev() {
         let u = (i as f32 + 0.5) / 16.;
-        let Some(f) = signal::sample(p, b, 1, u) else {
-            return fallback;
+        let Some(f) = sampler.sample_incoming(b, u) else {
+            return super::control_entry(p);
         };
         if !present(f.raw, f.heard.map(|v| v / trim), f.voice, reference) {
             entry = p.source_seconds_at(true, (i + 1) as f32 / 16.);
@@ -62,13 +69,15 @@ pub fn established_entry(p: &MixPlan, b: &TrackAnalysis) -> f32 {
     // full-weight opening. Credit it only with B's own content and only when
     // the remaining passage is already established; drums alone cannot do it.
     let grid = crate::grid::Grid(b);
+    let end_source = p.incoming_source.sample(n) + 0.001;
     for (start, _) in crate::drops::peaks(b) {
         let end = grid.sec(grid.beat(start) + grid.meter());
         if start >= p.t_in_b - 0.05
             && start < entry
             && end >= entry
-            && end <= p.incoming_source.sample(n) + 0.001
+            && end <= end_source
             && covered(
+                &mut sampler,
                 p,
                 b,
                 signal::bar_at(p, start),

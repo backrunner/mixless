@@ -7,14 +7,16 @@ mod arrangement;
 pub(crate) use arrangement::loss_cost;
 
 fn reference(t: &TrackAnalysis) -> Option<f32> {
-    let mut levels: Vec<_> = t
-        .bars
-        .iter()
-        .map(|b| b.rms)
-        .filter(|r| *r > 0.001)
-        .collect();
-    levels.sort_by(f32::total_cmp);
-    (!levels.is_empty()).then(|| levels[(levels.len() - 1) * 3 / 4])
+    crate::memo::energy_reference(t, |t| {
+        let mut levels: Vec<_> = t
+            .bars
+            .iter()
+            .map(|b| b.rms)
+            .filter(|r| *r > 0.001)
+            .collect();
+        levels.sort_by(f32::total_cmp);
+        (!levels.is_empty()).then(|| levels[(levels.len() - 1) * 3 / 4])
+    })
 }
 
 pub(crate) fn handoff_supported(

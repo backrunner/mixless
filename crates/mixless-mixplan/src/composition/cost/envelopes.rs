@@ -4,13 +4,13 @@ use super::super::Shape;
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline]
-pub(super) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
+pub(in crate::composition) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
     super::super::gains(shape, u)
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
-pub(super) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
+pub(in crate::composition) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
     use std::arch::aarch64::*;
     let mut result = [[0.; 4]; 2];
     // SAFETY: NEON is enabled for this target. Loads/stores each address four

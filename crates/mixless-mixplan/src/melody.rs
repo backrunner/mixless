@@ -18,20 +18,22 @@ fn coordinate(source: &Polyline, sec: f32) -> f32 {
 }
 
 fn edges(t: &TrackAnalysis) -> Vec<f32> {
-    let mut points: Vec<_> = t
-        .sections
-        .iter()
-        .flat_map(|s| [s.start_sec, s.end_sec])
-        .chain(
-            t.phrase_boundaries
-                .iter()
-                .filter(|p| p.confidence >= 0.5 && p.novelty >= 0.15)
-                .map(|p| p.time_sec),
-        )
-        .collect();
-    points.sort_by(f32::total_cmp);
-    points.dedup_by(|a, b| (*a - *b).abs() < 0.05);
-    points
+    crate::memo::melody_edges(t, |t| {
+        let mut points: Vec<_> = t
+            .sections
+            .iter()
+            .flat_map(|s| [s.start_sec, s.end_sec])
+            .chain(
+                t.phrase_boundaries
+                    .iter()
+                    .filter(|p| p.confidence >= 0.5 && p.novelty >= 0.15)
+                    .map(|p| p.time_sec),
+            )
+            .collect();
+        points.sort_by(f32::total_cmp);
+        points.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+        points
+    })
 }
 
 fn quiet(t: &TrackAnalysis, start: f32, end: f32) -> bool {
@@ -40,23 +42,34 @@ fn quiet(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     };
     let first = stems.frames.partition_point(|f| f.end_sec <= start);
     let last = stems.frames.partition_point(|f| f.start_sec < end);
-    let fs = &stems.frames[first..last.max(first)];
+    let last = last.max(first);
+    let fs = &stems.frames[first..last];
     let covered: f32 = fs
         .iter()
         .map(|f| (f.end_sec.min(end) - f.start_sec.max(start)).max(0.))
         .sum();
-    covered >= (end - start).max(0.01) * 0.95
-        && !fs.is_empty()
-        && fs.iter().all(|f| {
-            let melody = 10f32.powf(f.band_db[2][1] / 10.) + 10f32.powf(f.band_db[2][2] / 10.);
-            let total: f32 = f
-                .band_db
-                .iter()
-                .flatten()
-                .map(|db| 10f32.powf(*db / 10.))
-                .sum();
+    if covered < (end - start).max(0.01) * 0.95 || fs.is_empty() {
+        return false;
+    }
+    if let Some(ok) = crate::level::evidence::with_frame_powers(t, first, last, |powers| {
+        powers.iter().all(|p| {
+            let melody = p[2][1] + p[2][2];
+            let total: f32 = p.iter().flatten().sum();
             melody <= total * 0.001
         })
+    }) {
+        return ok;
+    }
+    fs.iter().all(|f| {
+        let melody = 10f32.powf(f.band_db[2][1] / 10.) + 10f32.powf(f.band_db[2][2] / 10.);
+        let total: f32 = f
+            .band_db
+            .iter()
+            .flatten()
+            .map(|db| 10f32.powf(*db / 10.))
+            .sum();
+        melody <= total * 0.001
+    })
 }
 
 /// Verify the audible envelope after crossfader routing and gain compensation,
@@ -92,36 +105,42 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
             continue;
         }
         let reference = 10f32.powf(level.sample(if d == 0 { 0. } else { n }) / 20.);
-        let gain = |u| {
-            let x = (p.lanes.xfader.sample(u) + 1.) * 0.5;
-            (if d == 0 { 1. - x } else { x }).clamp(0., 1.).sqrt()
-                * stem.sample(u)
-                * 10f32.powf(level.sample(u) / 20.)
-                / reference.max(1e-6)
+        let ref_denom = reference.max(1e-6);
+        let mut hints = [0usize; 3];
+        let mut gain = |u: f32| {
+            use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
+            let (xf, br) = sb(&p.lanes.xfader, &mut hints[0], u);
+            let x = (xf + 1.) * 0.5;
+            let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
+            let s = ss(stem, &mut hints[1], u, br);
+            if s == 0. || fader == 0. {
+                return 0.;
+            }
+            let db = ss(level, &mut hints[2], u, br);
+            let lv = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+            fader.sqrt() * s * lv / ref_denom
         };
-        let samples: Vec<_> = (0..=(n * 32.) as usize).map(|i| i as f32 / 32.).collect();
-        let low = samples
-            .iter()
-            .copied()
-            .find(|u| {
-                if d == 0 {
-                    gain(*u) < 0.9
-                } else {
-                    gain(*u) > 0.01
-                }
-            })
-            .unwrap_or(n);
-        let high = samples
-            .iter()
-            .copied()
-            .find(|u| {
-                if d == 0 {
-                    gain(*u) < 0.01
-                } else {
-                    gain(*u) > 0.9
-                }
-            })
-            .unwrap_or(n);
+        let count = (n * 32.) as usize;
+        let mut low = n;
+        let mut low_idx = count + 1;
+        for i in 0..=count {
+            let u = i as f32 / 32.;
+            let g = gain(u);
+            if if d == 0 { g < 0.9 } else { g > 0.01 } {
+                low = u;
+                low_idx = i;
+                break;
+            }
+        }
+        let mut high = n;
+        for i in low_idx..=count {
+            let u = i as f32 / 32.;
+            let g = gain(u);
+            if if d == 0 { g < 0.01 } else { g > 0.9 } {
+                high = u;
+                break;
+            }
+        }
         let (start, end) = (source.sample(low), source.sample(high));
         if quiet(t, start, end) {
             continue;

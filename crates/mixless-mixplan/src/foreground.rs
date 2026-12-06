@@ -6,6 +6,39 @@ use mixless_protocol::{MixPlan, StemKind};
 #[path = "foreground/regressions.rs"]
 mod regressions;
 
+use crate::cursor::PolylineCursor;
+
+#[inline]
+fn mid_filter_denom(lp: f32, hp: f32) -> f32 {
+    if lp == 20000. && hp == 20. {
+        static NEUTRAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        return *NEUTRAL.get_or_init(|| {
+            ((1. + (600. / 20000.0f32).powi(4)) * (1. + (20.0f32 / 600.).powi(4))).sqrt()
+        });
+    }
+    let lp = lp.max(20.);
+    let hp = hp.max(20.);
+    ((1. + (600. / lp).powi(4)) * (1. + (hp / 600.).powi(4))).sqrt()
+}
+
+#[inline]
+fn frame_at_hint<'a>(
+    frames: &'a [mixless_protocol::StemFrame],
+    hint: &mut usize,
+    sec: f32,
+) -> Option<&'a mixless_protocol::StemFrame> {
+    let mut i = (*hint).min(frames.len());
+    if i > 0 && !(frames[i - 1].end_sec <= sec) {
+        i = frames.partition_point(|f| f.end_sec <= sec);
+    } else {
+        while i < frames.len() && frames[i].end_sec <= sec {
+            i += 1;
+        }
+    }
+    *hint = i;
+    frames.get(i).filter(|f| f.start_sec <= sec)
+}
+
 /// Uncertain source association affects preference, never the availability of
 /// an otherwise safe mix. Inspect the audible voice exchange, not the start of
 /// a drum-only preload or the residual deck's final stop.
@@ -35,24 +68,32 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
             boundary
         } else {
             let reference = gain.sample(if side == 0 { 0. } else { n });
+            let mut xf_c = PolylineCursor::new(&p.lanes.xfader);
+            let mut gain_c = PolylineCursor::new(gain);
+            let mut eq_c = PolylineCursor::new(&eq.mid);
+            let mut lp_c = PolylineCursor::new(&filter.lp_hz);
+            let mut hp_c = PolylineCursor::new(&filter.hp_hz);
+            let mut stem_c = p.stem_mix.as_ref().map(|s| {
+                PolylineCursor::new(if side == 0 {
+                    &s.outgoing[0]
+                } else {
+                    &s.incoming[0]
+                })
+            });
             (0..=(n * 16.) as usize)
                 .map(|i| i as f32 / 16.)
                 .filter(|u| side == 0 || *u >= p.incoming_start_bar)
-                .find(|u| {
-                    let x = ((1. + p.lanes.xfader.sample(*u)) * 0.5).clamp(0., 1.);
-                    let stem = p.stem_mix.as_ref().map_or(1., |s| {
-                        if side == 0 {
-                            s.outgoing[0].sample(*u)
-                        } else {
-                            s.incoming[0].sample(*u)
-                        }
-                    });
-                    let amplitude = (if side == 0 { 1. - x } else { x }).sqrt()
-                        * stem
-                        * 10f32.powf((gain.sample(*u) - reference + eq.mid.sample(*u)) / 20.)
-                        / ((1. + (600. / filter.lp_hz.sample(*u).max(20.)).powi(4))
-                            * (1. + (filter.hp_hz.sample(*u).max(20.) / 600.).powi(4)))
-                        .sqrt();
+                .find(|&u| {
+                    let x = ((1. + xf_c.sample(u)) * 0.5).clamp(0., 1.);
+                    let fader = if side == 0 { 1. - x } else { x };
+                    let stem = stem_c.as_mut().map_or(1., |c| c.sample(u));
+                    let amplitude = if fader == 0. || stem == 0. {
+                        0.
+                    } else {
+                        let db = gain_c.sample(u) - reference + eq_c.sample(u);
+                        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+                        fader.sqrt() * stem * g / mid_filter_denom(lp_c.sample(u), hp_c.sample(u))
+                    };
                     if side == 0 {
                         amplitude < 0.5
                     } else {
@@ -85,18 +126,30 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
     // The incoming singer must enter at a complete breath too. A safe source
     // IN alone is insufficient when a later stem/fader envelope hides the
     // beginning of the word and reveals its middle.
-    let incoming_voice = |u: f32| {
-        let l = &p.lanes;
-        let fader = ((1. + l.xfader.sample(u)) * 0.5).clamp(0., 1.).sqrt();
-        let stem = p
-            .stem_mix
-            .as_ref()
-            .map_or(1., |s| s.incoming[StemKind::Vocals.index()].sample(u));
-        let reference = l.gain_b.sample(n);
-        let lp = l.filter_b.lp_hz.sample(u).max(20.);
-        let hp = l.filter_b.hp_hz.sample(u).max(20.);
-        fader * stem * 10f32.powf((l.gain_b.sample(u) - reference + l.eq_b.mid.sample(u)) / 20.)
-            / ((1. + (600. / lp).powi(4)) * (1. + (hp / 600.).powi(4))).sqrt()
+    let l = &p.lanes;
+    let reference_b = l.gain_b.sample(n);
+    let stem_in_line = p
+        .stem_mix
+        .as_ref()
+        .map(|s| &s.incoming[StemKind::Vocals.index()]);
+    let mut in_hints = [0usize; 6];
+    let mut src_in = PolylineCursor::new(&p.incoming_source);
+    let mut incoming_voice = |u: f32| {
+        use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
+        let (xf, br) = sb(&l.xfader, &mut in_hints[0], u);
+        let fader = ((1. + xf) * 0.5).clamp(0., 1.);
+        let stem = stem_in_line.map_or(1., |s| ss(s, &mut in_hints[1], u, br));
+        if stem == 0. || fader == 0. {
+            return 0.;
+        }
+        let db = ss(&l.gain_b, &mut in_hints[2], u, br) - reference_b
+            + ss(&l.eq_b.mid, &mut in_hints[3], u, br);
+        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        fader.sqrt() * stem * g
+            / mid_filter_denom(
+                ss(&l.filter_b.lp_hz, &mut in_hints[4], u, br),
+                ss(&l.filter_b.hp_hz, &mut in_hints[5], u, br),
+            )
     };
     // Once the whole singer is present (the same -3 dB presence floor used
     // below), a small level restoration cannot reveal a missing word. Fades
@@ -105,19 +158,20 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
     let mut previous = incoming_voice(launch);
     if previous > 0.01
         && crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_none()
-        && !crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch))
+        && !crate::vocals::safe_entry(ctx.incoming, src_in.sample(launch))
     {
         return false;
     }
+    let mut in_frame_hint = 0usize;
     for i in (launch * 32.).floor() as usize + 1..=(n * 32.) as usize {
         let u = i as f32 / 32.;
         let current = incoming_voice(u);
         if current > previous + 0.0001 && current > 0.01 && previous < 0.7 {
-            let sec = p.incoming_source.sample(u);
+            let sec = src_in.sample(u);
             let sung = ctx.incoming.stems.as_ref().map_or_else(
                 || crate::continuity::voice_active(ctx.incoming, sec) > 0.35,
                 |stems| {
-                    stems.frame_at(sec).is_none_or(|f| {
+                    frame_at_hint(&stems.frames, &mut in_frame_hint, sec).is_none_or(|f| {
                         f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.0001
                             && (f.vocal_activity >= 0.2
                                 || crate::vocals::held_note(ctx.incoming, sec))
@@ -139,30 +193,49 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
     }
     let a = ctx.outgoing;
     let peaks = crate::drops::peaks(a);
-    let voice_gain = |u: f32| {
-        let l = &p.lanes;
-        let fader = ((1. - l.xfader.sample(u)) * 0.5).clamp(0., 1.).sqrt();
-        let stem = p
-            .stem_mix
-            .as_ref()
-            .map_or(1., |s| s.outgoing[StemKind::Vocals.index()].sample(u));
-        let lp = l.filter_a.lp_hz.sample(u).max(20.);
-        let hp = l.filter_a.hp_hz.sample(u).max(20.);
-        fader * stem * 10f32.powf((l.gain_a.sample(u) + l.eq_a.mid.sample(u)) / 20.)
-            / ((1. + (600. / lp).powi(4)) * (1. + (hp / 600.).powi(4))).sqrt()
+    let stem_out_line = p
+        .stem_mix
+        .as_ref()
+        .map(|s| &s.outgoing[StemKind::Vocals.index()]);
+    let mut out_hints = [0usize; 6];
+    let mut src_out = PolylineCursor::new(&p.outgoing_source);
+    let mut voice_gain = |u: f32| {
+        use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
+        let (xf, br) = sb(&l.xfader, &mut out_hints[0], u);
+        let fader = ((1. - xf) * 0.5).clamp(0., 1.);
+        let stem = stem_out_line.map_or(1., |s| ss(s, &mut out_hints[1], u, br));
+        if stem == 0. || fader == 0. {
+            return 0.;
+        }
+        let db =
+            ss(&l.gain_a, &mut out_hints[2], u, br) + ss(&l.eq_a.mid, &mut out_hints[3], u, br);
+        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        fader.sqrt() * stem * g
+            / mid_filter_denom(
+                ss(&l.filter_a.lp_hz, &mut out_hints[4], u, br),
+                ss(&l.filter_a.hp_hz, &mut out_hints[5], u, br),
+            )
     };
     // A continuing drum layer does not own the old melodic foreground.
-    let bed_gain = |u: f32| {
-        let l = &p.lanes;
-        let fader = ((1. - l.xfader.sample(u)) * 0.5).clamp(0., 1.).sqrt();
-        let stem = p
-            .stem_mix
-            .as_ref()
-            .map_or(1., |s| s.outgoing[StemKind::Instruments.index()].sample(u));
-        fader * stem * 10f32.powf(l.gain_a.sample(u) / 20.)
+    let bed_stem_line = p
+        .stem_mix
+        .as_ref()
+        .map(|s| &s.outgoing[StemKind::Instruments.index()]);
+    let mut bed_hints = [0usize; 3];
+    let mut bed_gain = |u: f32| {
+        use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
+        let (xf, br) = sb(&l.xfader, &mut bed_hints[0], u);
+        let fader = ((1. - xf) * 0.5).clamp(0., 1.);
+        let stem = bed_stem_line.map_or(1., |s| ss(s, &mut bed_hints[1], u, br));
+        if stem == 0. || fader == 0. {
+            return 0.;
+        }
+        let db = ss(&l.gain_a, &mut bed_hints[2], u, br);
+        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        fader.sqrt() * stem * g
     };
     let mut prior = voice_gain(0.);
-    if prior < 0.7 && crate::continuity::voice_active(a, p.outgoing_source.sample(0.)) > 0.35 {
+    if prior < 0.7 && crate::continuity::voice_active(a, src_out.sample(0.)) > 0.35 {
         return false;
     }
     let mut power_window = [[0f32; 2]; 16];
@@ -170,16 +243,17 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
         crate::level::reference_power(a).zip(crate::level::reference_power(ctx.incoming));
     let mut foreground_window = [[0f32; 2]; 16];
     let mut count = 0usize;
+    let mut out_frame_hint = 0usize;
     for i in 1..=(n * 16.) as usize {
         let u = i as f32 / 16.;
-        let sec = p.outgoing_source.sample(u);
+        let sec = src_out.sample(u);
         let current = voice_gain(u);
         // A low syllable or held tail is still part of the line. Check the
         // whole audible descent, not just its crossing of a -3 dB threshold.
         let fading = current < prior - 0.0001 && current < 0.95 && (current > 0.01 || prior >= 0.7);
         if fading && sec < a.duration_sec - 0.001 {
             let sung = if let Some(stems) = &a.stems {
-                stems.frame_at(sec).is_none_or(|f| {
+                frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_none_or(|f| {
                     let audible = f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.0001;
                     audible && (f.vocal_activity >= 0.2 || crate::vocals::held_note(a, sec))
                 })
@@ -205,7 +279,7 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
                 .iter()
                 .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05);
             let sung = a.stems.as_ref().is_some_and(|stems| {
-                stems.frame_at(sec).is_some_and(|f| {
+                frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_some_and(|f| {
                     f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.01
                         && f.vocal_activity >= 0.5
                 })

@@ -17,6 +17,7 @@ mod compile;
 mod composition;
 pub mod constraints;
 mod continuity;
+mod cursor;
 mod drops;
 mod duration;
 mod energy;
@@ -236,147 +237,8 @@ impl Planner {
         };
         let (a, b) = (ctx.outgoing, ctx.incoming);
         for track in [a, b] {
-            if track
-                .stems
-                .as_ref()
-                .is_some_and(|s| !s.valid(track.duration_sec))
-            {
-                return fail("Invalid or incomplete stem evidence");
-            }
-            if track.moments.iter().any(|m| {
-                ![
-                    m.start_sec,
-                    m.end_sec,
-                    m.rms,
-                    m.onset,
-                    m.sustain,
-                    m.attack_sec,
-                    m.low_onset,
-                ]
-                .iter()
-                .all(|v| v.is_finite())
-                    || m.start_sec < 0.
-                    || m.end_sec <= m.start_sec
-                    || m.end_sec > track.duration_sec + 0.1
-                    || m.rms < 0.
-                    || ![m.onset, m.sustain, m.low_onset]
-                        .iter()
-                        .all(|v| (0. ..=1.).contains(v))
-                    || m.band_db
-                        .iter()
-                        .chain(m.chroma.iter())
-                        .any(|v| !v.is_finite())
-                    || m.chroma.iter().any(|v| *v < 0.)
-                    || m.pitch_midi.is_some_and(|v| !v.is_finite())
-                    || m.vocal_confidence
-                        .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
-            }) || track
-                .moments
-                .windows(2)
-                .any(|p| p[0].end_sec > p[1].start_sec + 0.001)
-            {
-                return fail("Invalid spectral observations");
-            }
-
-            if track.bars.iter().any(|b| {
-                !b.start_sec.is_finite()
-                    || !b.end_sec.is_finite()
-                    || b.start_sec < 0.
-                    || b.end_sec <= b.start_sec
-                    || b.end_sec > track.duration_sec + 0.1
-                    || !b.rms.is_finite()
-                    || b.rms < 0.
-                    || !b.crest.is_finite()
-                    || b.crest < 0.
-                    || !b.onset_density.is_finite()
-                    || b.onset_density < 0.
-                    || [b.low_db, b.mid_db, b.high_db, b.energy_slope]
-                        .iter()
-                        .any(|v| !v.is_finite())
-                    || [b.vocal_presence, b.kick_salience, b.hat_salience]
-                        .iter()
-                        .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-                    || b.vocal_confidence
-                        .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-                    || b.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
-            }) || track
-                .bars
-                .windows(2)
-                .any(|p| p[1].start_sec < p[0].end_sec - 0.001)
-            {
-                return fail("Invalid or overlapping bar features");
-            }
-            if track.tonal_frames.iter().any(|f| {
-                !f.start_sec.is_finite()
-                    || !f.end_sec.is_finite()
-                    || f.start_sec < 0.
-                    || f.end_sec <= f.start_sec
-                    || f.end_sec > track.duration_sec + 0.1
-                    || f.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
-            }) || track
-                .tonal_frames
-                .windows(2)
-                .any(|p| p[0].end_sec > p[1].start_sec + 0.001)
-            {
-                return fail("Invalid tonal observations");
-            }
-            if track.sections.iter().any(|s| {
-                !s.start_sec.is_finite()
-                    || !s.end_sec.is_finite()
-                    || s.start_sec < 0.
-                    || s.end_sec <= s.start_sec
-                    || s.end_sec > track.duration_sec + 0.1
-            }) {
-                return fail("Invalid section bounds");
-            }
-            if track.mix_regions.iter().any(|r| {
-                ![
-                    r.start_sec,
-                    r.end_sec,
-                    r.anchor_sec,
-                    r.confidence,
-                    r.vocal_risk,
-                    r.kick,
-                    r.rms,
-                    r.key_confidence,
-                ]
-                .iter()
-                .all(|v| v.is_finite())
-                    || r.start_sec < 0.
-                    || r.end_sec <= r.start_sec
-                    || r.end_sec > track.duration_sec + 0.1
-                    || r.anchor_sec < r.start_sec
-                    || r.anchor_sec > r.end_sec
-                    || ![r.confidence, r.vocal_risk, r.kick, r.key_confidence]
-                        .iter()
-                        .all(|v| (0.0..=1.0).contains(v))
-                    || r.rms < 0.
-            }) {
-                return fail("Invalid mix region evidence");
-            }
-            if !track.duration_sec.is_finite()
-                || track.duration_sec <= 0.0
-                || track.sample_rate == 0
-                || track.tempo.meter_num == 0
-                || track.tempo.beats.iter().any(|t| !t.is_finite() || *t < 0.0)
-                || track.tempo.beats.windows(2).any(|p| p[1] <= p[0])
-                || track
-                    .tempo
-                    .downbeats
-                    .iter()
-                    .any(|t| !t.is_finite() || *t < 0.0)
-                || track.tempo.downbeats.windows(2).any(|p| p[1] <= p[0])
-                || track.phrase_boundaries.iter().any(|p| {
-                    !p.time_sec.is_finite()
-                        || p.time_sec < 0.
-                        || p.time_sec > track.duration_sec + 0.1
-                        || !p.confidence.is_finite()
-                        || !(0.0..=1.0).contains(&p.confidence)
-                        || !p.novelty.is_finite()
-                        || p.novelty < 0.
-                })
-            {
-                return fail("Invalid duration, source sample rate or beat grid");
+            if let Err(message) = memo::validate_track(track, validate_track_analysis) {
+                return fail(message);
             }
         }
         for offset in [ctx.offset_a, ctx.offset_b] {
@@ -598,6 +460,151 @@ impl Planner {
         // Musical hard exclusions apply to the fallback as well.
         (!score::vocal_forbidden(&candidate, a, b)).then_some(candidate)
     }
+}
+
+fn validate_track_analysis(track: &TrackAnalysis) -> Result<(), &'static str> {
+    if track
+        .stems
+        .as_ref()
+        .is_some_and(|s| !s.valid(track.duration_sec))
+    {
+        return Err("Invalid or incomplete stem evidence");
+    }
+    if track.moments.iter().any(|m| {
+        ![
+            m.start_sec,
+            m.end_sec,
+            m.rms,
+            m.onset,
+            m.sustain,
+            m.attack_sec,
+            m.low_onset,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || m.start_sec < 0.
+            || m.end_sec <= m.start_sec
+            || m.end_sec > track.duration_sec + 0.1
+            || m.rms < 0.
+            || ![m.onset, m.sustain, m.low_onset]
+                .iter()
+                .all(|v| (0. ..=1.).contains(v))
+            || m.band_db
+                .iter()
+                .chain(m.chroma.iter())
+                .any(|v| !v.is_finite())
+            || m.chroma.iter().any(|v| *v < 0.)
+            || m.pitch_midi.is_some_and(|v| !v.is_finite())
+            || m.vocal_confidence
+                .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
+    }) || track
+        .moments
+        .windows(2)
+        .any(|p| p[0].end_sec > p[1].start_sec + 0.001)
+    {
+        return Err("Invalid spectral observations");
+    }
+    if track.bars.iter().any(|b| {
+        !b.start_sec.is_finite()
+            || !b.end_sec.is_finite()
+            || b.start_sec < 0.
+            || b.end_sec <= b.start_sec
+            || b.end_sec > track.duration_sec + 0.1
+            || !b.rms.is_finite()
+            || b.rms < 0.
+            || !b.crest.is_finite()
+            || b.crest < 0.
+            || !b.onset_density.is_finite()
+            || b.onset_density < 0.
+            || [b.low_db, b.mid_db, b.high_db, b.energy_slope]
+                .iter()
+                .any(|v| !v.is_finite())
+            || [b.vocal_presence, b.kick_salience, b.hat_salience]
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+            || b.vocal_confidence
+                .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            || b.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
+    }) || track
+        .bars
+        .windows(2)
+        .any(|p| p[1].start_sec < p[0].end_sec - 0.001)
+    {
+        return Err("Invalid or overlapping bar features");
+    }
+    if track.tonal_frames.iter().any(|f| {
+        !f.start_sec.is_finite()
+            || !f.end_sec.is_finite()
+            || f.start_sec < 0.
+            || f.end_sec <= f.start_sec
+            || f.end_sec > track.duration_sec + 0.1
+            || f.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
+    }) || track
+        .tonal_frames
+        .windows(2)
+        .any(|p| p[0].end_sec > p[1].start_sec + 0.001)
+    {
+        return Err("Invalid tonal observations");
+    }
+    if track.sections.iter().any(|s| {
+        !s.start_sec.is_finite()
+            || !s.end_sec.is_finite()
+            || s.start_sec < 0.
+            || s.end_sec <= s.start_sec
+            || s.end_sec > track.duration_sec + 0.1
+    }) {
+        return Err("Invalid section bounds");
+    }
+    if track.mix_regions.iter().any(|r| {
+        ![
+            r.start_sec,
+            r.end_sec,
+            r.anchor_sec,
+            r.confidence,
+            r.vocal_risk,
+            r.kick,
+            r.rms,
+            r.key_confidence,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || r.start_sec < 0.
+            || r.end_sec <= r.start_sec
+            || r.end_sec > track.duration_sec + 0.1
+            || r.anchor_sec < r.start_sec
+            || r.anchor_sec > r.end_sec
+            || ![r.confidence, r.vocal_risk, r.kick, r.key_confidence]
+                .iter()
+                .all(|v| (0.0..=1.0).contains(v))
+            || r.rms < 0.
+    }) {
+        return Err("Invalid mix region evidence");
+    }
+    if !track.duration_sec.is_finite()
+        || track.duration_sec <= 0.0
+        || track.sample_rate == 0
+        || track.tempo.meter_num == 0
+        || track.tempo.beats.iter().any(|t| !t.is_finite() || *t < 0.0)
+        || track.tempo.beats.windows(2).any(|p| p[1] <= p[0])
+        || track
+            .tempo
+            .downbeats
+            .iter()
+            .any(|t| !t.is_finite() || *t < 0.0)
+        || track.tempo.downbeats.windows(2).any(|p| p[1] <= p[0])
+        || track.phrase_boundaries.iter().any(|p| {
+            !p.time_sec.is_finite()
+                || p.time_sec < 0.
+                || p.time_sec > track.duration_sec + 0.1
+                || !p.confidence.is_finite()
+                || !(0.0..=1.0).contains(&p.confidence)
+                || !p.novelty.is_finite()
+                || p.novelty < 0.
+        })
+    {
+        return Err("Invalid duration, source sample rate or beat grid");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

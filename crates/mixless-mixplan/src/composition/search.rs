@@ -5,31 +5,130 @@
 //! and successful scores always retain the complete shape key.
 use super::{Frame, Shape, Tonality};
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
-    hash::{Hash, Hasher},
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     sync::Mutex,
 };
 
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.mix(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.mix(w);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.mix(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+#[inline]
 pub(super) fn key(shape: &Shape) -> [u32; 16] {
-    std::array::from_fn(|i| {
-        let fade = shape[i / 8][i / 2 % 4];
-        if i % 2 == 0 { fade.start } else { fade.end }.to_bits()
-    })
+    [
+        shape[0][0].start.to_bits(),
+        shape[0][0].end.to_bits(),
+        shape[0][1].start.to_bits(),
+        shape[0][1].end.to_bits(),
+        shape[0][2].start.to_bits(),
+        shape[0][2].end.to_bits(),
+        shape[0][3].start.to_bits(),
+        shape[0][3].end.to_bits(),
+        shape[1][0].start.to_bits(),
+        shape[1][0].end.to_bits(),
+        shape[1][1].start.to_bits(),
+        shape[1][1].end.to_bits(),
+        shape[1][2].start.to_bits(),
+        shape[1][2].end.to_bits(),
+        shape[1][3].start.to_bits(),
+        shape[1][3].end.to_bits(),
+    ]
+}
+
+#[inline]
+pub(super) fn shared_key(k: &[u32; 16]) -> [u32; 12] {
+    [
+        k[0], k[1], k[4], k[5], k[6], k[7], k[8], k[9], k[12], k[13], k[14], k[15],
+    ]
+}
+
+#[inline]
+pub(super) fn shape_shared_key(shape: &Shape) -> [u32; 12] {
+    [
+        shape[0][0].start.to_bits(),
+        shape[0][0].end.to_bits(),
+        shape[0][2].start.to_bits(),
+        shape[0][2].end.to_bits(),
+        shape[0][3].start.to_bits(),
+        shape[0][3].end.to_bits(),
+        shape[1][0].start.to_bits(),
+        shape[1][0].end.to_bits(),
+        shape[1][2].start.to_bits(),
+        shape[1][2].end.to_bits(),
+        shape[1][3].start.to_bits(),
+        shape[1][3].end.to_bits(),
+    ]
+}
+
+#[inline]
+fn shard_index(shared: &[u32; 12]) -> usize {
+    let mut h = FxHasher::default();
+    for i in 0..6 {
+        let w = (shared[2 * i] as u64) | ((shared[2 * i + 1] as u64) << 32);
+        h.mix(w);
+    }
+    let v = h.finish();
+    ((v ^ (v >> 32)) as usize) & 31
 }
 
 #[derive(Default)]
 struct Cache {
-    values: HashMap<[u32; 16], Option<f32>>,
-    rejected: HashSet<[u32; 12]>,
+    values: FxHashMap<[u32; 16], Option<f32>>,
+    rejected: FxHashSet<[u32; 12]>,
 }
 
-pub(super) struct Costs<'a> {
-    prepared: super::cost::Prepared<'a>,
+pub(super) struct Costs {
+    prepared: super::cost::Prepared,
     values: [Mutex<Cache>; 32],
 }
 
-impl<'a> Costs<'a> {
-    pub(super) fn new(frames: &'a [Frame], tonality: Tonality) -> Self {
+impl Costs {
+    pub(super) fn new(frames: &[Frame], tonality: Tonality) -> Self {
         let prepared = super::cost::Prepared::new(frames, tonality);
         Self {
             prepared,
@@ -37,36 +136,176 @@ impl<'a> Costs<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self, shape: &Shape) -> Option<f32> {
         self.lookup(shape)
     }
 
+    /// Check a worker-local set of proven shared rejections before touching
+    /// any shard lock; newly observed shared rejections are recorded locally.
+    pub(super) fn get_with_local(
+        &self,
+        shape: &Shape,
+        local_rejected: &mut FxHashSet<[u32; 12]>,
+    ) -> Option<f32> {
+        let k = key(shape);
+        let shared = shared_key(&k);
+        if local_rejected.contains(&shared) {
+            return None;
+        }
+        let index = shard_index(&shared);
+        let mut cache = self.values[index].lock().unwrap();
+        if cache.rejected.contains(&shared) {
+            drop(cache);
+            if local_rejected.len() >= 1024 {
+                local_rejected.clear();
+            }
+            local_rejected.insert(shared);
+            return None;
+        }
+        if let Some(&value) = cache.values.get(&k) {
+            return value;
+        }
+        let value = self.prepared.score(shape);
+        let shared_rejection = matches!(value, Err(super::cost::Rejection::Shared));
+        let value = value.ok();
+        if shared_rejection {
+            if cache.rejected.len() >= 128 {
+                cache.rejected.clear();
+            }
+            cache.rejected.insert(shared);
+            drop(cache);
+            if local_rejected.len() >= 1024 {
+                local_rejected.clear();
+            }
+            local_rejected.insert(shared);
+        } else {
+            if cache.values.len() >= 128 {
+                cache.values.clear();
+            }
+            cache.values.insert(k, value);
+        }
+        value
+    }
+
+    /// Evaluate drum-only variants sharing the exact same six non-drum fades
+    /// under a single shard lock. A shared rejection immediately short-circuits
+    /// all remaining variants in the batch.
+    pub(super) fn batch_drums<const N: usize>(
+        &self,
+        shapes: &[Shape; N],
+        local_rejected: &mut FxHashSet<[u32; 12]>,
+    ) -> [Option<f32>; N] {
+        let mut out = [None; N];
+        if N == 0 {
+            return out;
+        }
+        let shared = shape_shared_key(&shapes[0]);
+        if local_rejected.contains(&shared) {
+            return out;
+        }
+        let index = shard_index(&shared);
+        let mut cache = self.values[index].lock().unwrap();
+        if cache.rejected.contains(&shared) {
+            drop(cache);
+            if local_rejected.len() >= 1024 {
+                local_rejected.clear();
+            }
+            local_rejected.insert(shared);
+            return out;
+        }
+        let mut uncached = [false; N];
+        let mut keys = [[0u32; 16]; N];
+        let mut missing = 0usize;
+        for i in 0..N {
+            let k = key(&shapes[i]);
+            keys[i] = k;
+            if let Some(&value) = cache.values.get(&k) {
+                out[i] = value;
+            } else {
+                uncached[i] = true;
+                missing += 1;
+            }
+        }
+        if missing == 0 {
+            return out;
+        }
+        if missing == 1 {
+            for i in 0..N {
+                if !uncached[i] {
+                    continue;
+                }
+                let value = self.prepared.score(&shapes[i]);
+                if matches!(value, Err(super::cost::Rejection::Shared)) {
+                    if cache.rejected.len() >= 128 {
+                        cache.rejected.clear();
+                    }
+                    cache.rejected.insert(shared);
+                    drop(cache);
+                    if local_rejected.len() >= 1024 {
+                        local_rejected.clear();
+                    }
+                    local_rejected.insert(shared);
+                    return out;
+                }
+                let value = value.ok();
+                if cache.values.len() >= 128 {
+                    cache.values.clear();
+                }
+                cache.values.insert(keys[i], value);
+                out[i] = value;
+                break;
+            }
+            return out;
+        }
+        let Some(prepared_shared) = self.prepared.prepare_shared(&shapes[0]) else {
+            if cache.rejected.len() >= 128 {
+                cache.rejected.clear();
+            }
+            cache.rejected.insert(shared);
+            drop(cache);
+            if local_rejected.len() >= 1024 {
+                local_rejected.clear();
+            }
+            local_rejected.insert(shared);
+            return out;
+        };
+        for i in 0..N {
+            if !uncached[i] {
+                continue;
+            }
+            let value = self
+                .prepared
+                .score_with_shared(&shapes[i], &prepared_shared);
+            if cache.values.len() >= 128 {
+                cache.values.clear();
+            }
+            cache.values.insert(keys[i], value);
+            out[i] = value;
+        }
+        out
+    }
+
     /// Independent trials share one immutable frame set. CPU cache lookups
     /// and scoring retain their original order.
+    #[cfg(test)]
     pub(super) fn batch<const N: usize>(&self, shapes: &[Shape; N]) -> [Option<f32>; N] {
         std::array::from_fn(|i| self.lookup(&shapes[i]))
     }
 
+    #[cfg(test)]
     fn lookup(&self, shape: &Shape) -> Option<f32> {
-        let key = key(shape);
-        // Only drum fades (part 1) are omitted. Every input to the shared
-        // rejection gates, including both vocal/melodic/bass fades, stays exact.
-        let shared: [u32; 12] =
-            std::array::from_fn(|i| key[[0, 1, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15][i]]);
-        let mut hash = DefaultHasher::new();
-        shared.hash(&mut hash);
-        let index = hash.finish() as usize % self.values.len();
+        let k = key(shape);
+        let shared = shared_key(&k);
+        let index = shard_index(&shared);
         let mut cache = self.values[index].lock().unwrap();
         if let Some(value) = if cache.rejected.contains(&shared) {
             Some(None)
         } else {
-            cache.values.get(&key).copied()
+            cache.values.get(&k).copied()
         } {
             return value;
         }
-        // `cost` is a leaf calculation: no other locks, evidence queries or
-        // nested worker jobs. Keeping this shard locked coalesces identical
-        // cold seeds without blocking unrelated shapes or risking pool starvation.
         let value = self.prepared.score(shape);
         let shared_rejection = matches!(value, Err(super::cost::Rejection::Shared));
         let value = value.ok();
@@ -79,7 +318,7 @@ impl<'a> Costs<'a> {
             if cache.values.len() >= 128 {
                 cache.values.clear();
             }
-            cache.values.insert(key, value);
+            cache.values.insert(k, value);
         }
         value
     }

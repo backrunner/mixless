@@ -10,10 +10,25 @@ use std::{
 
 type Power = [[f32; 3]; 3];
 mod index;
-struct TrackPower {
+pub(crate) struct TrackPower {
     index: index::Index,
     frames: Vec<Power>,
     reference: OnceLock<Option<f32>>,
+}
+
+impl TrackPower {
+    pub(crate) fn new(t: &TrackAnalysis) -> Arc<Self> {
+        Arc::new(Self {
+            index: index::Index::new(t.stems.as_ref().map_or(&[], |s| &s.frames)),
+            frames: t
+                .stems
+                .iter()
+                .flat_map(|s| &s.frames)
+                .map(measure)
+                .collect(),
+            reference: OnceLock::new(),
+        })
+    }
 }
 type Values = [(usize, Arc<TrackPower>); 2];
 thread_local! { static VALUES: RefCell<Option<Values>> = const { RefCell::new(None) }; }
@@ -30,28 +45,16 @@ impl<'a> Evidence<'a> {
         Self(
             [a, b].map(|t| {
                 let key = t as *const _ as usize;
-                let existing = VALUES.with(|v| {
-                    v.borrow().as_ref().and_then(|v| {
-                        v.iter()
-                            .find(|(k, _)| *k == key)
-                            .map(|(_, v)| Arc::clone(v))
-                    })
-                });
-                (
-                    key,
-                    existing.unwrap_or_else(|| {
-                        Arc::new(TrackPower {
-                            index: index::Index::new(t.stems.as_ref().map_or(&[], |s| &s.frames)),
-                            frames: t
-                                .stems
-                                .iter()
-                                .flat_map(|s| &s.frames)
-                                .map(measure)
-                                .collect(),
-                            reference: OnceLock::new(),
+                let existing = VALUES
+                    .with(|v| {
+                        v.borrow().as_ref().and_then(|v| {
+                            v.iter()
+                                .find(|(k, _)| *k == key)
+                                .map(|(_, v)| Arc::clone(v))
                         })
-                    }),
-                )
+                    })
+                    .or_else(|| crate::memo::track_power(t));
+                (key, existing.unwrap_or_else(|| TrackPower::new(t)))
             }),
             PhantomData,
         )
@@ -76,6 +79,19 @@ pub(crate) fn frame(t: &TrackAnalysis, sec: f32) -> Option<(&StemFrame, Power)> 
     with_track(t, |values| sample(&stems.frames, sec, values))
 }
 
+/// Read precomputed linear powers for a slice of stem frames `[first..last]`
+/// without repeating `10f32.powf(db / 10.)`.
+pub(crate) fn with_frame_powers<T>(
+    t: &TrackAnalysis,
+    first: usize,
+    last: usize,
+    f: impl FnOnce(&[Power]) -> T,
+) -> Option<T> {
+    with_track(t, |values| {
+        values.and_then(|v| v.frames.get(first..last)).map(f)
+    })
+}
+
 fn with_track<T>(t: &TrackAnalysis, f: impl FnOnce(Option<&TrackPower>) -> T) -> T {
     VALUES.with(|v| {
         let borrowed = v.borrow();
@@ -98,6 +114,70 @@ fn sample<'a>(
     );
     let f = frames.get(i).filter(|f| f.start_sec <= sec)?;
     Some((f, values.map_or_else(|| measure(f), |v| v.frames[i])))
+}
+
+/// Resolve up to four nearby frame indices inside the scoped `TrackPower`.
+/// Returns `None` if stems are absent or no `TrackPower` scope matches `t`.
+pub(super) fn nearby_indices(t: &TrackAnalysis, sec: f32) -> Option<([u32; 4], u8)> {
+    let stems = t.stems.as_ref()?;
+    with_track(t, |values| {
+        let v = values?;
+        let mut indices = [0u32; 4];
+        let mut count = 0usize;
+        for i in 0..4 {
+            let s = sec - 0.15 + 0.1 * i as f32;
+            let idx = v.index.at(s);
+            if stems.frames.get(idx).is_some_and(|f| f.start_sec <= s) {
+                indices[count] = idx as u32;
+                count += 1;
+            }
+        }
+        Some((indices, count as u8))
+    })
+}
+
+/// Accumulate band powers directly from pre-resolved `TrackPower` frame indices,
+/// preserving the exact `(frame, stem, band)` multiplication and addition order.
+pub(super) fn bands_from_indices(
+    t: &TrackAnalysis,
+    indices: &[u32; 4],
+    count: u8,
+    stems: Option<[f32; 4]>,
+) -> Option<[f32; 3]> {
+    if count == 0 {
+        return None;
+    }
+    with_track(t, |values| {
+        let frames = &values?.frames;
+        let g = stems.unwrap_or([1.; 4]);
+        let mut power = [0f32; 3];
+        for &idx in &indices[..count as usize] {
+            let f = &frames[idx as usize];
+            let g0 = g[0];
+            if g0 != 0. {
+                power[0] += f[0][0] * g0 * g0;
+                power[1] += f[0][1] * g0 * g0;
+                power[2] += f[0][2] * g0 * g0;
+            }
+            let g1 = g[1];
+            if g1 != 0. {
+                power[0] += f[1][0] * g1 * g1;
+                power[1] += f[1][1] * g1 * g1;
+                power[2] += f[1][2] * g1 * g1;
+            }
+            let g3 = g[3];
+            if g3 != 0. {
+                power[0] += f[2][0] * g3 * g3;
+            }
+            let g2 = g[2];
+            if g2 != 0. {
+                power[1] += f[2][1] * g2 * g2;
+                power[2] += f[2][2] * g2 * g2;
+            }
+        }
+        let inv = count as f32;
+        Some([power[0] / inv, power[1] / inv, power[2] / inv])
+    })
 }
 
 /// Resolve the scoped evidence once for the original four source observations.

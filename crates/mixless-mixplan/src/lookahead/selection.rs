@@ -28,15 +28,19 @@ pub(super) fn choose(
             p.incoming_offset_end.pitch_semitones.to_bits(),
         ]
     };
+    let best_current = current(&best);
+    let best_key = key(&best);
+    let metas: Vec<(f32, [u32; 4])> = candidates.iter().map(|p| (current(p), key(p))).collect();
     // Equal carried state implies an identical departure forecast. If every
     // alternative already costs at least as much now, none can improve the
     // result after adding that same nonnegative future cost. This also avoids
     // forecasting a sole route merely because it has duplicate representations.
     if best.failure_reason.is_none()
-        && current(&best).is_finite()
-        && candidates.iter().all(|p| {
-            p.failure_reason.is_some() || (key(p) == key(&best) && current(p) >= current(&best))
-        })
+        && best_current.is_finite()
+        && candidates
+            .iter()
+            .zip(&metas)
+            .all(|(p, &(c, k))| p.failure_reason.is_some() || (k == best_key && c >= best_current))
     {
         return best;
     }
@@ -46,19 +50,18 @@ pub(super) fn choose(
             f32::INFINITY
         } else {
             let future = forecast(&best);
-            forecasts.push((key(&best), future));
-            current(&best) + 0.5 * future
+            forecasts.push((best_key, future));
+            best_current + 0.5 * future
         };
         // The first complete cost bounds useful forecasts. Remaining
         // departures are independent; compute each distinct carried state
         // once, then retain the original pruning, reduction and tie order.
         // Speculation is bounded by the existing entrance shortlist.
         let mut pending = Vec::new();
-        for p in &candidates {
-            if p.failure_reason.is_some() || current(p) >= best_cost {
+        for (p, &(c, k)) in candidates.iter().zip(&metas) {
+            if p.failure_reason.is_some() || c >= best_cost {
                 continue;
             }
-            let k = key(p);
             if !forecasts.iter().any(|(old, _)| *old == k)
                 && !pending.iter().any(|(old, _)| *old == k)
             {
@@ -71,12 +74,10 @@ pub(super) fn choose(
         } else {
             crate::order::parallel::map(pending.len(), compute)
         });
-        for candidate in candidates {
-            let cost = current(&candidate);
+        for (candidate, (cost, k)) in candidates.into_iter().zip(metas) {
             if cost >= best_cost || candidate.failure_reason.is_some() {
                 continue;
             }
-            let k = key(&candidate);
             let future = forecasts
                 .iter()
                 .find(|(old, _)| *old == k)

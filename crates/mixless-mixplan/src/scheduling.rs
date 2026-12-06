@@ -22,9 +22,23 @@ impl Scheduling {
     }
 
     pub(crate) fn enter(self) -> Guard {
-        let previous = Self::current();
-        self.apply();
-        Guard(previous, std::marker::PhantomData)
+        #[cfg(target_os = "macos")]
+        {
+            let previous = Self::current();
+            let target = if self.class == 0 { 0x15 } else { self.class };
+            if previous.class == target {
+                return Guard(None, std::marker::PhantomData);
+            }
+            // SAFETY: target came from Darwin or default QoS; zero is valid.
+            unsafe {
+                pthread_set_qos_class_self_np(target, 0);
+            }
+            Guard(Some(previous), std::marker::PhantomData)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Guard(None, std::marker::PhantomData)
+        }
     }
 
     pub(crate) fn apply(self) {
@@ -42,10 +56,15 @@ impl Scheduling {
 }
 
 /// Restore the worker after nested jobs with a different caller QoS.
-pub(crate) struct Guard(Scheduling, std::marker::PhantomData<std::rc::Rc<()>>);
+pub(crate) struct Guard(
+    Option<Scheduling>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.apply();
+        if let Some(previous) = self.0 {
+            previous.apply();
+        }
     }
 }
 

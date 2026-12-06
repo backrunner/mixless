@@ -304,3 +304,85 @@ fn muting_drums_does_not_make_a_plucked_foreground_beatless() {
     }
     assert!(run(&a, &b, &mut p.clone(), true).is_some());
 }
+
+#[test]
+fn prepared_cost_and_neon_gains_match_scalar_reference_bit_for_bit() {
+    let duration = 12.;
+    let frames: Vec<Frame> = (0..=64)
+        .map(|i| {
+            let sec = duration * i as f32 / 64.;
+            let p = 0.01 + (i % 7) as f32 * 0.005;
+            Frame {
+                sec,
+                u: i as f32 / 8.,
+                bands: [[[p, p * 0.8, p * 0.6]; 4], [[p * 1.1, p * 0.7, p * 0.5]; 4]],
+                voice: [if i < 20 { 0.6 } else { 0. }, if i > 40 { 0.6 } else { 0. }],
+                onset: [[0.1, 0.5, 0.2], [0.2, 0.5, 0.1]],
+            }
+        })
+        .collect();
+    let shape: Shape = [
+        [
+            Fade {
+                start: 2.0,
+                end: 4.0,
+            },
+            Fade {
+                start: 4.0,
+                end: 6.0,
+            },
+            Fade {
+                start: 3.0,
+                end: 7.0,
+            },
+            Fade {
+                start: 5.0,
+                end: 5.0,
+            },
+        ],
+        [
+            Fade {
+                start: 4.5,
+                end: 6.5,
+            },
+            Fade {
+                start: 6.0,
+                end: 8.0,
+            },
+            Fade {
+                start: 5.0,
+                end: 9.0,
+            },
+            Fade {
+                start: 5.5,
+                end: 7.5,
+            },
+        ],
+    ];
+    for f in &frames {
+        let fast = gains(&shape, f.sec);
+        let scalar = gains_scalar(&shape, f.sec);
+        for d in 0..2 {
+            for s in 0..4 {
+                assert_eq!(fast[d][s].to_bits(), scalar[d][s].to_bits());
+            }
+        }
+    }
+    let prepared = PreparedCost::new(&frames).unwrap();
+    for harmonic in [false, true] {
+        let expected = cost(&frames, &shape, harmonic);
+        let actual = prepared.score(&shape, harmonic, f32::INFINITY);
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        if let Some(c) = expected {
+            assert_eq!(
+                prepared
+                    .score(&shape, harmonic, (c + 0.01) * frames.len() as f32)
+                    .map(f32::to_bits),
+                Some(c.to_bits())
+            );
+            assert!(prepared
+                .score(&shape, harmonic, (c - 0.01).max(0.) * frames.len() as f32)
+                .is_none());
+        }
+    }
+}

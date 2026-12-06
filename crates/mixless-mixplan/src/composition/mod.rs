@@ -52,24 +52,63 @@ fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
     })
 }
 
+#[inline]
 fn highpass(g: [f32; 4], other: [f32; 4]) -> f32 {
     // An isolated rhythm layer starts above the other deck's kick/bass.
-    20. * 12.5f32.powf((1. - g[0]) * (1. - g[2]) * (1. - g[3]) * g[1] * other[3])
+    let exp = (1. - g[0]) * (1. - g[2]) * (1. - g[3]) * g[1] * other[3];
+    if exp == 0. {
+        20.
+    } else {
+        20. * 12.5f32.powf(exp)
+    }
 }
 
+#[inline]
 fn power(f: &Frame, g: [[f32; 4]; 2]) -> [[f32; 3]; 2] {
     power_with_filters(f, g, [highpass(g[0], g[1]), highpass(g[1], g[0])])
 }
 
+const HP20_DENOM: [f32; 3] = {
+    let d0 = 20f32 / 70.;
+    let d1 = 20f32 / 600.;
+    let d2 = 20f32 / 5000.;
+    [
+        1. + (d0 * d0) * (d0 * d0),
+        1. + (d1 * d1) * (d1 * d1),
+        1. + (d2 * d2) * (d2 * d2),
+    ]
+};
+
+#[inline(always)]
 fn power_with_filters(f: &Frame, g: [[f32; 4]; 2], highpass: [f32; 2]) -> [[f32; 3]; 2] {
-    std::array::from_fn(|d| {
-        std::array::from_fn(|b| {
-            (0..4)
-                .map(|s| f.bands[d][s][b] * g[d][s].powi(2))
-                .sum::<f32>()
-                / (1. + (highpass[d] / [70f32, 600., 5000.][b]).powi(4))
-        })
-    })
+    #[inline(always)]
+    fn deck(bands: &[[f32; 3]; 4], gd: [f32; 4], hp: f32) -> [f32; 3] {
+        let g0 = gd[0] * gd[0];
+        let g1 = gd[1] * gd[1];
+        let g2 = gd[2] * gd[2];
+        let g3 = gd[3] * gd[3];
+        let denom = if hp == 20. {
+            HP20_DENOM
+        } else {
+            let r0 = hp / 70.;
+            let r1 = hp / 600.;
+            let r2 = hp / 5000.;
+            [
+                1. + (r0 * r0) * (r0 * r0),
+                1. + (r1 * r1) * (r1 * r1),
+                1. + (r2 * r2) * (r2 * r2),
+            ]
+        };
+        [
+            (bands[0][0] * g0 + bands[1][0] * g1 + bands[2][0] * g2 + bands[3][0] * g3) / denom[0],
+            (bands[0][1] * g0 + bands[1][1] * g1 + bands[2][1] * g2 + bands[3][1] * g3) / denom[1],
+            (bands[0][2] * g0 + bands[1][2] * g1 + bands[2][2] * g2 + bands[3][2] * g3) / denom[2],
+        ]
+    }
+    [
+        deck(&f.bands[0], g[0], highpass[0]),
+        deck(&f.bands[1], g[1], highpass[1]),
+    ]
 }
 
 #[cfg(test)]
@@ -89,6 +128,27 @@ fn bar_at(source: &Polyline, sec: f32) -> f32 {
     a.0 + (b.0 - a.0) * ((sec - a.1) / (b.1 - a.1).max(1e-6)).clamp(0., 1.)
 }
 
+#[inline]
+fn bar_at_hint(source: &Polyline, hint: &mut usize, sec: f32) -> f32 {
+    let nodes = &source.nodes;
+    let last = nodes.len() - 1;
+    let mut i = *hint;
+    if i > nodes.len() || (i > 0 && !(nodes[i - 1].1 < sec)) {
+        i = nodes.partition_point(|p| p.1 < sec);
+    } else {
+        while i < nodes.len() && nodes[i].1 < sec {
+            i += 1;
+        }
+    }
+    *hint = i;
+    let i = i.min(last);
+    if i == 0 {
+        return nodes[0].0;
+    }
+    let (a, b) = (nodes[i - 1], nodes[i]);
+    a.0 + (b.0 - a.0) * ((sec - a.1) / (b.1 - a.1).max(1e-6)).clamp(0., 1.)
+}
+
 /// A legacy vocal carry uses the same fine rest/held-note evidence as the
 /// fitted part solver, over its complete quarter-bar dry-voice release.
 pub(crate) fn voice_release_after(
@@ -103,6 +163,8 @@ pub(crate) fn voice_release_after(
         .map(|f| f.start)
 }
 
+pub(crate) use evaluation::Metrics;
+
 /// Return a measured arrangement when a feasible part schedule exists. Other
 /// candidate arrangements still pass the same final foreground/voice checks.
 pub(crate) fn arrange(
@@ -110,7 +172,7 @@ pub(crate) fn arrange(
     ctx: &PlanContext<'_>,
     tonality: Tonality,
     duration_reward: impl Fn(f32) -> f32 + Sync,
-) -> Option<()> {
+) -> Option<Metrics> {
     let n = p.summary.as_ref()?.length_bars as f32;
     if n < 4. {
         return None;
@@ -161,7 +223,7 @@ pub(crate) fn arrange(
         participation.as_deref(),
         &duration_reward,
     );
-    let (best, best_cost) = evaluation::choose(
+    let (best, best_cost, metrics) = evaluation::choose(
         p,
         ctx,
         &frames,
@@ -175,5 +237,5 @@ pub(crate) fn arrange(
     // This is a deduction, so the caller's cheap score upper-bound remains
     // valid. An attractive nominal overlap cannot outrank its audible fit.
     p.summary.as_mut()?.score -= best_cost;
-    Some(())
+    Some(metrics)
 }

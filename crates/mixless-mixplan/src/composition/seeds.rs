@@ -31,7 +31,7 @@ pub(super) fn candidates(
         handoff,
         participation,
         duration_reward,
-        !cfg!(feature = "trace"),
+        !cfg!(feature = "trace") && !crate::order::parallel::busy(),
     )
 }
 
@@ -57,14 +57,15 @@ pub(super) fn generate(
     let job = |index: usize| {
         let mut windows = crate::melody::Search::new(ctx, p, n);
         let mut candidates = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut consider = |shape: Shape| {
+        let mut seen = search::FxHashSet::default();
+        let mut local_rejected = search::FxHashSet::default();
+        let mut consider = |local_rejected: &mut search::FxHashSet<[u32; 12]>, shape: Shape| {
             let key = search::key(&shape);
             if !seen.insert(key) {
                 return;
             }
             // Count the audible overlap, not a reserved playback window.
-            if let Some(c) = costs.get(&shape) {
+            if let Some(c) = costs.get_with_local(&shape, local_rejected) {
                 let base = (c / 100.).min(0.1);
                 let upper = participation.as_ref().map_or(n, |samples| {
                     participation::upper(samples, &shape, reference)
@@ -79,7 +80,7 @@ pub(super) fn generate(
         };
         if index == 4 {
             for shape in alternatives::shapes(&mut windows, p, ctx, voices, tonality, n) {
-                consider(shape);
+                consider(&mut local_rejected, shape);
             }
         } else {
             let tonal = [handoff - 4., handoff, handoff + 4., protected][index].clamp(1., n - 0.5);
@@ -123,22 +124,20 @@ pub(super) fn generate(
                     // Coordinate descent, with independent widths on the two decks.
                     // Voice fades stay inside measured silent breaths and bass stays
                     // complementary, so neither can be stretched into an unsafe line.
-                    for part in [1] {
+                    let shared = search::shape_shared_key(&shape);
+                    if !local_rejected.contains(&shared) {
                         for deck in 0..2 {
+                            if deck == 1 && local_rejected.contains(&shared) {
+                                break;
+                            }
                             let mut selected = shape;
                             let mut trials = [shape; 5];
                             for (i, width) in [0.5, 1., 2., 4.].into_iter().enumerate() {
                                 let mut variant = shape;
-                                if !harmonic && part == 2 && deck == 0 {
-                                    variant[deck][part].start =
-                                        (variant[deck][part].end - width).max(0.);
-                                } else {
-                                    variant[deck][part].end =
-                                        (variant[deck][part].start + width).min(n);
-                                }
+                                variant[deck][1].end = (variant[deck][1].start + width).min(n);
                                 trials[i + 1] = variant;
                             }
-                            let scores = costs.batch(&trials);
+                            let scores = costs.batch_drums(&trials, &mut local_rejected);
                             let mut current = scores[0].unwrap_or(f32::INFINITY);
                             for (variant, score) in trials.into_iter().zip(scores).skip(1) {
                                 if let Some(c) = score.filter(|c| *c < current - 1e-4) {
@@ -164,7 +163,7 @@ pub(super) fn generate(
                         )
                     };
                     for shape in shapes {
-                        consider(shape);
+                        consider(&mut local_rejected, shape);
                     }
                 }
             }
@@ -176,7 +175,7 @@ pub(super) fn generate(
     } else {
         crate::order::parallel::map(5, |i| evidence.run(|| job(i)))
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = search::FxHashSet::default();
     groups
         .into_iter()
         .flatten()

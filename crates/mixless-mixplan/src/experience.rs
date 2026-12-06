@@ -2,7 +2,7 @@
 use mixless_protocol::MixPlan;
 mod continuity;
 mod entry;
-mod signal;
+pub(crate) mod signal;
 pub(crate) use continuity::{continuity, minimum_bar_foreground_retention};
 pub(crate) use entry::arrival_debt;
 pub use entry::established_entry;

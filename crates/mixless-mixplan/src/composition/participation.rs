@@ -1,5 +1,5 @@
 //! An optimistic overlap bound avoids rendering schedules that cannot win.
-use super::{gains, Shape};
+use super::{cost::envelopes::gains, Shape};
 use crate::PlanContext;
 use mixless_protocol::MixPlan;
 

@@ -5,10 +5,10 @@ use crate::{PlanContext, PlannerOptions};
 use mixless_protocol::{MixPlan, TrackAnalysis};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     marker::PhantomData,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 mod key;
@@ -40,8 +40,23 @@ struct Values {
     evictions: usize,
 }
 
+#[derive(Default)]
+struct TrackCache {
+    power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
+    audible_ref: OnceLock<Option<f32>>,
+    peaks: OnceLock<mixless_protocol::TrackPeaks>,
+    instruments: OnceLock<mixless_protocol::TrackInstruments>,
+    validated: OnceLock<Result<(), &'static str>>,
+    bar_floor: OnceLock<f32>,
+    energy_ref: OnceLock<Option<f32>>,
+    melody_edges: OnceLock<Vec<f32>>,
+    grid: OnceLock<Arc<crate::smooth::GridCache>>,
+    tonal_frames: OnceLock<Arc<mixless_protocol::TonalCache>>,
+    kit_level: OnceLock<f32>,
+}
+
 struct Shared {
-    tracks: HashSet<usize>,
+    tracks: HashMap<usize, Arc<TrackCache>>,
     values: Mutex<Values>,
     sources: crate::evidence::Sources,
     limits: Limits,
@@ -64,15 +79,20 @@ impl<'a> Session<'a> {
                 .filter(|s| {
                     tracks
                         .iter()
-                        .all(|t| s.tracks.contains(&(*t as *const _ as usize)))
+                        .all(|t| s.tracks.contains_key(&(*t as *const _ as usize)))
                 })
                 .cloned()
         });
         let owner = existing.is_none();
         Self {
             shared: existing.unwrap_or_else(|| {
+                let mut map = HashMap::with_capacity(tracks.len());
+                for t in tracks {
+                    map.entry(*t as *const _ as usize)
+                        .or_insert_with(|| Arc::new(TrackCache::default()));
+                }
                 Arc::new(Shared {
-                    tracks: tracks.iter().map(|t| *t as *const _ as usize).collect(),
+                    tracks: map,
                     values: Mutex::new(Values::default()),
                     sources: crate::evidence::Sources::default(),
                     limits: Limits::for_tracks(tracks.len()),
@@ -127,10 +147,119 @@ pub(crate) fn sources(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<crate::evi
             .filter(|s| {
                 [a, b]
                     .iter()
-                    .all(|t| s.tracks.contains(&(*t as *const _ as usize)))
+                    .all(|t| s.tracks.contains_key(&(*t as *const _ as usize)))
             })
             .map(|s| s.sources.clone())
     })
+}
+
+fn track_cache(t: &TrackAnalysis) -> Option<Arc<TrackCache>> {
+    if cfg!(feature = "trace") {
+        return None;
+    }
+    let key = t as *const _ as usize;
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|s| s.tracks.get(&key).cloned())
+    })
+}
+
+pub(crate) fn track_power(t: &TrackAnalysis) -> Option<Arc<crate::level::evidence::TrackPower>> {
+    let cache = track_cache(t)?;
+    Some(Arc::clone(
+        cache
+            .power
+            .get_or_init(|| crate::level::evidence::TrackPower::new(t)),
+    ))
+}
+
+pub(crate) fn audible_reference(t: &TrackAnalysis) -> Option<Option<f32>> {
+    let cache = track_cache(t)?;
+    Some(
+        *cache
+            .audible_ref
+            .get_or_init(|| crate::experience::signal::measure_reference(t)),
+    )
+}
+
+pub(crate) fn track_peaks(t: &TrackAnalysis) -> Option<mixless_protocol::TrackPeaks> {
+    let cache = track_cache(t)?;
+    Some(
+        cache
+            .peaks
+            .get_or_init(|| mixless_protocol::TrackPeaks::new(t))
+            .clone(),
+    )
+}
+
+pub(crate) fn track_instruments(t: &TrackAnalysis) -> Option<mixless_protocol::TrackInstruments> {
+    let cache = track_cache(t)?;
+    Some(
+        cache
+            .instruments
+            .get_or_init(|| mixless_protocol::TrackInstruments::new(t))
+            .clone(),
+    )
+}
+
+pub(crate) fn validate_track(
+    t: &TrackAnalysis,
+    check: impl FnOnce(&TrackAnalysis) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if let Some(cache) = track_cache(t) {
+        return *cache.validated.get_or_init(|| check(t));
+    }
+    check(t)
+}
+
+pub(crate) fn bar_floor(t: &TrackAnalysis, compute: impl FnOnce(&TrackAnalysis) -> f32) -> f32 {
+    if let Some(cache) = track_cache(t) {
+        return *cache.bar_floor.get_or_init(|| compute(t));
+    }
+    compute(t)
+}
+
+pub(crate) fn energy_reference(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> Option<f32>,
+) -> Option<f32> {
+    if let Some(cache) = track_cache(t) {
+        return *cache.energy_ref.get_or_init(|| compute(t));
+    }
+    compute(t)
+}
+
+pub(crate) fn melody_edges(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> Vec<f32>,
+) -> Vec<f32> {
+    if let Some(cache) = track_cache(t) {
+        return cache.melody_edges.get_or_init(|| compute(t)).clone();
+    }
+    compute(t)
+}
+
+pub(crate) fn grid_cache(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::smooth::GridCache,
+) -> Option<Arc<crate::smooth::GridCache>> {
+    let cache = track_cache(t)?;
+    Some(Arc::clone(cache.grid.get_or_init(|| Arc::new(compute(t)))))
+}
+
+pub(crate) fn tonal_cache(t: &TrackAnalysis) -> Option<Arc<mixless_protocol::TonalCache>> {
+    let cache = track_cache(t)?;
+    Some(Arc::clone(cache.tonal_frames.get_or_init(|| {
+        Arc::new(mixless_protocol::TonalCache::new(t))
+    })))
+}
+
+pub(crate) fn kit_level(t: &TrackAnalysis, compute: impl FnOnce(&TrackAnalysis) -> f32) -> f32 {
+    if let Some(cache) = track_cache(t) {
+        return *cache.kit_level.get_or_init(|| compute(t));
+    }
+    compute(t)
 }
 
 pub(crate) fn plans(
@@ -146,7 +275,7 @@ pub(crate) fn plans(
     let Some(shared) = shared.filter(|s| {
         [ctx.outgoing, ctx.incoming]
             .iter()
-            .all(|t| s.tracks.contains(&(*t as *const _ as usize)))
+            .all(|t| s.tracks.contains_key(&(*t as *const _ as usize)))
     }) else {
         return compute();
     };

@@ -83,17 +83,55 @@ pub(super) fn prepare(
     // A bridge replaces the next phrase's downbeat. Starting B on A's last
     // beat anticipates that downbeat and sounds like a one-beat phrase error.
     let start_b = if blend || loop_roll { 0. } else { n };
+    let bpm_at_hint = |t: &TrackAnalysis, hint: &mut usize, beat: f32| -> f32 {
+        let segs = &t.tempo.segments;
+        let mut raw = t.tempo.global_bpm;
+        if !segs.is_empty() {
+            let mut idx = (*hint).min(segs.len() - 1);
+            if beat < segs[idx].start_beat {
+                idx = 0;
+            }
+            while idx < segs.len() && beat >= segs[idx].end_beat {
+                idx += 1;
+            }
+            if idx < segs.len() {
+                *hint = idx;
+                if beat >= segs[idx].start_beat && beat < segs[idx].end_beat && segs[idx].bpm > 0.0
+                {
+                    raw = segs[idx].bpm;
+                }
+            }
+        }
+        if raw.is_finite() && raw > 0.0 {
+            raw.clamp(20.0, 400.0)
+        } else {
+            120.0
+        }
+    };
+    let mut seg_a = 0usize;
+    let mut seg_b = 0usize;
+    let meter_a = ga.meter();
+    let const_bpm = (log_change == 0.).then(|| {
+        let bpm = bpm_start_log.exp();
+        (bpm, bpm.ln())
+    });
     for j in 0..=n as usize * 64 {
         let u = j as f32 / 64.;
-        let ba = start_beat + u * ga.meter();
+        let ba = start_beat + u * meter_a;
         let ta = ga.sec(ba);
-        let bpm = if blend {
-            (bpm_start_log + log_change * ease(u / n)).exp()
+        let bpm_a_nat = bpm_at_hint(a, &mut seg_a, ba);
+        let (bpm, bpm_log) = if blend {
+            if let Some((cb, cbl)) = const_bpm {
+                (cb, cbl)
+            } else {
+                let b = (bpm_start_log + log_change * ease(u / n)).exp();
+                (b, b.ln())
+            }
         } else {
-            ga.bpm(ba) * ctx.offset_a.rate
+            (bpm_a_nat * ctx.offset_a.rate, 0.)
         };
         let ra = if blend {
-            bpm / ga.bpm(ba)
+            bpm / bpm_a_nat
         } else {
             ctx.offset_a.rate
         };
@@ -105,7 +143,9 @@ pub(super) fn prepare(
             if dt <= 0. {
                 return miss!();
             }
-            max_slope = max_slope.max((bpm.ln() - prev_log).abs() / dt as f32);
+            if blend {
+                max_slope = max_slope.max((bpm_log - prev_log).abs() / dt as f32);
+            }
             wall += dt;
         }
         clock.nodes.push((u, wall as f32));
@@ -113,9 +153,9 @@ pub(super) fn prepare(
         master.nodes.push((u, bpm));
         lanes.rate_a.nodes.push((u, ra));
         if blend {
-            let bb = input + u * ga.meter() * factor;
+            let bb = input + u * meter_a * factor;
             source_b.nodes.push((u, gb.sec(bb)));
-            let rb = bpm * factor / gb.bpm(bb);
+            let rb = bpm * factor / bpm_at_hint(b, &mut seg_b, bb);
             if !(0.5..=2.).contains(&ra)
                 || !(0.5..=2.).contains(&rb)
                 || !(0.88..=1.12).contains(&(rb / ctx.offset_b.rate))
@@ -126,7 +166,7 @@ pub(super) fn prepare(
         }
         prev_a = ta as f64;
         prev_rate = ra as f64;
-        prev_log = bpm.ln();
+        prev_log = bpm_log;
     }
     if blend && max_slope > MAX_LOG_TEMPO_PER_SEC * 1.02 {
         return miss!();

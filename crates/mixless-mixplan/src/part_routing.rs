@@ -1,6 +1,7 @@
 //! Factor audible part envelopes through the mixer's equal-power crossfader.
 //! Channel level is cleared after routing has reached the receiving deck.
 
+#[derive(Clone, Copy)]
 pub(crate) struct Routing {
     pub crossfader: f32,
     pub gain_db: f32,
@@ -22,7 +23,11 @@ pub(crate) fn route(parts: [[f32; 4]; 2]) -> Routing {
     Routing {
         crossfader,
         gain_db: if power > 0. {
-            10. * gain_power.log10()
+            if gain_power == 1. {
+                0.
+            } else {
+                10. * gain_power.log10()
+            }
         } else {
             0.
         },

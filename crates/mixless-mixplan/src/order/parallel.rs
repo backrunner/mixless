@@ -2,9 +2,47 @@
 //! Nested requests stay on their caller's pool and retain exact search order.
 use rayon::prelude::*;
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    OnceLock,
+};
 
 thread_local! { static PLAYBACK: Cell<bool> = const { Cell::new(false) }; }
+static BACKGROUND_PENDING: AtomicUsize = AtomicUsize::new(0);
+static PLAYBACK_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+fn pending_counter(playback: bool) -> &'static AtomicUsize {
+    if playback {
+        &PLAYBACK_PENDING
+    } else {
+        &BACKGROUND_PENDING
+    }
+}
+
+/// True when outer parallel work already saturates the caller's worker pool,
+/// so nested fan-out would only add scheduling overhead and speculative replay.
+pub(crate) fn saturated() -> bool {
+    let Some(pool) = pool() else {
+        return true;
+    };
+    let workers = pool.current_num_threads();
+    pending_counter(PLAYBACK.get()).load(Ordering::Relaxed) >= workers
+}
+
+/// True when the pool already has enough concurrent outer work that micro-level
+/// fan-out (e.g. per-candidate seed/evaluation chunks) causes Rayon wake/yield
+/// thrashing instead of useful speedup.
+pub(crate) fn busy() -> bool {
+    let Some(pool) = pool() else {
+        return true;
+    };
+    let workers = pool.current_num_threads();
+    pending_counter(PLAYBACK.get()).load(Ordering::Relaxed) >= (workers * 3 / 4).max(4)
+}
+
+pub(crate) fn workers() -> usize {
+    pool().map_or(1, |p| p.current_num_threads())
+}
 
 struct Scope(bool);
 impl Scope {
@@ -60,12 +98,47 @@ pub(crate) fn map<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
     };
     let scheduling = crate::scheduling::Scheduling::current();
     let playback = PLAYBACK.get();
+    let counter = pending_counter(playback);
+    let remaining = AtomicUsize::new(count);
+    counter.fetch_add(count, Ordering::Relaxed);
+    struct PendingGuard<'a> {
+        counter: &'static AtomicUsize,
+        remaining: &'a AtomicUsize,
+    }
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            let left = self.remaining.swap(0, Ordering::Relaxed);
+            if left > 0 {
+                self.counter.fetch_sub(left, Ordering::Relaxed);
+            }
+        }
+    }
+    struct ItemDone<'a> {
+        counter: &'static AtomicUsize,
+        remaining: &'a AtomicUsize,
+    }
+    impl Drop for ItemDone<'_> {
+        fn drop(&mut self) {
+            if self.remaining.fetch_sub(1, Ordering::Relaxed) > 0 {
+                self.counter.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let _pending = PendingGuard {
+        counter,
+        remaining: &remaining,
+    };
     let f = &f;
+    let remaining_ref = &remaining;
     crate::memo::with_workers(|memo| {
         pool.install(|| {
             (0..count)
                 .into_par_iter()
                 .map(|i| {
+                    let _done = ItemDone {
+                        counter,
+                        remaining: remaining_ref,
+                    };
                     let _scope = Scope::enter(playback);
                     let _scheduling = scheduling.enter();
                     let _memo = memo.enter();

@@ -14,10 +14,13 @@ pub(super) fn reference(t: &TrackAnalysis) -> Option<f32> {
     {
         return value.1;
     }
+    if let Some(value) = crate::memo::audible_reference(t) {
+        return value;
+    }
     measure_reference(t)
 }
 
-fn measure_reference(t: &TrackAnalysis) -> Option<f32> {
+pub(crate) fn measure_reference(t: &TrackAnalysis) -> Option<f32> {
     let mut powers: Vec<_> = t
         .stems
         .as_ref()?
@@ -72,6 +75,199 @@ impl Drop for Scope<'_> {
     }
 }
 
+pub(super) struct DeckCursors<'a> {
+    source: crate::cursor::PolylineCursor<'a>,
+    gain: crate::cursor::PolylineCursor<'a>,
+    eq: [crate::cursor::PolylineCursor<'a>; 3],
+    lp: crate::cursor::PolylineCursor<'a>,
+    hp: crate::cursor::PolylineCursor<'a>,
+    stems: Option<[crate::cursor::PolylineCursor<'a>; 4]>,
+}
+
+pub(super) struct Sampler<'a> {
+    plan: &'a MixPlan,
+    xfader: crate::cursor::PolylineCursor<'a>,
+    decks: [DeckCursors<'a>; 2],
+}
+
+impl<'a> Sampler<'a> {
+    pub(super) fn new(p: &'a MixPlan) -> Self {
+        let l = &p.lanes;
+        let deck =
+            |source,
+             gain,
+             eq: &'a mixless_protocol::EqLane,
+             filter: &'a mixless_protocol::FilterLane,
+             stems: Option<&'a [mixless_protocol::Polyline; 4]>| DeckCursors {
+                source: crate::cursor::PolylineCursor::new(source),
+                gain: crate::cursor::PolylineCursor::new(gain),
+                eq: [
+                    crate::cursor::PolylineCursor::new(&eq.low),
+                    crate::cursor::PolylineCursor::new(&eq.mid),
+                    crate::cursor::PolylineCursor::new(&eq.high),
+                ],
+                lp: crate::cursor::PolylineCursor::new(&filter.lp_hz),
+                hp: crate::cursor::PolylineCursor::new(&filter.hp_hz),
+                stems: stems
+                    .map(|s| std::array::from_fn(|i| crate::cursor::PolylineCursor::new(&s[i]))),
+            };
+        Self {
+            plan: p,
+            xfader: crate::cursor::PolylineCursor::new(&l.xfader),
+            decks: [
+                deck(
+                    &p.outgoing_source,
+                    &l.gain_a,
+                    &l.eq_a,
+                    &l.filter_a,
+                    p.stem_mix.as_ref().map(|s| &s.outgoing),
+                ),
+                deck(
+                    &p.incoming_source,
+                    &l.gain_b,
+                    &l.eq_b,
+                    &l.filter_b,
+                    p.stem_mix.as_ref().map(|s| &s.incoming),
+                ),
+            ],
+        }
+    }
+
+    #[inline]
+    pub(super) fn sample_pair(
+        &mut self,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        u: f32,
+    ) -> Option<[Sample; 2]> {
+        let x = ((self.xfader.sample(u) + 1.) * 0.5).clamp(0., 1.);
+        let s0 = self.sample_side(a, 0, u, 1. - x)?;
+        let s1 = self.sample_side(
+            b,
+            1,
+            u,
+            if u + 0.0001 >= self.plan.incoming_start_bar {
+                x
+            } else {
+                0.
+            },
+        )?;
+        Some([s0, s1])
+    }
+
+    #[inline]
+    pub(super) fn sample_incoming(&mut self, b: &TrackAnalysis, u: f32) -> Option<Sample> {
+        let x = ((self.xfader.sample(u) + 1.) * 0.5).clamp(0., 1.);
+        let fader = if u + 0.0001 >= self.plan.incoming_start_bar {
+            x
+        } else {
+            0.
+        };
+        self.sample_side(b, 1, u, fader)
+    }
+
+    #[inline]
+    pub(super) fn source_a(&mut self, u: f32) -> f32 {
+        if !self.plan.outgoing_source.nodes.is_empty() {
+            self.decks[0].source.sample(u)
+        } else {
+            self.plan.source_seconds_at(false, u)
+        }
+    }
+
+    fn sample_side(
+        &mut self,
+        t: &TrackAnalysis,
+        side: usize,
+        u: f32,
+        fader: f32,
+    ) -> Option<Sample> {
+        let d = &mut self.decks[side];
+        let source = if side == 0 && !self.plan.outgoing_source.nodes.is_empty()
+            || side == 1 && !self.plan.incoming_source.nodes.is_empty()
+        {
+            d.source.sample(u)
+        } else {
+            self.plan.source_seconds_at(side == 1, u)
+        };
+        t.stems.as_ref()?;
+        if source >= t.duration_sec {
+            return Some(Sample {
+                raw: [0.; 4],
+                heard: [0.; 4],
+                voice: false,
+            });
+        }
+        let (frame, power) = crate::level::evidence::frame(t, source)?;
+        let mut result = Sample {
+            raw: [0.; 4],
+            heard: [0.; 4],
+            voice: frame.vocal_activity >= 0.2,
+        };
+        if fader == 0. {
+            for stem in 0..3 {
+                for band in 0..3 {
+                    let part = if stem == 2 && band == 0 { 3 } else { stem };
+                    result.raw[part] += power[stem][band];
+                }
+            }
+            return Some(result);
+        }
+        let eq = [d.eq[0].sample(u), d.eq[1].sample(u), d.eq[2].sample(u)];
+        let gain = d.gain.sample(u);
+        let lp = d.lp.sample_log(u).max(1.);
+        let hp = d.hp.sample_log(u).max(1.);
+        let filter_power = [70f32, 600., 5000.]
+            .map(|hz| 1. / ((1. + (hz / lp).powi(4)) * (1. + (hp / hz).powi(4))));
+        let g0 = gain + eq[0];
+        let gp0 = if g0 == 0. { 1. } else { 10f32.powf(g0 / 10.) };
+        let gp1 = if eq[1] == eq[0] {
+            gp0
+        } else {
+            let g1 = gain + eq[1];
+            if g1 == 0. {
+                1.
+            } else {
+                10f32.powf(g1 / 10.)
+            }
+        };
+        let gp2 = if eq[2] == eq[1] {
+            gp1
+        } else if eq[2] == eq[0] {
+            gp0
+        } else {
+            let g2 = gain + eq[2];
+            if g2 == 0. {
+                1.
+            } else {
+                10f32.powf(g2 / 10.)
+            }
+        };
+        let gain_power = [gp0, gp1, gp2];
+        let stem_gain: [f32; 4] = match &mut d.stems {
+            Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
+            None => [1.; 4],
+        };
+        let stem_p2 = [
+            stem_gain[0] * stem_gain[0],
+            stem_gain[1] * stem_gain[1],
+            stem_gain[2] * stem_gain[2],
+            stem_gain[3] * stem_gain[3],
+        ];
+        for stem in 0..3 {
+            for band in 0..3 {
+                let part = if stem == 2 && band == 0 { 3 } else { stem };
+                let raw = power[stem][band];
+                result.raw[part] += raw;
+                result.heard[part] +=
+                    raw * fader * gain_power[band] * stem_p2[part] * filter_power[band];
+            }
+        }
+        Some(result)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn sample(p: &MixPlan, t: &TrackAnalysis, side: usize, u: f32) -> Option<Sample> {
     let source = p.source_seconds_at(side == 1, u);
     t.stems.as_ref()?;
@@ -142,4 +338,94 @@ pub(super) fn bar_at(p: &MixPlan, sec: f32) -> f32 {
     }
     let (a, b) = (source.nodes[i - 1], source.nodes[i]);
     a.0 + (b.0 - a.0) * ((sec - a.1) / (b.1 - a.1).max(1e-6)).clamp(0., 1.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mixless_protocol::{MixPlanSummary, Polyline, SectionLabel, StemMix, StrategyId};
+
+    #[test]
+    fn sampler_matches_stateless_sample_forward_and_reverse_bit_for_bit() {
+        let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+            1,
+            120.,
+            "8A",
+            SectionLabel::Outro,
+            32,
+            0.8,
+            0.2,
+        ));
+        let b = a.clone();
+        a.track_id = mixless_protocol::TrackId(1);
+        let mut p = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.9,
+                used_fallback: false,
+                length_bars: 8,
+            }),
+            outgoing_source: Polyline {
+                nodes: vec![(0., 8.), (8., 24.)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0., 0.), (8., 16.)],
+            },
+            ..Default::default()
+        };
+        p.lanes.xfader = Polyline {
+            nodes: vec![(0., -1.), (4., 0.), (8., 1.)],
+        };
+        p.lanes.gain_a = Polyline {
+            nodes: vec![(0., 0.), (4., -1.5), (8., -3.)],
+        };
+        p.lanes.gain_b = Polyline {
+            nodes: vec![(0., -2.), (4., -1.), (8., 0.)],
+        };
+        p.lanes.eq_b.mid = Polyline {
+            nodes: vec![(0., -6.), (4., -3.), (8., 0.)],
+        };
+        p.lanes.filter_b.lp_hz = Polyline {
+            nodes: vec![(0., 20000.), (8., 20000.)],
+        };
+        p.lanes.filter_b.hp_hz = Polyline {
+            nodes: vec![(0., 20.), (4., 20.), (8., 20.)],
+        };
+        p.stem_mix = Some(StemMix {
+            outgoing: std::array::from_fn(|_| Polyline {
+                nodes: vec![(0., 1.), (8., 0.)],
+            }),
+            incoming: std::array::from_fn(|_| Polyline {
+                nodes: vec![(0., 0.), (8., 1.)],
+            }),
+        });
+        let mut sampler = Sampler::new(&p);
+        // Forward pair sweep
+        for i in 0..=64 {
+            let u = i as f32 / 8.;
+            let [s0, s1] = sampler.sample_pair(&a, &b, u).unwrap();
+            let e0 = sample(&p, &a, 0, u).unwrap();
+            let e1 = sample(&p, &b, 1, u).unwrap();
+            for s in 0..4 {
+                assert_eq!(s0.raw[s].to_bits(), e0.raw[s].to_bits());
+                assert_eq!(s0.heard[s].to_bits(), e0.heard[s].to_bits());
+                assert_eq!(s1.raw[s].to_bits(), e1.raw[s].to_bits());
+                assert_eq!(s1.heard[s].to_bits(), e1.heard[s].to_bits());
+            }
+            assert_eq!(s0.voice, e0.voice);
+            assert_eq!(s1.voice, e1.voice);
+        }
+        // Reverse incoming sweep (as in `established_entry`)
+        for i in (0..64).rev() {
+            let u = (i as f32 + 0.5) / 8.;
+            let got = sampler.sample_incoming(&b, u).unwrap();
+            let exp = sample(&p, &b, 1, u).unwrap();
+            for s in 0..4 {
+                assert_eq!(got.raw[s].to_bits(), exp.raw[s].to_bits());
+                assert_eq!(got.heard[s].to_bits(), exp.heard[s].to_bits());
+            }
+            assert_eq!(got.voice, exp.voice);
+        }
+    }
 }

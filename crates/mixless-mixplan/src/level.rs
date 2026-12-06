@@ -12,18 +12,41 @@ pub(crate) mod routed;
 /// 2 kHz) for the filter responses, Hz.
 const CENTRES: [f32; 3] = [70., 600., 5000.];
 
+#[inline]
 fn lin(db: f32) -> f32 {
     if db <= -90. {
         0.
+    } else if db == 0. {
+        1.
     } else {
         10f32.powf(db / 20.)
     }
 }
 
-/// Second-order magnitude of the channel filters at `hz`.
+#[cfg(test)]
+#[inline]
 fn filter_gain(lp: f32, hp: f32, hz: f32) -> f32 {
     let low = 1. / (1. + (hz / lp.max(1.)).powi(4)).sqrt();
     let high = 1. / (1. + (hp.max(1.) / hz).powi(4)).sqrt();
+    low * high
+}
+
+/// Second-order magnitude of the channel filters at `CENTRES[band]`.
+#[inline]
+fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
+    static NEUTRAL_LP: std::sync::OnceLock<[f32; 3]> = std::sync::OnceLock::new();
+    static NEUTRAL_HP: std::sync::OnceLock<[f32; 3]> = std::sync::OnceLock::new();
+    let hz = CENTRES[band];
+    let low = if lp == 20000. {
+        NEUTRAL_LP.get_or_init(|| CENTRES.map(|c| 1. / (1. + (c / 20000.).powi(4)).sqrt()))[band]
+    } else {
+        1. / (1. + (hz / lp.max(1.)).powi(4)).sqrt()
+    };
+    let high = if hp == 20. {
+        NEUTRAL_HP.get_or_init(|| CENTRES.map(|c| 1. / (1. + (20. / c).powi(4)).sqrt()))[band]
+    } else {
+        1. / (1. + (hp.max(1.) / hz).powi(4)).sqrt()
+    };
     low * high
 }
 
@@ -56,8 +79,7 @@ fn bands(t: &TrackAnalysis, sec: f32, stems: Option<[f32; 4]>) -> [f32; 3] {
     raw.map(|p| p / total * bar.rms * bar.rms)
 }
 
-/// The analysed instrument low band is the available bass proxy; do not
-/// average a muted bass into the heard melody's mid/high gain.
+#[cfg(test)]
 fn parts(mix: &[Polyline; 4], u: f32) -> [f32; 4] {
     std::array::from_fn(|i| mix[i].sample(u).clamp(0., 1.))
 }
@@ -118,16 +140,158 @@ pub(crate) fn foreground_power(
     b.stems.as_ref()?;
     Some(routed::foreground(plan, a, b, u, || {
         let mask = [1., 0., 1., 0.];
-        let raw = [
-            bands(a, plan.outgoing_source.sample(u), Some(mask))
-                .iter()
-                .sum(),
-            bands(b, plan.incoming_source.sample(u), Some(mask))
-                .iter()
-                .sum(),
-        ];
-        (raw, routed_power(plan, a, b, u, mask))
+        with_controls(plan, a, b, u, |controls| {
+            let tracks = [a, b];
+            let raw = std::array::from_fn(|d| {
+                let p = controls[d]
+                    .and_then(|c| {
+                        evidence::bands_from_indices(
+                            tracks[d],
+                            &c.nearby_idx,
+                            c.nearby_count,
+                            Some(mask),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let src = if d == 0 {
+                            plan.outgoing_source.sample(u)
+                        } else {
+                            plan.incoming_source.sample(u)
+                        };
+                        bands(tracks[d], src, Some(mask))
+                    });
+                p[0] + p[1] + p[2]
+            });
+            let heard = apply_controls(controls, a, b, mask);
+            (raw, heard)
+        })
     }))
+}
+
+fn with_controls<T>(
+    plan: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    u: f32,
+    use_controls: impl FnOnce(&routed::Controls) -> T,
+) -> T {
+    routed::with_controls(
+        plan,
+        a,
+        b,
+        u,
+        |hints, pre_sources| {
+            use crate::cursor::{
+                sample_shared as ss, sample_with_bracket as sb, sample_with_hint as sh,
+            };
+            let l = &plan.lanes;
+            let (xf, bracket) = sb(&l.xfader, &mut hints[0], u);
+            let x = (xf.clamp(-1., 1.) + 1.) * 0.5;
+            let compute_deck = |d: usize, hints: &mut [usize; 23]| -> Option<routed::Deck> {
+                let base = 1 + d * 11;
+                let (track, source, fader, gain, eq, filter, stem) = if d == 0 {
+                    (
+                        a,
+                        &plan.outgoing_source,
+                        (1. - x).sqrt(),
+                        &l.gain_a,
+                        &l.eq_a,
+                        &l.filter_a,
+                        plan.stem_mix.as_ref().map(|s| &s.outgoing),
+                    )
+                } else {
+                    if !(u + 0.0001 >= plan.incoming_start_bar) {
+                        return None;
+                    }
+                    (
+                        b,
+                        &plan.incoming_source,
+                        x.sqrt(),
+                        &l.gain_b,
+                        &l.eq_b,
+                        &l.filter_b,
+                        plan.stem_mix.as_ref().map(|s| &s.incoming),
+                    )
+                };
+                if source.nodes.is_empty() || fader <= 0. {
+                    return None;
+                }
+                let selected = match stem {
+                    None => [1.; 4],
+                    Some(s) => [
+                        ss(&s[0], &mut hints[base + 7], u, bracket).clamp(0., 1.),
+                        ss(&s[1], &mut hints[base + 8], u, bracket).clamp(0., 1.),
+                        ss(&s[2], &mut hints[base + 9], u, bracket).clamp(0., 1.),
+                        ss(&s[3], &mut hints[base + 10], u, bracket).clamp(0., 1.),
+                    ],
+                };
+                let g = fader * lin(ss(gain, &mut hints[base + 1], u, bracket));
+                let db0 = ss(&eq.low, &mut hints[base + 2], u, bracket);
+                let db1 = ss(&eq.mid, &mut hints[base + 3], u, bracket);
+                let db2 = ss(&eq.high, &mut hints[base + 4], u, bracket);
+                let eq0 = lin(db0);
+                let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+                let eq2 = if db2 == db1 {
+                    eq1
+                } else if db2 == db0 {
+                    eq0
+                } else {
+                    lin(db2)
+                };
+                let lp = ss(&filter.lp_hz, &mut hints[base + 5], u, bracket);
+                let hp = ss(&filter.hp_hz, &mut hints[base + 6], u, bracket);
+                let (src, nearby_idx, nearby_count) = match pre_sources {
+                    Some(s) => s[d],
+                    None => {
+                        let src = sh(source, &mut hints[base], u);
+                        let (idx, cnt) =
+                            evidence::nearby_indices(track, src).unwrap_or(([0; 4], 0));
+                        (src, idx, cnt)
+                    }
+                };
+                Some(routed::Deck {
+                    source: src,
+                    selected,
+                    multiplier: [
+                        (g * eq0 * filter_gain_band(lp, hp, 0)).powi(2),
+                        (g * eq1 * filter_gain_band(lp, hp, 1)).powi(2),
+                        (g * eq2 * filter_gain_band(lp, hp, 2)).powi(2),
+                    ],
+                    nearby_idx,
+                    nearby_count,
+                })
+            };
+            let d0 = compute_deck(0, hints);
+            let d1 = compute_deck(1, hints);
+            [d0, d1]
+        },
+        use_controls,
+    )
+}
+
+fn apply_controls(
+    controls: &routed::Controls,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    mask: [f32; 4],
+) -> [f32; 2] {
+    let tracks = [a, b];
+    let apply_one = |d: usize| -> f32 {
+        let Some(c) = controls[d] else {
+            return 0.;
+        };
+        let weights = [
+            c.selected[0] * mask[0],
+            c.selected[1] * mask[1],
+            c.selected[2] * mask[2],
+            c.selected[3] * mask[3],
+        ];
+        let p =
+            evidence::bands_from_indices(tracks[d], &c.nearby_idx, c.nearby_count, Some(weights))
+                .unwrap_or_else(|| bands(tracks[d], c.source, Some(weights)));
+        p[0] * c.multiplier[0] + p[1] * c.multiplier[1] + p[2] * c.multiplier[2]
+    };
+    [apply_one(0), apply_one(1)]
 }
 
 fn routed_power(
@@ -137,59 +301,8 @@ fn routed_power(
     u: f32,
     mask: [f32; 4],
 ) -> [f32; 2] {
-    let controls = routed::controls(plan, a, b, u, || {
-        let l = &plan.lanes;
-        let x = (l.xfader.sample(u).clamp(-1., 1.) + 1.) * 0.5;
-        std::array::from_fn(|d| {
-            let (source, fader, gain, eq, filter, stem) = if d == 0 {
-                (
-                    &plan.outgoing_source,
-                    (1. - x).sqrt(),
-                    &l.gain_a,
-                    &l.eq_a,
-                    &l.filter_a,
-                    plan.stem_mix.as_ref().map(|s| &s.outgoing),
-                )
-            } else {
-                if !(u + 0.0001 >= plan.incoming_start_bar) {
-                    return None;
-                }
-                (
-                    &plan.incoming_source,
-                    x.sqrt(),
-                    &l.gain_b,
-                    &l.eq_b,
-                    &l.filter_b,
-                    plan.stem_mix.as_ref().map(|s| &s.incoming),
-                )
-            };
-            if source.nodes.is_empty() || fader <= 0. {
-                return None;
-            }
-            let selected = stem.map_or([1.; 4], |s| parts(s, u));
-            let g = fader * lin(gain.sample(u));
-            let eqs = [eq.low.sample(u), eq.mid.sample(u), eq.high.sample(u)].map(lin);
-            let (lp, hp) = (filter.lp_hz.sample(u), filter.hp_hz.sample(u));
-            Some(routed::Deck {
-                source: source.sample(u),
-                selected,
-                multiplier: std::array::from_fn(|i| {
-                    let f = filter_gain(lp, hp, CENTRES[i]);
-                    (g * eqs[i] * f).powi(2)
-                }),
-            })
-        })
-    });
-    std::array::from_fn(|d| {
-        controls[d].map_or(0., |c| {
-            let p = bands(
-                [a, b][d],
-                c.source,
-                Some(std::array::from_fn(|i| c.selected[i] * mask[i])),
-            );
-            let routed: [f32; 3] = std::array::from_fn(|i| p[i] * c.multiplier[i]);
-            routed.iter().sum()
-        })
+    with_controls(plan, a, b, u, |controls| {
+        apply_controls(controls, a, b, mask)
     })
 }
 

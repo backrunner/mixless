@@ -243,3 +243,24 @@ fn request_budgets_scale_without_unbounded_allocation() {
     assert_eq!(huge.entries, 8192);
     assert_eq!(huge.bytes, 512 * 1024 * 1024);
 }
+
+#[test]
+#[cfg(not(feature = "trace"))]
+fn per_track_caches_are_isolated_from_foreign_and_edited_analyses() {
+    let mut a = track(1);
+    let foreign = track(1); // Same ID, distinct address.
+    {
+        let session = Session::new(&[&a]);
+        let _scope = session.enter();
+        assert_eq!(bar_floor(&a, |_| 0.123), 0.123);
+        assert_eq!(bar_floor(&a, |_| 9.999), 0.123);
+        // Foreign track must not inherit `a`'s cached value.
+        assert_eq!(bar_floor(&foreign, |_| 0.456), 0.456);
+        assert!(tonal_cache(&a).is_some());
+        assert!(tonal_cache(&foreign).is_none());
+    }
+    a.duration_sec += 10.;
+    let session = Session::new(&[&a]);
+    let _scope = session.enter();
+    assert_eq!(bar_floor(&a, |_| 0.789), 0.789);
+}

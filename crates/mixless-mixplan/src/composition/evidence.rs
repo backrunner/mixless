@@ -66,10 +66,12 @@ pub(super) fn voice_windows(
     // A corroborated repeating sample can fade as a rhythmic part while the
     // same control would truncate a sentence. Require local evidence across
     // the entire fade; final heard harmony and energy checks still apply.
+    let mut src_u = crate::cursor::PolylineCursor::new(source);
+    let mut src_end = crate::cursor::PolylineCursor::new(source);
     for i in 0..=(n * 4.) as usize {
         let u = i as f32 / 4.;
         let end = u + minimum_bars.max(0.25);
-        if end <= n && crate::vocals::chops(t, source.sample(u), source.sample(end)) {
+        if end <= n && crate::vocals::chops(t, src_u.sample(u), src_end.sample(end)) {
             windows.push(Fade { start: u, end });
         }
     }
@@ -80,43 +82,102 @@ pub(super) fn voice_windows(
     };
     // Include exact measured quiet-frame starts so a short real breath is
     // not lost between subdivisions of the planner grid.
-    for frame in meters.frames.iter().filter(|f| {
-        (f.vocal_activity < 0.2 || negligible(f))
-            && f.start_sec >= source.sample(0.)
-            && f.start_sec < source.sample(n)
-    }) {
-        let u = super::bar_at(source, frame.start_sec);
+    let window_start = source.sample(0.);
+    let window_end = source.sample(n);
+    let first_frame = meters
+        .frames
+        .partition_point(|f| f.start_sec < window_start);
+    let last_frame = meters.frames.partition_point(|f| f.start_sec < window_end);
+    let note_limit = meters
+        .notes
+        .partition_point(|note| note.start_sec < window_end);
+    let mut vocal_notes: Vec<(&mixless_protocol::StemNote, Option<bool>)> = meters.notes
+        [..note_limit]
+        .iter()
+        .filter(|note| {
+            note.stem == StemKind::Vocals && note.confidence >= 0.45 && note.end_sec > window_start
+        })
+        .map(|note| (note, None))
+        .collect();
+    let mut bar_hint = 0usize;
+    let mut lo_c = crate::cursor::PolylineCursor::new(source);
+    let mut hi_c = crate::cursor::PolylineCursor::new(source);
+    let mut start_c = crate::cursor::PolylineCursor::new(source);
+    let mut end_c = crate::cursor::PolylineCursor::new(source);
+    let mut first_idx = first_frame;
+    let mut last_idx = first_frame;
+    let mut note_lo = 0usize;
+    for frame in meters.frames[first_frame..last_frame]
+        .iter()
+        .filter(|f| f.vocal_activity < 0.2 || negligible(f))
+    {
+        let u = super::bar_at_hint(source, &mut bar_hint, frame.start_sec);
         let (lo, hi) = ((u - 0.5).max(0.), (u + 0.5).min(n));
-        let seconds_per_bar = (source.sample(hi) - source.sample(lo)) / (hi - lo).max(0.001);
+        let seconds_per_bar = (hi_c.sample(hi) - lo_c.sample(lo)) / (hi - lo).max(0.001);
         let width = minimum_bars.max(0.2 / seconds_per_bar.max(0.01));
         if u + width > n {
             continue;
         }
-        let (start, end) = (source.sample(u), source.sample(u + width));
+        let (start, end) = (start_c.sample(u), end_c.sample(u + width));
+        if first_idx > 0 && !(meters.frames[first_idx - 1].end_sec <= start) {
+            first_idx = meters.frames.partition_point(|f| f.end_sec <= start);
+        } else {
+            while first_idx < meters.frames.len() && meters.frames[first_idx].end_sec <= start {
+                first_idx += 1;
+            }
+        }
+        if last_idx < first_idx || (last_idx > 0 && !(meters.frames[last_idx - 1].start_sec < end))
+        {
+            last_idx = meters.frames.partition_point(|f| f.start_sec < end);
+        } else {
+            while last_idx < meters.frames.len() && meters.frames[last_idx].start_sec < end {
+                last_idx += 1;
+            }
+        }
+        let fs = &meters.frames[first_idx..last_idx];
+        if fs.is_empty() {
+            continue;
+        }
+        let mut covered = 0f32;
+        let mut all_negligible = true;
+        let mut has_active = false;
+        for f in fs {
+            covered += (f.end_sec.min(end) - f.start_sec.max(start)).max(0.);
+            let neg = negligible(f);
+            all_negligible &= neg;
+            if f.vocal_activity >= 0.2 && !neg {
+                has_active = true;
+                break;
+            }
+        }
+        if has_active || covered < (end - start) * 0.95 {
+            continue;
+        }
+        // Check cheap frame-level coverage & activity before querying vocal continuation.
         if crate::vocals::continues(t, (start + end) * 0.5) {
             continue;
         }
-        let first = meters.frames.partition_point(|f| f.end_sec <= start);
-        let last = meters.frames.partition_point(|f| f.start_sec < end);
-        let fs = &meters.frames[first..last];
-        let covered: f32 = fs
-            .iter()
-            .map(|f| (f.end_sec.min(end) - f.start_sec.max(start)).max(0.))
-            .sum();
-        if covered < (end - start) * 0.95 || fs.is_empty() {
-            continue;
-        }
-        if fs.iter().any(|f| f.vocal_activity >= 0.2 && !negligible(f))
-            || (!fs.iter().all(|f| negligible(f))
-                && meters.notes.iter().any(|note| {
-                    note.stem == StemKind::Vocals
-                        && note.confidence >= 0.45
-                        && note.start_sec < end
-                        && note.end_sec > start
-                        && crate::vocals::note_supported(t, note)
-                }))
-        {
-            continue;
+        if !all_negligible {
+            while note_lo < vocal_notes.len() && vocal_notes[note_lo].0.end_sec <= start {
+                note_lo += 1;
+            }
+            let mut blocked = false;
+            for (note, supported) in &mut vocal_notes[note_lo..] {
+                if note.start_sec >= end {
+                    break;
+                }
+                if note.end_sec > start {
+                    let ok =
+                        *supported.get_or_insert_with(|| crate::vocals::note_supported(t, note));
+                    if ok {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked {
+                continue;
+            }
         }
         windows.push(Fade {
             start: u,

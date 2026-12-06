@@ -1,5 +1,5 @@
 use super::{compatibility, shifted_camelot};
-use mixless_protocol::{tonal_intervals, tonal_profile, TrackAnalysis};
+use mixless_protocol::{tonal_harmonic_summary, tonal_intervals, TrackAnalysis};
 
 /// How much tonal overlap a pair's measured evidence permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,14 +23,21 @@ pub(crate) fn dissonance(x: &[f32; 12], y: &[f32; 12]) -> Option<f32> {
     }
     let mut total = 0.;
     for i in 0..12 {
-        for j in 0..12 {
-            total += x[i]
-                * y[j]
-                * match (i + 12 - j) % 12 {
-                    1 | 11 => 1.,
-                    6 => 0.5,
-                    _ => 0.,
-                };
+        // Visit the 3 non-zero intervals in ascending `j` order to preserve
+        // exact floating-point addition order while skipping the 9 zero terms.
+        let mut js = [(i + 1) % 12, (i + 6) % 12, (i + 11) % 12];
+        if js[0] > js[1] {
+            js.swap(0, 1);
+        }
+        if js[1] > js[2] {
+            js.swap(1, 2);
+        }
+        if js[0] > js[1] {
+            js.swap(0, 1);
+        }
+        for j in js {
+            let w = if (i + 12 - j) % 12 == 6 { 0.5 } else { 1. };
+            total += x[i] * y[j] * w;
         }
     }
     Some(total / (sx * sy))
@@ -94,27 +101,35 @@ pub(crate) fn overlap_dissonance(
         return None;
     }
     let shift = ((pb - pa).round() as i32).rem_euclid(12) as usize;
-    let at = |t: &TrackAnalysis, sec: f32| {
-        let i = t.tonal_frames.partition_point(|f| f.end_sec <= sec);
-        t.tonal_frames
-            .get(i)
+    let mut ia = a.tonal_frames.partition_point(|f| f.end_sec <= ra.0);
+    let mut ib = b.tonal_frames.partition_point(|f| f.end_sec <= rb.0);
+    let at = |frames: &[mixless_protocol::TonalFrame], idx: &mut usize, sec: f32| {
+        while *idx < frames.len() && frames[*idx].end_sec <= sec {
+            *idx += 1;
+        }
+        frames
+            .get(*idx)
             .filter(|f| f.start_sec <= sec)
             .map(|f| f.chroma)
     };
-    let mut values = vec![];
+    let mut sum = 0f32;
+    let mut count = 0usize;
     for k in 0..32 {
         let x = (k as f32 + 0.5) / 32.;
         let (Some(ca), Some(cb)) = (
-            at(a, ra.0 + (ra.1 - ra.0) * x),
-            at(b, rb.0 + (rb.1 - rb.0) * x),
+            at(&a.tonal_frames, &mut ia, ra.0 + (ra.1 - ra.0) * x),
+            at(&b.tonal_frames, &mut ib, rb.0 + (rb.1 - rb.0) * x),
         ) else {
             continue;
         };
         let cb: [f32; 12] = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
-        values.extend(dissonance(&ca, &cb));
+        if let Some(d) = dissonance(&ca, &cb) {
+            sum += d;
+            count += 1;
+        }
     }
     // Half the window must be observed; silence cannot certify a blend.
-    (values.len() >= 16).then(|| values.iter().sum::<f32>() / values.len() as f32)
+    (count >= 16).then(|| sum / count as f32)
 }
 
 /// Compare simultaneous local contexts, splitting at boundaries on either
@@ -158,30 +173,28 @@ pub(crate) fn overlap_key_match(
     }
     edges.sort_by(f32::total_cmp);
     edges.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
-    let mut pieces = Vec::new();
+    let cache_a = crate::memo::tonal_cache(a);
+    let cache_b = crate::memo::tonal_cache(b);
+    let mut pieces: Vec<(Option<&'static str>, Option<&'static str>, f32, f32)> =
+        Vec::with_capacity(edges.len().saturating_sub(1));
     let mut reliable = true;
     for edge in edges.windows(2) {
-        let profile = |t: &TrackAnalysis, r: (f32, f32)| {
-            tonal_profile(t, r.0 + (r.1 - r.0) * edge[0], r.0 + (r.1 - r.0) * edge[1])
-        };
-        let x = profile(a, ra);
-        let y = profile(b, rb);
-        let certainty = x.harmonic_confidence.min(y.harmonic_confidence);
+        let sa = ra.0 + (ra.1 - ra.0) * edge[0];
+        let ea = ra.0 + (ra.1 - ra.0) * edge[1];
+        let (ka, ca) = tonal_harmonic_summary(a, cache_a.as_deref(), sa, ea);
+        let sb = rb.0 + (rb.1 - rb.0) * edge[0];
+        let eb = rb.0 + (rb.1 - rb.0) * edge[1];
+        let (kb, cb) = tonal_harmonic_summary(b, cache_b.as_deref(), sb, eb);
+        let certainty = ca.min(cb);
         reliable &= certainty >= 0.55;
-        pieces.push((
-            x.candidates.first().map(|c| c.camelot.clone()),
-            y.candidates.first().map(|c| c.camelot.clone()),
-            certainty,
-            edge[1] - edge[0],
-        ));
+        pieces.push((ka, kb, certainty, edge[1] - edge[0]));
     }
     let fit = |pitch: f32| {
         let mut score = 0.;
         let mut all = true;
-        for (ka, kb, certainty, weight) in &pieces {
+        for &(ka, kb, certainty, weight) in &pieces {
             let c = ka
-                .as_deref()
-                .zip(kb.as_deref())
+                .zip(kb)
                 .and_then(|(ka, kb)| {
                     shifted_camelot(ka, pa.round()).zip(shifted_camelot(kb, pitch.round()))
                 })
@@ -198,8 +211,8 @@ pub(crate) fn overlap_key_match(
     let detune = pa - pa.round();
     if compatible && (detune - (pb - pb.round())).abs() <= 0.005 {
         // Preserve the established score scale for confident matches.
-        let exact = pieces.iter().all(|(x, y, _, _)| {
-            x.as_deref().zip(y.as_deref()).is_some_and(|(x, y)| {
+        let exact = pieces.iter().all(|&(x, y, _, _)| {
+            x.zip(y).is_some_and(|(x, y)| {
                 shifted_camelot(x, pa.round()) == shifted_camelot(y, pb.round())
             })
         });
@@ -220,7 +233,7 @@ pub(crate) fn overlap_key_match(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mixless_protocol::{tonal_windows, Section, SectionLabel as S, TonalFrame};
+    use mixless_protocol::{tonal_profile, tonal_windows, Section, SectionLabel as S, TonalFrame};
 
     fn chroma(root: usize) -> [f32; 12] {
         let c = [

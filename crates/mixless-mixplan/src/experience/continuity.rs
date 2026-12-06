@@ -39,16 +39,17 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
     let steps = (n * 32.).max(p.clock.sample(n) / 0.05).ceil() as usize;
     let du = n / steps.max(1) as f32;
     let mut gap_run = 0.;
+    let mut sampler = signal::Sampler::new(p);
     for i in 0..steps {
         let u = (i as f32 + 0.5) * du;
-        let decks = [signal::sample(p, a, 0, u)?, signal::sample(p, b, 1, u)?];
+        let decks = sampler.sample_pair(a, b, u)?;
         let heard: [f32; 2] =
             std::array::from_fn(|d| decks[d].heard.iter().sum::<f32>() / reference[d]);
         if heard.iter().all(|v| *v > 0.02) {
             result.overlap_bars += du;
         }
         if heard[0] > 0.02 {
-            result.last_out_sec = p.source_seconds_at(false, u);
+            result.last_out_sec = sampler.source_a(u);
         }
         let raw = (decks[0].raw[0] + decks[0].raw[2]) / reference[0];
         let voice: f32 = (0..2).map(|d| decks[d].heard[0] / reference[d]).sum();
@@ -89,9 +90,10 @@ pub(crate) fn minimum_bar_foreground_retention(
     let mut window = vec![[0f32; 2]; width];
     let mut sum = [0f32; 2];
     let mut minimum = 1f32;
+    let mut sampler = signal::Sampler::new(p);
     for i in 0..steps {
         let u = (i as f32 + 0.5) * du;
-        let decks = [signal::sample(p, a, 0, u)?, signal::sample(p, b, 1, u)?];
+        let decks = sampler.sample_pair(a, b, u)?;
         let next = [
             (decks[0].raw[0] + decks[0].raw[2]) / reference[0],
             (0..2)

@@ -44,6 +44,87 @@ fn fits_region(
     matching.peek().is_none()
         || matching.any(|r| start + 0.05 >= r.start_sec && end <= r.end_sec + 0.05)
 }
+pub(crate) struct GridCache {
+    valid_track: bool,
+    // `bad_prefix[i]` is the number of beats in `0..i` whose segment failed
+    // reliability checks or had no covering segment.
+    bad_prefix: Vec<u32>,
+    beat_errors: Vec<f32>,
+}
+
+impl GridCache {
+    fn new(t: &TrackAnalysis) -> Self {
+        if t.tempo.beats.len() < 8 || t.tempo.downbeats.len() < 2 {
+            return Self {
+                valid_track: false,
+                bad_prefix: Vec::new(),
+                beat_errors: Vec::new(),
+            };
+        }
+        let grid = Grid(t);
+        let segments = &t.tempo.segments;
+        let confidence = |index: usize| {
+            t.tempo
+                .pulse_confidence
+                .get(index)
+                .copied()
+                .unwrap_or(segments[index].confidence)
+        };
+        let mut seg_ok = vec![true; segments.len()];
+        for index in 0..segments.len() {
+            if confidence(index) < 0.65
+                && !(confidence(index) >= 0.35
+                    && crate::rhythm::supports_grid(
+                        t,
+                        grid.sec(segments[index].start_beat),
+                        grid.sec(segments[index].end_beat),
+                    ))
+            {
+                let left = (0..index).rev().find(|j| confidence(*j) >= 0.65);
+                let right = (index + 1..segments.len()).find(|j| confidence(*j) >= 0.65);
+                let ok = match (left, right) {
+                    (Some(left), Some(right)) => {
+                        let lo = grid.sec(segments[left].end_beat);
+                        let hi = grid.sec(segments[right].start_beat);
+                        let drift = (segments[left].bpm / segments[right].bpm - 1.).abs();
+                        !(drift > 0.005
+                            || drift * (hi - lo) > 0.02
+                            || t.bars
+                                .iter()
+                                .filter(|b| b.start_sec < hi && b.end_sec > lo)
+                                .any(|b| b.kick_salience >= 0.45))
+                    }
+                    _ => false,
+                };
+                seg_ok[index] = ok;
+            }
+        }
+        let n = t.tempo.beats.len() - 1;
+        let mut bad_prefix = Vec::with_capacity(n + 1);
+        let mut beat_errors = Vec::with_capacity(n);
+        let mut bad = 0u32;
+        bad_prefix.push(0);
+        for i in 0..n {
+            let seg = segments
+                .iter()
+                .position(|s| i as f32 >= s.start_beat && (i as f32) < s.end_beat);
+            if seg.is_some_and(|idx| seg_ok[idx]) {
+                let expected = 60. / grid.bpm(i as f32);
+                beat_errors.push(((t.tempo.beats[i + 1] - t.tempo.beats[i]) / expected - 1.).abs());
+            } else {
+                bad += 1;
+                beat_errors.push(0.);
+            }
+            bad_prefix.push(bad);
+        }
+        Self {
+            valid_track: true,
+            bad_prefix,
+            beat_errors,
+        }
+    }
+}
+
 pub(super) fn grid_reliable(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     if t.tempo.beats.len() < 8 || t.tempo.downbeats.len() < 2 {
         return false;
@@ -51,11 +132,28 @@ pub(super) fn grid_reliable(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     let grid = Grid(t);
     let first = grid.beat(start).floor() as usize;
     let last = grid.beat(end).ceil() as usize;
-    if last >= t.tempo.beats.len() {
+    if last >= t.tempo.beats.len() || first >= last {
         return false;
     }
-    if first >= last {
-        return false;
+    if let Some(cache) = crate::memo::grid_cache(t, GridCache::new) {
+        if !cache.valid_track || cache.bad_prefix[last] != cache.bad_prefix[first] {
+            return false;
+        }
+        let slice = &cache.beat_errors[first..last];
+        let len = slice.len();
+        let mut stack = [0f32; 256];
+        let mut heap = Vec::new();
+        let errors: &mut [f32] = if len <= stack.len() {
+            stack[..len].copy_from_slice(slice);
+            &mut stack[..len]
+        } else {
+            heap.extend_from_slice(slice);
+            &mut heap
+        };
+        errors.sort_by(f32::total_cmp);
+        return errors[len / 2] <= 0.035
+            && errors[(len - 1) * 95 / 100] <= 0.10
+            && errors[len - 1] <= 0.20;
     }
     let segments = &t.tempo.segments;
     let confidence = |index: usize| {

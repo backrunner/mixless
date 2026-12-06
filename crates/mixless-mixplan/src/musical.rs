@@ -75,25 +75,30 @@ pub(crate) fn beatless(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     // drum stem. Under a fifth of the track's usual kit (about -14 dB) there
     // is no beat to clash with.
     if let Some(stems) = &t.stems {
-        let mut levels: Vec<f32> = stems.frames.iter().map(|f| f.rms[1]).collect();
-        levels.sort_by(f32::total_cmp);
-        let kit = levels
-            .get(levels.len().saturating_sub(1) * 4 / 5)
-            .copied()
-            .unwrap_or(0.);
-        let span: Vec<f32> = stems
-            .frames
-            .iter()
-            .filter(|f| f.end_sec > start && f.start_sec < end)
-            .map(|f| f.rms[1])
-            .collect();
-        if kit > 0.001 && !span.is_empty() {
-            // Judge each bar-sized stretch, so a single fill does not count.
-            let bar = ((end - start) / ((end - start) / 2.).ceil().max(1.)).max(0.5);
-            let chunk = ((bar / 0.05) as usize).max(1);
-            return span
-                .chunks(chunk)
-                .all(|c| c.iter().sum::<f32>() / (c.len() as f32) < kit * 0.2);
+        let kit = crate::memo::kit_level(t, |t| {
+            let Some(stems) = &t.stems else {
+                return 0.;
+            };
+            let mut levels: Vec<f32> = stems.frames.iter().map(|f| f.rms[1]).collect();
+            if levels.is_empty() {
+                return 0.;
+            }
+            let idx = (levels.len() - 1) * 4 / 5;
+            *levels.select_nth_unstable_by(idx, f32::total_cmp).1
+        });
+        if kit > 0.001 {
+            let first = stems.frames.partition_point(|f| f.end_sec <= start);
+            let last = stems.frames.partition_point(|f| f.start_sec < end);
+            let span = &stems.frames[first..last.max(first)];
+            if !span.is_empty() {
+                // Judge each bar-sized stretch, so a single fill does not count.
+                let bar = ((end - start) / ((end - start) / 2.).ceil().max(1.)).max(0.5);
+                let chunk = ((bar / 0.05) as usize).max(1);
+                let limit = kit * 0.2;
+                return span
+                    .chunks(chunk)
+                    .all(|c| c.iter().map(|f| f.rms[1]).sum::<f32>() / (c.len() as f32) < limit);
+            }
         }
     }
     let mut bars = t

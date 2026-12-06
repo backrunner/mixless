@@ -28,11 +28,15 @@ pub(crate) fn loss_cost(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> f3
     let mut foreground = [[0f32; 2]; 8];
     let mut foreground_loss = 0f32;
     let mut foreground_seconds = 0f32;
+    let mut src_a = crate::cursor::PolylineCursor::new(&p.outgoing_source);
+    let mut src_b = crate::cursor::PolylineCursor::new(&p.incoming_source);
+    let mut clk_lo = crate::cursor::PolylineCursor::new(&p.clock);
+    let mut clk_hi = crate::cursor::PolylineCursor::new(&p.clock);
     for i in 0..(n * 8.) as usize {
         let u = (i as f32 + 0.5) / 8.;
-        let raw = 10f32.powf(crate::level::unmixed(a, p.outgoing_source.sample(u)) / 10.) / ra;
+        let raw = 10f32.powf(crate::level::unmixed(a, src_a.sample(u)) / 10.) / ra;
         let heard = crate::level::deck_power(p, a, b, u);
-        let incoming = 10f32.powf(crate::level::unmixed(b, p.incoming_source.sample(u)) / 10.) / rb;
+        let incoming = 10f32.powf(crate::level::unmixed(b, src_b.sample(u)) / 10.) / rb;
         window[i % width] = [raw, heard[0] / ra + heard[1] / rb, incoming];
         foreground[i % width] = crate::level::foreground_power(p, a, b, u)
             .map_or([0.; 2], |(raw, heard)| {
@@ -53,7 +57,7 @@ pub(crate) fn loss_cost(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> f3
         // switching rules at one source-level threshold.
         let budget = 3. + 3. * (replacement / expected).min(1.);
         let loss = (10. * (expected / actual.max(1e-12)).log10() - budget).max(0.);
-        let dt = (p.clock.sample(u + 0.0625) - p.clock.sample(u - 0.0625)).max(0.);
+        let dt = (clk_hi.sample(u + 0.0625) - clk_lo.sample(u - 0.0625)).max(0.);
         sum += loss * dt;
         // A chopped vocal may carry the entire foreground even when the drums
         // keep total energy high. Price sustained removal against A's natural

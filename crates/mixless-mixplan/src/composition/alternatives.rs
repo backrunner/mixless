@@ -6,6 +6,7 @@ use mixless_protocol::MixPlan;
 
 /// Closest placement in each distinct rest, keeping the rest's exact measured
 /// boundaries. Overlapping placements are one opportunity, not many votes.
+#[cfg(test)]
 pub(super) fn rests(windows: &[Fade], target: f32) -> Vec<Fade> {
     let mut groups: Vec<(f32, Fade)> = Vec::new();
     for &fade in windows {
@@ -28,6 +29,67 @@ pub(super) fn rests(windows: &[Fade], target: f32) -> Vec<Fade> {
     choices
 }
 
+struct RestGroups<'a> {
+    windows: &'a [Fade],
+    spans: Vec<std::ops::Range<usize>>,
+}
+
+impl<'a> RestGroups<'a> {
+    fn new(windows: &'a [Fade]) -> Self {
+        let mut spans: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
+        for (i, &fade) in windows.iter().enumerate() {
+            if let Some((end, range)) = spans.last_mut().filter(|g| fade.start <= g.0 + 1e-4) {
+                *end = end.max(fade.end);
+                range.end = i + 1;
+            } else {
+                spans.push((fade.end, i..i + 1));
+            }
+        }
+        Self {
+            windows,
+            spans: spans.into_iter().map(|(_, r)| r).collect(),
+        }
+    }
+
+    fn select(&self, target: f32) -> Vec<Fade> {
+        let mut choices: Vec<Fade> = self
+            .spans
+            .iter()
+            .map(|r| {
+                let slice = &self.windows[r.clone()];
+                // `windows` is sorted by `start`. Find the earliest element
+                // minimizing `|start - target|`, matching strict `<` tie order.
+                let i = slice.partition_point(|f| f.start < target);
+                let left = (i > 0).then(|| {
+                    let s = slice[i - 1].start;
+                    let first = slice[..i].partition_point(|f| f.start < s);
+                    slice[first]
+                });
+                let right = slice.get(i).copied();
+                match (left, right) {
+                    (Some(l), Some(r)) => {
+                        if (r.start - target).abs() < (l.start - target).abs() {
+                            r
+                        } else {
+                            l
+                        }
+                    }
+                    (Some(l), None) => l,
+                    (None, Some(r)) => r,
+                    (None, None) => unreachable!(),
+                }
+            })
+            .collect();
+        choices.sort_by(|a, b| {
+            (a.start - target)
+                .abs()
+                .total_cmp(&(b.start - target).abs())
+        });
+        choices.truncate(4);
+        choices
+    }
+}
+
 pub(super) fn shapes(
     windows: &mut crate::melody::Search<'_>,
     p: &MixPlan,
@@ -42,6 +104,7 @@ pub(super) fn shapes(
         .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
         .map(|peak| bar_at(&p.incoming_source, peak.0))
         .fold(n, f32::min);
+    let arrival_safe = crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(arrival));
     let target = p.handoff_bar.unwrap_or(n * 0.5);
     let mut outgoing = windows.windows(true, (target - 2., target));
     outgoing.extend(windows.note_windows(true, (target - 2., target)));
@@ -58,9 +121,10 @@ pub(super) fn shapes(
             false
         }
     });
+    let outgoing_groups = RestGroups::new(&voices[0]);
     let mut result = Vec::new();
     for (start, end) in outgoing {
-        let outgoing_voices = rests(&voices[0], end - 1.);
+        let outgoing_voices = outgoing_groups.select(end - 1.);
         for voice_out in outgoing_voices {
             let gate = if harmonic {
                 start
@@ -101,31 +165,32 @@ pub(super) fn shapes(
                     incoming.push(f);
                 }
             }
-            if !harmonic
-                && arrival >= gate
-                && crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(arrival))
-            {
+            if !harmonic && arrival >= gate && arrival_safe {
                 incoming.push((arrival, arrival));
             }
+            if incoming.is_empty() {
+                continue;
+            }
+            let voice_gate = if harmonic {
+                voice_out.end
+            } else {
+                end.max(voice_out.end)
+            };
+            let first = voices[1].partition_point(|f| f.start < voice_gate - 0.001);
+            let eligible: Vec<Fade> = voices[1][first..]
+                .iter()
+                .copied()
+                .filter(|f| f.end <= n + 0.01)
+                .collect();
+            let incoming_groups = RestGroups::new(&eligible);
+            let landed_voice = (arrival >= voice_gate && arrival_safe).then_some(Fade {
+                start: arrival,
+                end: arrival,
+            });
             for (input_start, input_end) in incoming {
-                let voice_gate = if harmonic {
-                    voice_out.end
-                } else {
-                    end.max(voice_out.end)
-                };
-                let eligible: Vec<_> = voices[1]
-                    .iter()
-                    .copied()
-                    .filter(|f| f.start >= voice_gate - 0.001 && f.end <= n + 0.01)
-                    .collect();
-                let mut incoming_voices = rests(&eligible, input_end);
-                if arrival >= voice_gate
-                    && crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(arrival))
-                {
-                    incoming_voices.push(Fade {
-                        start: arrival,
-                        end: arrival,
-                    });
+                let mut incoming_voices = incoming_groups.select(input_end);
+                if let Some(landed) = landed_voice {
+                    incoming_voices.push(landed);
                 }
                 for voice_in in incoming_voices {
                     // Rhythm may arrive before the foreground. A peak deadline

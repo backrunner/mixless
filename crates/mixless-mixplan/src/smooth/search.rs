@@ -13,10 +13,14 @@ pub(super) fn entrances(
     ins: &[f32],
 ) -> (Scored, Vec<Scored>) {
     let evidence = crate::evidence::Prepared::new(ctx, options.stem_playback);
+    let workers = crate::order::parallel::workers();
+    let max_batch = (2 * workers).max(1);
     let results = crate::order::parallel::map(ins.len(), |input_index| {
         evidence.run(|| {
-            let mut best: Option<((usize, usize, usize, usize), f32, MixPlan)> = None;
-            for (out_index, &out) in outs.iter().enumerate() {
+            let input = ins[input_index];
+            let job = |out_index: usize, floor: Option<f32>| {
+                let out = outs[out_index];
+                let mut selected: Option<((usize, usize, usize, usize), f32, MixPlan)> = None;
                 for (mode_index, mode) in [
                     TransitionMode::BeatBlend,
                     TransitionMode::LoopRoll,
@@ -26,22 +30,23 @@ pub(super) fn entrances(
                 .enumerate()
                 {
                     for (length_index, length) in
-                        crate::duration::candidates(ctx, options, out, ins[input_index], mode)
+                        crate::duration::candidates(ctx, options, out, input, mode)
                             .into_iter()
                             .enumerate()
                     {
+                        let bound = selected.as_ref().map(|p| p.1).or(floor);
                         if let Some(plan) = super::pair(
                             ctx,
                             options,
                             out,
-                            ins[input_index],
+                            input,
                             mode,
                             length,
-                            best.as_ref().map_or(-1., |p| p.1),
+                            bound.unwrap_or(-1.),
                         ) {
                             let merit = crate::experience::merit(&plan, ctx.outgoing, ctx.incoming);
-                            if best.as_ref().is_none_or(|old| merit > old.1) {
-                                best = Some((
+                            if bound.is_none_or(|old| merit > old) {
+                                selected = Some((
                                     (out_index, input_index, mode_index, length_index),
                                     merit,
                                     plan,
@@ -49,6 +54,43 @@ pub(super) fn entrances(
                             }
                         }
                     }
+                }
+                selected
+            };
+            let mut best: Option<((usize, usize, usize, usize), f32, MixPlan)> = None;
+            let mut start = 0;
+            let mut batch = 1;
+            while start < outs.len() {
+                let effective = if crate::order::parallel::saturated() {
+                    1
+                } else {
+                    batch
+                };
+                let end = (start + effective).min(outs.len());
+                let floor = best.as_ref().map(|p| p.1);
+                let batch_results = if end - start == 1 {
+                    vec![job(start, floor)]
+                } else {
+                    crate::order::parallel::map(end - start, |i| {
+                        evidence.run(|| job(start + i, floor))
+                    })
+                };
+                for (i, result) in batch_results.into_iter().enumerate() {
+                    let current = best.as_ref().map(|p| p.1);
+                    let result = if current.map(f32::to_bits) == floor.map(f32::to_bits) {
+                        result
+                    } else {
+                        job(start + i, current)
+                    };
+                    if let Some((order_key, merit, plan)) = result {
+                        if best.as_ref().is_none_or(|old| merit > old.1) {
+                            best = Some((order_key, merit, plan));
+                        }
+                    }
+                }
+                start = end;
+                if best.is_some() || start >= 2 {
+                    batch = (batch * 2).min(max_batch);
                 }
             }
             best
@@ -91,7 +133,7 @@ pub(super) fn single(
         options,
         outs,
         ins,
-        2 * std::thread::available_parallelism().map_or(4, |n| n.get()),
+        2 * crate::order::parallel::workers(),
     )
 }
 
@@ -108,7 +150,12 @@ fn single_with_batch(
     let mut start = 0;
     let mut batch = 1;
     while start < count {
-        let end = (start + batch).min(count);
+        let effective = if crate::order::parallel::saturated() {
+            1
+        } else {
+            batch
+        };
+        let end = (start + effective).min(count);
         let floor = best.as_ref().map(|p| p.0);
         let job = |index: usize, floor: Option<f32>| {
             let out = outs[index / ins.len()];
@@ -152,7 +199,7 @@ fn single_with_batch(
             }
         }
         start = end;
-        if best.is_some() {
+        if best.is_some() || start >= 2 {
             batch = (batch * 2).min(max_batch.max(1));
         }
     }

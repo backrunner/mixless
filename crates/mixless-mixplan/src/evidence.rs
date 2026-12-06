@@ -29,13 +29,26 @@ pub(crate) struct Prepared<'a> {
 impl<'a> Prepared<'a> {
     pub(crate) fn new(ctx: &PlanContext<'a>, stems: bool) -> Self {
         let (a, b) = (ctx.outgoing, ctx.incoming);
+        let peaks = match (crate::memo::track_peaks(a), crate::memo::track_peaks(b)) {
+            (Some(pa), Some(pb)) => PeakEvidence::from_tracks((a, pa), (b, pb)),
+            _ => PeakEvidence::new(a, b),
+        };
+        let instruments = stems.then(|| {
+            match (
+                crate::memo::track_instruments(a),
+                crate::memo::track_instruments(b),
+            ) {
+                (Some(ia), Some(ib)) => InstrumentEvidence::from_tracks((a, ia), (b, ib)),
+                _ => InstrumentEvidence::new(a, b),
+            }
+        });
         Self {
             tracks: [a, b],
             sources: Sources::new(a, b),
             power: crate::level::evidence::Evidence::new(a, b),
             audible: crate::experience::Evidence::new(a, b),
-            peaks: PeakEvidence::new(a, b),
-            instruments: stems.then(|| InstrumentEvidence::new(a, b)),
+            peaks,
+            instruments,
         }
     }
     pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
