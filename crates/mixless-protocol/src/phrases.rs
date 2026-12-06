@@ -2,11 +2,15 @@
 use crate::{SectionLabel as S, TrackAnalysis};
 
 mod relative;
-pub use relative::{relative_recoveries, PeakEvidence, PeakScope};
+pub use relative::{relative_recoveries, PeakEvidence, PeakScope, TrackPeaks};
 
 /// Merge adjacent peak variations before applying the minimum duration. A
 /// timbre or vocal change inside a drop does not finish its musical phrase.
 pub fn peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {
+    relative::cached_peak_ranges(track, compute_peak_ranges)
+}
+
+fn compute_peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     let mut peaks: Vec<(f32, f32)> = Vec::new();
     if track.sections.len() < 2 {
         return peaks;
@@ -190,6 +194,10 @@ mod tests;
 /// energy for minutes), so it splits on the boundaries the analysis measured,
 /// keeping every part at least eight bars long.
 pub fn peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
+    relative::cached_peak_units(track, compute_peak_units)
+}
+
+fn compute_peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     let bar = track.tempo.meter_num.max(1) as f32 * 60. / track.tempo.global_bpm.max(20.);
     let mut units = Vec::new();
     for (start, end) in peak_ranges(track) {
@@ -218,23 +226,31 @@ pub fn peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
 /// of the loudest peak's median bar level. A lighter first chorus is not the
 /// moment the track is waiting for.
 pub fn major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
+    relative::cached_major_peaks(track, compute_major_peaks)
+}
+
+fn compute_major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     let peaks = peak_units(track);
-    let median = |p: &(f32, f32)| {
-        let mut rms: Vec<_> = track
-            .bars
-            .iter()
-            .filter(|b| b.start_sec >= p.0 - 0.01 && b.end_sec <= p.1 + 0.01)
-            .map(|b| b.rms)
-            .collect();
-        rms.sort_by(f32::total_cmp);
-        rms.get(rms.len() / 2).copied().unwrap_or(0.)
-    };
-    let top = peaks.iter().map(&median).fold(0., f32::max);
+    let medians: Vec<f32> = peaks
+        .iter()
+        .map(|p| {
+            let mut rms: Vec<_> = track
+                .bars
+                .iter()
+                .filter(|b| b.start_sec >= p.0 - 0.01 && b.end_sec <= p.1 + 0.01)
+                .map(|b| b.rms)
+                .collect();
+            rms.sort_by(f32::total_cmp);
+            rms.get(rms.len() / 2).copied().unwrap_or(0.)
+        })
+        .collect();
+    let top = medians.iter().copied().fold(0., f32::max);
     let bar = 240. / track.tempo.global_bpm.max(20.);
     let major: Vec<_> = peaks
         .iter()
-        .copied()
-        .filter(|p| median(p) >= top * 0.87 && p.1 - p.0 >= 7.5 * bar)
+        .zip(medians)
+        .filter(|(p, m)| *m >= top * 0.87 && p.1 - p.0 >= 7.5 * bar)
+        .map(|(&p, _)| p)
         .collect();
     if major.is_empty() {
         peaks
@@ -253,9 +269,11 @@ pub fn main_peak(track: &TrackAnalysis, entry: f32) -> Option<(f32, f32)> {
         .into_iter()
         .filter(|p| p.1 > entry + 0.1)
         .collect();
+    let ranges = peak_ranges(track);
     let run = |p: &(f32, f32)| {
-        peak_ranges(track)
-            .into_iter()
+        ranges
+            .iter()
+            .copied()
             .find(|r| r.0 <= p.0 + 0.05 && r.1 >= p.1 - 0.05)
             .unwrap_or(*p)
     };

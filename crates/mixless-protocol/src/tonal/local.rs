@@ -1,5 +1,117 @@
-use super::{candidate, certainty, correlations, KeyCandidate};
+use super::{camelot_label, candidate, certainty, correlations, correlations_array, KeyCandidate};
 use crate::TrackAnalysis;
+
+/// Pre-normalized per-frame chroma weighted by full frame duration, preserving
+/// exact bit-for-bit accumulation for interior `tonal_frames` without division.
+#[derive(Clone)]
+pub struct TonalCache {
+    // `(weighted_chroma, valid_seconds)` for each frame in `t.tonal_frames`.
+    // `valid_seconds == 0.` marks an invalid/silent frame.
+    frames: Vec<([f32; 12], f32)>,
+}
+
+impl TonalCache {
+    pub fn new(t: &TrackAnalysis) -> Self {
+        let frames = t
+            .tonal_frames
+            .iter()
+            .map(|f| {
+                let seconds = (f.end_sec - f.start_sec).max(0.);
+                let sum = f.chroma.iter().sum::<f32>();
+                if seconds <= 0.
+                    || !sum.is_finite()
+                    || sum <= 1e-8
+                    || f.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
+                {
+                    ([0.; 12], 0.)
+                } else {
+                    let mut weighted = [0.; 12];
+                    for i in 0..12 {
+                        weighted[i] = f.chroma[i] / sum * seconds;
+                    }
+                    (weighted, seconds)
+                }
+            })
+            .collect();
+        Self { frames }
+    }
+}
+
+/// Top Camelot key and harmonic confidence over `[start, end]`, matching
+/// `tonal_profile(t, start, end)` bit-for-bit with zero heap allocations.
+pub fn tonal_harmonic_summary(
+    t: &TrackAnalysis,
+    cache: Option<&TonalCache>,
+    start: f32,
+    end: f32,
+) -> (Option<&'static str>, f32) {
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return (None, 0.);
+    }
+    let mut chroma = [0.; 12];
+    let mut covered = 0.;
+    let add = |chroma: &mut [f32; 12], covered: &mut f32, s: f32, e: f32, c: &[f32; 12]| {
+        let seconds = (e.min(end) - s.max(start)).max(0.);
+        let sum = c.iter().sum::<f32>();
+        if seconds <= 0.
+            || !sum.is_finite()
+            || sum <= 1e-8
+            || c.iter().any(|v| !v.is_finite() || *v < 0.)
+        {
+            return;
+        }
+        *covered += seconds;
+        for i in 0..12 {
+            chroma[i] += c[i] / sum * seconds;
+        }
+    };
+    if t.tonal_frames.is_empty() {
+        for b in t
+            .bars
+            .iter()
+            .skip_while(|b| b.end_sec <= start)
+            .take_while(|b| b.start_sec < end)
+        {
+            if b.rms > 0. {
+                add(&mut chroma, &mut covered, b.start_sec, b.end_sec, &b.chroma);
+            }
+        }
+    } else {
+        let first = t.tonal_frames.partition_point(|f| f.end_sec <= start);
+        let pre = cache.filter(|c| c.frames.len() == t.tonal_frames.len());
+        for (offset, f) in t.tonal_frames[first..]
+            .iter()
+            .take_while(|f| f.start_sec < end)
+            .enumerate()
+        {
+            if let Some(pre) = pre {
+                if f.start_sec >= start && f.end_sec <= end {
+                    let (ref w, sec) = pre.frames[first + offset];
+                    if sec > 0. {
+                        covered += sec;
+                        for i in 0..12 {
+                            chroma[i] += w[i];
+                        }
+                    }
+                    continue;
+                }
+            }
+            add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+        }
+    }
+    let coverage = (covered / (end - start)).clamp(0., 1.);
+    if covered > 0. {
+        for v in &mut chroma {
+            *v /= covered;
+        }
+    }
+    let Some(scores) = correlations_array(&chroma) else {
+        return (None, 0.);
+    };
+    let (_, mode, root) = scores[0];
+    let harmonic_confidence = certainty(&scores, true) * coverage;
+    (Some(camelot_label(mode, root)), harmonic_confidence)
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct TonalProfile {

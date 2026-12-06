@@ -1,37 +1,84 @@
 //! Local arrangement contrast inside coarse peak labels. This is an overlap
 //! opportunity, not a statement that the voice or a held melody has finished.
 use crate::{SectionLabel as S, TrackAnalysis};
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
 
 type Windows = Vec<(f32, f32)>;
-struct Cache([(usize, Windows); 2]);
-thread_local! { static CACHE: RefCell<Option<Arc<Cache>>> = const { RefCell::new(None) }; }
+
+struct TrackPeaksInner {
+    relative: Windows,
+    ranges: OnceLock<Windows>,
+    units: OnceLock<Windows>,
+    major: OnceLock<Windows>,
+}
+
+/// Immutable per-track peak evidence safe to share across workers within a
+/// single immutable planning session.
+#[derive(Clone)]
+pub struct TrackPeaks(Arc<TrackPeaksInner>);
+
+impl TrackPeaks {
+    pub fn new(t: &TrackAnalysis) -> Self {
+        Self(Arc::new(TrackPeaksInner {
+            relative: detect(t),
+            ranges: OnceLock::new(),
+            units: OnceLock::new(),
+            major: OnceLock::new(),
+        }))
+    }
+}
+
+type Cache = [(usize, TrackPeaks); 2];
+thread_local! { static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) }; }
 
 /// Reuse measured evidence while immutable analyses are borrowed by a planner.
 /// No result survives a call, and nested calls restore their parent's cache.
 /// The scope stays on its creating thread, like the thread-local cache itself.
 pub struct PeakScope<'a> {
-    previous: Option<Arc<Cache>>,
+    previous: Option<Cache>,
     borrowed: PhantomData<(&'a TrackAnalysis, Rc<()>)>,
 }
 /// Immutable prepared evidence can be shared across workers; its input borrows
 /// prevent pointer reuse or reanalysis while any worker can install it.
 pub struct PeakEvidence<'a> {
-    values: Arc<Cache>,
+    values: Cache,
     borrowed: PhantomData<&'a TrackAnalysis>,
 }
 impl<'a> PeakEvidence<'a> {
     pub fn new(a: &'a TrackAnalysis, b: &'a TrackAnalysis) -> Self {
         Self {
-            values: Arc::new(Cache(
-                [a, b].map(|t| (t as *const _ as usize, relative_recoveries(t))),
-            )),
+            values: [a, b].map(|t| {
+                let key = t as *const _ as usize;
+                let existing = CACHE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+                });
+                (key, existing.unwrap_or_else(|| TrackPeaks::new(t)))
+            }),
+            borrowed: PhantomData,
+        }
+    }
+    pub fn from_tracks(
+        a: (&'a TrackAnalysis, TrackPeaks),
+        b: (&'a TrackAnalysis, TrackPeaks),
+    ) -> Self {
+        Self {
+            values: [
+                (a.0 as *const _ as usize, a.1),
+                (b.0 as *const _ as usize, b.1),
+            ],
             borrowed: PhantomData,
         }
     }
     pub fn enter(&self) -> PeakScope<'a> {
         PeakScope {
-            previous: CACHE.with(|c| c.replace(Some(Arc::clone(&self.values)))),
+            previous: CACHE.with(|c| c.replace(Some(self.values.clone()))),
             borrowed: PhantomData,
         }
     }
@@ -47,21 +94,43 @@ impl Drop for PeakScope<'_> {
     }
 }
 
+fn with_track<T>(t: &TrackAnalysis, f: impl FnOnce(&TrackPeaksInner) -> T) -> Option<T> {
+    let key = t as *const _ as usize;
+    let peaks = CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    })?;
+    Some(f(&peaks.0))
+}
+
+pub(super) fn cached_peak_ranges(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+) -> Windows {
+    with_track(t, |p| p.ranges.get_or_init(|| compute(t)).clone()).unwrap_or_else(|| compute(t))
+}
+
+pub(super) fn cached_peak_units(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+) -> Windows {
+    with_track(t, |p| p.units.get_or_init(|| compute(t)).clone()).unwrap_or_else(|| compute(t))
+}
+
+pub(super) fn cached_major_peaks(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+) -> Windows {
+    with_track(t, |p| p.major.get_or_init(|| compute(t)).clone()).unwrap_or_else(|| compute(t))
+}
+
 /// Sustained, two-sided arrangement retreat with a surviving rhythmic or tonal
 /// bed. A limited mix can hide a kit withdrawal; a continuing kit can instead
 /// carry a foreground withdrawal supported by the mixture's level contour.
 /// Missing stems/clock or ambiguous local contrast yields no new permission.
 pub fn relative_recoveries(t: &TrackAnalysis) -> Windows {
-    if let Some(w) = CACHE.with(|c| {
-        c.borrow().as_ref().and_then(|c| {
-            c.0.iter()
-                .find(|(key, _)| *key == t as *const _ as usize)
-                .map(|(_, w)| w.clone())
-        })
-    }) {
-        return w;
-    }
-    detect(t)
+    with_track(t, |p| p.relative.clone()).unwrap_or_else(|| detect(t))
 }
 
 #[derive(Clone, Copy)]

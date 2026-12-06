@@ -9,7 +9,7 @@ mod ids;
 mod instrument_phrase;
 pub use instrument_phrase::{
     instrument_boundaries, instrument_voices, InstrumentBoundary, InstrumentBoundaryKind,
-    InstrumentEvidence, InstrumentScope, InstrumentVoice,
+    InstrumentEvidence, InstrumentScope, InstrumentVoice, TrackInstruments,
 };
 pub mod inference_runtime;
 mod master;
@@ -35,13 +35,14 @@ pub use models::{
 };
 pub use phrases::{
     drop_suspension, main_peak, major_peaks, peak_ranges, peak_units, percussion_release,
-    relative_recoveries, released_peak, PeakEvidence, PeakScope,
+    relative_recoveries, released_peak, PeakEvidence, PeakScope, TrackPeaks,
 };
 pub use snapshot::*;
 pub use stems::*;
 pub use tonal::{
-    estimate_harmonic_key, estimate_key, key_candidates, local_tonality, tonal_intervals,
-    tonal_profile, tonal_windows, transpose_camelot, KeyCandidate, TonalProfile, TonalWindow,
+    estimate_harmonic_key, estimate_key, key_candidates, local_tonality, tonal_harmonic_summary,
+    tonal_intervals, tonal_profile, tonal_windows, transpose_camelot, KeyCandidate, TonalCache,
+    TonalProfile, TonalWindow,
 };
 
 mod workers;

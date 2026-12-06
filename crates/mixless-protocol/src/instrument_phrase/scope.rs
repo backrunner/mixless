@@ -1,31 +1,61 @@
 use super::{InstrumentBoundary, TrackAnalysis};
 use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
-type Cache = [(usize, Vec<InstrumentBoundary>); 2];
-thread_local! { static CACHE: RefCell<Option<Arc<Cache>>> = const { RefCell::new(None) }; }
+
+/// Immutable per-track instrument boundaries safe to share across workers
+/// within a single immutable planning session.
+#[derive(Clone)]
+pub struct TrackInstruments(Arc<Vec<InstrumentBoundary>>);
+
+impl TrackInstruments {
+    pub fn new(t: &TrackAnalysis) -> Self {
+        Self(Arc::new(super::instrument_boundaries(t)))
+    }
+}
+
+type Cache = [(usize, TrackInstruments); 2];
+thread_local! { static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) }; }
 
 /// Optional call-scoped memoization for analysis consumers, tied to immutable inputs.
 /// Nested scopes restore their parent; the scope cannot move across threads.
 pub struct InstrumentScope<'a> {
-    previous: Option<Arc<Cache>>,
+    previous: Option<Cache>,
     borrowed: PhantomData<(&'a TrackAnalysis, Rc<()>)>,
 }
 /// Share the measured boundaries, never a thread-local guard, across workers.
 pub struct InstrumentEvidence<'a> {
-    values: Arc<Cache>,
+    values: Cache,
     borrowed: PhantomData<&'a TrackAnalysis>,
 }
 impl<'a> InstrumentEvidence<'a> {
     pub fn new(a: &'a TrackAnalysis, b: &'a TrackAnalysis) -> Self {
         Self {
-            values: Arc::new(
-                [a, b].map(|t| (t as *const _ as usize, super::instrument_boundaries(t))),
-            ),
+            values: [a, b].map(|t| {
+                let key = t as *const _ as usize;
+                let existing = CACHE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+                });
+                (key, existing.unwrap_or_else(|| TrackInstruments::new(t)))
+            }),
+            borrowed: PhantomData,
+        }
+    }
+    pub fn from_tracks(
+        a: (&'a TrackAnalysis, TrackInstruments),
+        b: (&'a TrackAnalysis, TrackInstruments),
+    ) -> Self {
+        Self {
+            values: [
+                (a.0 as *const _ as usize, a.1),
+                (b.0 as *const _ as usize, b.1),
+            ],
             borrowed: PhantomData,
         }
     }
     pub fn enter(&self) -> InstrumentScope<'a> {
         InstrumentScope {
-            previous: CACHE.with(|c| c.replace(Some(Arc::clone(&self.values)))),
+            previous: CACHE.with(|c| c.replace(Some(self.values.clone()))),
             borrowed: PhantomData,
         }
     }
@@ -45,7 +75,7 @@ pub(super) fn cached(t: &TrackAnalysis) -> Option<Vec<InstrumentBoundary>> {
         c.borrow().as_ref().and_then(|v| {
             v.iter()
                 .find(|(key, _)| *key == t as *const _ as usize)
-                .map(|(_, v)| v.clone())
+                .map(|(_, v)| v.0.as_ref().clone())
         })
     })
 }

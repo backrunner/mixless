@@ -6,7 +6,7 @@ use serde::Serialize;
 
 mod pattern;
 mod scope;
-pub use scope::{InstrumentEvidence, InstrumentScope};
+pub use scope::{InstrumentEvidence, InstrumentScope, TrackInstruments};
 mod voices;
 pub use voices::{instrument_voices, InstrumentVoice};
 

@@ -1,7 +1,8 @@
 //! Shared chroma-profile estimator for whole-track and exact overlap evidence.
 mod local;
 pub use local::{
-    local_tonality, tonal_intervals, tonal_profile, tonal_windows, TonalProfile, TonalWindow,
+    local_tonality, tonal_harmonic_summary, tonal_intervals, tonal_profile, tonal_windows,
+    TonalCache, TonalProfile, TonalWindow,
 };
 
 /// Correlation is a template fit, not a calibrated probability of correctness.
@@ -78,7 +79,7 @@ pub fn key_candidates(chroma: &[f32; 12]) -> Vec<KeyCandidate> {
         .collect()
 }
 
-fn correlations(chroma: &[f32; 12]) -> Vec<(f32, usize, usize)> {
+fn correlations_array(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
     let sum = chroma.iter().sum::<f32>();
     // An invalid or flat profile carries no tonal preference. Sorting tied
     // correlations would otherwise manufacture C major from array order.
@@ -87,7 +88,7 @@ fn correlations(chroma: &[f32; 12]) -> Vec<(f32, usize, usize)> {
         || chroma.iter().any(|x| !x.is_finite() || *x < 0.)
         || chroma.iter().all(|x| *x == chroma[0])
     {
-        return vec![];
+        return None;
     }
     let major = [
         6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
@@ -95,26 +96,49 @@ fn correlations(chroma: &[f32; 12]) -> Vec<(f32, usize, usize)> {
     let minor = [
         6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
     ];
-    let mut scores = Vec::new();
     let mean = sum / 12.;
+    let centered: [f32; 12] = std::array::from_fn(|i| chroma[i] - mean);
+    let mut aa = 0.;
+    for &a in &centered {
+        aa += a * a;
+    }
+    let mut scores = [(0f32, 0usize, 0usize); 24];
+    let mut idx = 0usize;
     for (mode, template) in [major, minor].iter().enumerate() {
         let tm = template.iter().sum::<f32>() / 12.;
         for root in 0..12 {
             let mut dot = 0.;
-            let mut aa = 0.;
             let mut bb = 0.;
             for i in 0..12 {
-                let a = chroma[i] - mean;
+                let a = centered[i];
                 let b = template[(i + 12 - root) % 12] - tm;
                 dot += a * b;
-                aa += a * a;
                 bb += b * b;
             }
-            scores.push((dot / (aa * bb).sqrt().max(1e-8), mode, root));
+            scores[idx] = (dot / (aa * bb).sqrt().max(1e-8), mode, root);
+            idx += 1;
         }
     }
     scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scores
+    Some(scores)
+}
+
+fn correlations(chroma: &[f32; 12]) -> Vec<(f32, usize, usize)> {
+    correlations_array(chroma)
+        .map(|s| s.to_vec())
+        .unwrap_or_default()
+}
+
+pub(super) fn camelot_label(mode: usize, root: usize) -> &'static str {
+    const CAMS: [[&str; 12]; 2] = [
+        [
+            "8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B",
+        ],
+        [
+            "5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A",
+        ],
+    ];
+    CAMS[mode][root]
 }
 
 fn candidate(score: f32, mode: usize, root: usize) -> KeyCandidate {
@@ -203,5 +227,49 @@ mod tests {
         assert!(certainty > 0.55, "{certainty}");
         assert_eq!(estimate_harmonic_key(&[0.; 12]).2, 0.);
         assert_eq!(estimate_harmonic_key(&[1.; 12]).2, 0.);
+    }
+
+    #[test]
+    fn cached_tonal_harmonic_summary_matches_tonal_profile_bit_for_bit() {
+        let mut t = crate::TrackAnalysis {
+            track_id: crate::TrackId(1),
+            duration_sec: 16.,
+            sample_rate: 44100,
+            tempo: Default::default(),
+            key: None,
+            camelot: None,
+            key_confidence: 0.,
+            sections: vec![],
+            phrase_boundaries: vec![],
+            mix_regions: vec![],
+            bars: vec![],
+            moments: vec![],
+            tonal_frames: (0..32)
+                .map(|i| crate::TonalFrame {
+                    start_sec: i as f32 * 0.5,
+                    end_sec: (i + 1) as f32 * 0.5,
+                    chroma: if i % 7 == 0 {
+                        [0.; 12]
+                    } else {
+                        std::array::from_fn(|k| ((i + k * 3) % 11) as f32 + 0.25)
+                    },
+                })
+                .collect(),
+            stems: None,
+            waveform_path: None,
+            partial: false,
+        };
+        let cache = TonalCache::new(&t);
+        for (start, end) in [(0., 16.), (0.25, 15.75), (2.1, 8.3), (5., 5.2), (10., 10.)] {
+            let full = tonal_profile(&t, start, end);
+            let (cam, conf) = tonal_harmonic_summary(&t, Some(&cache), start, end);
+            assert_eq!(cam, full.candidates.first().map(|c| c.camelot.as_str()));
+            assert_eq!(conf.to_bits(), full.harmonic_confidence.to_bits());
+        }
+        // Fallback path when `tonal_frames` is empty.
+        t.tonal_frames.clear();
+        let (cam, conf) = tonal_harmonic_summary(&t, Some(&cache), 0., 8.);
+        assert_eq!(cam, None);
+        assert_eq!(conf, 0.);
     }
 }
