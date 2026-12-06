@@ -2,77 +2,132 @@
 use crate::{models, Stems};
 #[cfg(stems_ort)]
 use mixless_protocol::{StemAnalysis, StemFrame, StemKind, StemNote};
-#[cfg(stems_ort)]
-use rustfft::{num_complex::Complex, FftPlanner};
 
 pub const VERSION: u32 = 2;
 
 #[cfg(stems_ort)]
+#[inline]
+fn sum_sq_f64(samples: &[f32]) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut chunks = samples.chunks_exact(4);
+        // SAFETY: NEON is always available on aarch64 and `chunk` has 4 valid f32s.
+        let mut sum = unsafe {
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            for chunk in &mut chunks {
+                let v = vld1q_f32(chunk.as_ptr());
+                let lo = vcvt_f64_f32(vget_low_f32(v));
+                let hi = vcvt_high_f64_f32(v);
+                acc0 = vfmaq_f64(acc0, lo, lo);
+                acc1 = vfmaq_f64(acc1, hi, hi);
+            }
+            let total = vaddq_f64(acc0, acc1);
+            vgetq_lane_f64(total, 0) + vgetq_lane_f64(total, 1)
+        };
+        for &v in chunks.remainder() {
+            sum += (v as f64) * (v as f64);
+        }
+        sum
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        samples.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+    }
+}
+
+#[cfg(stems_ort)]
+struct StemSeries {
+    rms: Vec<f32>,
+    onset: Vec<f32>,
+    band_db: Vec<[f32; 3]>,
+    drum_low_onset: Vec<f32>,
+}
+
+#[cfg(stems_ort)]
+fn extract_stem_series(audio: &[f32], n: usize, step: usize, is_drums: bool) -> StemSeries {
+    let count = n.div_ceil(step);
+    let mut rms = Vec::with_capacity(count);
+    let mut onset = Vec::with_capacity(count);
+    let mut band_db = Vec::with_capacity(count);
+    let mut drum_low_onset = if is_drums {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut previous = 0f32;
+    let mut previous_low = 0f32;
+    for start in (0..n).step_by(step) {
+        let end = (start + step).min(n);
+        let samples = &audio[start * 2..end * 2];
+        let r = (sum_sq_f64(samples) / samples.len() as f64).sqrt() as f32;
+        let o = ((r - previous) / r.max(0.001)).clamp(0., 1.);
+        previous = r;
+        let power = crate::spectral::stereo_frame_band_power(samples);
+        rms.push(r);
+        onset.push(o);
+        band_db.push(power.map(|p| 10. * p.max(1e-12).log10()));
+        if is_drums {
+            let low = power[0].sqrt();
+            drum_low_onset.push(((low - previous_low) / low.max(0.001)).clamp(0., 1.));
+            previous_low = low;
+        }
+    }
+    StemSeries {
+        rms,
+        onset,
+        band_db,
+        drum_low_onset,
+    }
+}
+
+#[cfg(stems_ort)]
 pub fn extract(stems: &Stems, mut notes: Vec<StemNote>) -> StemAnalysis {
     const STEP: usize = 2205;
-    const FFT: usize = 2048;
     let n = stems.audio[0].len() / 2;
-    let fft = FftPlanner::new().plan_fft_forward(FFT);
-    let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
-    let mut spectrum = vec![Complex::default(); FFT];
-    let mut frames = Vec::new();
-    let mut previous = [0f32; 3];
-    let mut previous_low = 0.;
-    for start in (0..n).step_by(STEP) {
+    let count = n.div_ceil(STEP);
+
+    let [s0, s1, s2] = if count >= 32 {
+        std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| extract_stem_series(&stems.audio[0], n, STEP, false));
+            let h1 = scope.spawn(|| extract_stem_series(&stems.audio[1], n, STEP, true));
+            let s2 = extract_stem_series(&stems.audio[2], n, STEP, false);
+            [
+                h0.join().expect("vocals evidence thread"),
+                h1.join().expect("drums evidence thread"),
+                s2,
+            ]
+        })
+    } else {
+        [
+            extract_stem_series(&stems.audio[0], n, STEP, false),
+            extract_stem_series(&stems.audio[1], n, STEP, true),
+            extract_stem_series(&stems.audio[2], n, STEP, false),
+        ]
+    };
+
+    let mut frames = Vec::with_capacity(count);
+    for (idx, start) in (0..n).step_by(STEP).enumerate() {
         let end = (start + STEP).min(n);
-        let mut frame = StemFrame {
+        let rms = [s0.rms[idx], s1.rms[idx], s2.rms[idx]];
+        // Both audibility and relative voice energy gate separation leakage.
+        let v = rms[0];
+        let rest = rms[1] + rms[2];
+        let vocal_activity = ((20. * v.max(1e-8).log10() + 55.) / 25.).clamp(0., 1.)
+            * (v / (rest * 0.25 + 0.004)).clamp(0., 1.);
+        frames.push(StemFrame {
             start_sec: start as f32 / 44100.,
             end_sec: end as f32 / 44100.,
-            rms: [0.; 3],
-            band_db: [[-120.; 3]; 3],
-            onset: [0.; 3],
-            drum_low_onset: 0.,
-            vocal_activity: 0.,
+            rms,
+            band_db: [s0.band_db[idx], s1.band_db[idx], s2.band_db[idx]],
+            onset: [s0.onset[idx], s1.onset[idx], s2.onset[idx]],
+            drum_low_onset: s1.drum_low_onset[idx],
+            vocal_activity,
             note_chroma: [0.; 12],
-        };
-        for stem in 0..3 {
-            let samples = &stems.audio[stem][start * 2..end * 2];
-            frame.rms[stem] = (samples.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
-                / samples.len() as f64)
-                .sqrt() as f32;
-            frame.onset[stem] =
-                ((frame.rms[stem] - previous[stem]) / frame.rms[stem].max(0.001)).clamp(0., 1.);
-            previous[stem] = frame.rms[stem];
-            for (i, v) in spectrum.iter_mut().enumerate() {
-                let pair = samples.get(i * 2..i * 2 + 2).unwrap_or(&[0., 0.]);
-                *v = Complex::new(
-                    (pair[0] + pair[1])
-                        * 0.5
-                        * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FFT as f32).cos()),
-                    0.,
-                );
-            }
-            fft.process_with_scratch(&mut spectrum, &mut scratch);
-            let mut power = [0f32; 3];
-            for (bin, value) in spectrum.iter().enumerate().take(FFT / 2).skip(1) {
-                let hz = bin as f32 * 44100. / FFT as f32;
-                power[if hz < 200. {
-                    0
-                } else if hz < 4000. {
-                    1
-                } else {
-                    2
-                }] += value.norm_sqr() / (FFT * FFT) as f32;
-            }
-            frame.band_db[stem] = power.map(|p| 10. * p.max(1e-12).log10());
-            if stem == 1 {
-                let low = power[0].sqrt();
-                frame.drum_low_onset = ((low - previous_low) / low.max(0.001)).clamp(0., 1.);
-                previous_low = low;
-            }
-        }
-        // Both audibility and relative voice energy gate separation leakage.
-        let v = frame.rms[0];
-        let rest = frame.rms[1] + frame.rms[2];
-        frame.vocal_activity = ((20. * v.max(1e-8).log10() + 55.) / 25.).clamp(0., 1.)
-            * (v / (rest * 0.25 + 0.004)).clamp(0., 1.);
-        frames.push(frame);
+        });
     }
+
     notes.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     for note in &notes {
         let stem = note.stem.index().min(2);
