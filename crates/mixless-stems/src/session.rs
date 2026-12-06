@@ -154,9 +154,48 @@ impl SessionState {
                     return Err(Error::Model("No MLX device available".into()));
                 }
                 let (builder, profiling) = builder(threads, name)?;
-                let session = builder
-                    .with_devices(devices, None)?
-                    .commit_from_file(path)?;
+                let mut builder = builder.with_devices(devices, None)?;
+                if name == "separator-bs-roformer"
+                    && std::env::var("MIXLESS_MLX_GRAPH_OPT").as_deref() != Ok("0")
+                {
+                    match crate::mlx_graph::prepare_separator(path, cache, active) {
+                        Ok(crate::mlx_graph::PreparedModel::File(opt_path)) => {
+                            match builder.commit_from_file(&opt_path) {
+                                Ok(session) => return Ok((session, profiling)),
+                                Err(error) => {
+                                    tracing::warn!(%error, "Optimized MLX graph failed to load; falling back to source graph");
+                                }
+                            }
+                        }
+                        Ok(crate::mlx_graph::PreparedModel::Memory(bytes)) => {
+                            match builder.commit_from_memory(&bytes) {
+                                Ok(session) => return Ok((session, profiling)),
+                                Err(error) => {
+                                    tracing::warn!(%error, "Optimized MLX graph failed to load; falling back to source graph");
+                                }
+                            }
+                        }
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(error) => {
+                            tracing::warn!(%error, "Could not rewrite MLX graph; falling back to source graph");
+                        }
+                    }
+                    let (builder, profiling) = self::builder(threads, name)?;
+                    let env = ort::environment::Environment::current()?;
+                    let devices: Vec<_> = env
+                        .devices()
+                        .filter(|d| {
+                            d.ep().is_ok_and(|ep| {
+                                ep == mixless_protocol::inference_runtime::MLX_PROVIDER
+                            })
+                        })
+                        .collect();
+                    let session = builder
+                        .with_devices(devices, None)?
+                        .commit_from_file(path)?;
+                    return Ok((session, profiling));
+                }
+                let session = builder.commit_from_file(path)?;
                 return Ok((session, profiling));
             }
             Backend::CoreMl => {
@@ -311,7 +350,7 @@ impl SessionState {
                 let value = outputs
                     .remove(*name)
                     .ok_or_else(|| Error::Model(format!("Missing model output: {name}")))?;
-                let (shape, _) = value.try_extract_tensor::<f32>()?;
+                let (shape, data) = value.try_extract_tensor::<f32>()?;
                 let expected: &[i64] = if self.name.starts_with("separator") {
                     &[1, 4, 2, 1025, 801]
                 } else {
@@ -322,12 +361,7 @@ impl SessionState {
                         "Unexpected model output shape for {name}: {shape:?}"
                     )));
                 }
-                if value
-                    .try_extract_tensor::<f32>()?
-                    .1
-                    .iter()
-                    .any(|v| !v.is_finite())
-                {
+                if !crate::spectral::all_finite(data) {
                     return Err(Error::Model(format!("Non-finite model output: {name}")));
                 }
                 Ok(value)

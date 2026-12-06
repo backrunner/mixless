@@ -5,6 +5,8 @@ mod codec;
 mod coreml;
 mod evidence;
 mod lock;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mlx_graph;
 mod models;
 #[cfg(stems_ort)]
 mod notes;
