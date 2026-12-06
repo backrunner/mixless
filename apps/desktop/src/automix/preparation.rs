@@ -404,7 +404,8 @@ pub(super) fn plan_sequence(
         }) {
             break;
         }
-        let pair = super::pair::scheduled_pair(
+        let next_idx = (j + 1) % tracks.len();
+        let pair = super::pair::scheduled_pair_with_following(
             core,
             a,
             b,
@@ -412,7 +413,8 @@ pub(super) fn plan_sequence(
             entry,
             offset_a,
             PerformanceOffset::identity(),
-            Some(tracks[(j + 1) % tracks.len()]),
+            Some(tracks[next_idx]),
+            prepared[next_idx].as_ref(),
             stems[i] && stems[j],
         );
         let pair = match pair {

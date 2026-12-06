@@ -34,6 +34,33 @@ pub(super) fn scheduled_pair(
     following: Option<TrackId>,
     stem_playback: bool,
 ) -> Result<ScheduledPair, String> {
+    scheduled_pair_with_following(
+        core,
+        a,
+        b,
+        earliest,
+        entry,
+        offset_a,
+        offset_b,
+        following,
+        None,
+        stem_playback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scheduled_pair_with_following(
+    core: &AppCore,
+    a: &crate::analysis::PreparedTrack,
+    b: &crate::analysis::PreparedTrack,
+    earliest: f32,
+    entry: f32,
+    offset_a: PerformanceOffset,
+    offset_b: PerformanceOffset,
+    following: Option<TrackId>,
+    following_prepared: Option<&crate::analysis::PreparedTrack>,
+    stem_playback: bool,
+) -> Result<ScheduledPair, String> {
     // Track-level IN/OUT markers constrain the corresponding side only.
     let ca: Vec<_> = core
         .library
@@ -43,14 +70,54 @@ pub(super) fn scheduled_pair(
         .filter(|c| c.kind != mixless_protocol::CueKind::In)
         .collect();
     let cb: Vec<_> = core.library.cues(b.track.id).map_err(|e| e.to_string())?;
-    // Read only current-version cached evidence. Do not stall playback for a
-    // third decode/model pass; the playlist preparation queue warms this cache.
-    let following_analysis = following.and_then(|id| {
-        core.library
-            .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
-            .ok()
-            .flatten()
-    });
+    // Reuse an already-prepared in-memory following track when available so
+    // real-time planning does not deserialize a multi-MB analysis JSON from
+    // SQLite or re-hash it on every pair.
+    enum FollowingAnalysis<'a> {
+        Borrowed(&'a mixless_protocol::TrackAnalysis),
+        Prepared(crate::analysis::PreparedTrack),
+        Owned(mixless_protocol::TrackAnalysis),
+    }
+    impl FollowingAnalysis<'_> {
+        fn as_ref(&self) -> &mixless_protocol::TrackAnalysis {
+            match self {
+                Self::Borrowed(a) => a,
+                Self::Prepared(p) => p.analysis.as_ref(),
+                Self::Owned(a) => a,
+            }
+        }
+    }
+    let (following_holder, following_hash) =
+        if let Some(prepared) = following_prepared.filter(|p| Some(p.track.id) == following) {
+            (
+                Some(FollowingAnalysis::Borrowed(prepared.analysis.as_ref())),
+                Some(prepared.evidence_hash()?),
+            )
+        } else if let Some(id) = following {
+            let cached = core
+                .library
+                .get_track(id)
+                .ok()
+                .filter(|t| t.analyzed)
+                .and_then(|t| core.analysis.cached_prepared(id, &t.content_hash));
+            if let Some(prepared) = cached {
+                let hash = prepared.evidence_hash()?;
+                (Some(FollowingAnalysis::Prepared(prepared)), Some(hash))
+            } else {
+                // Read only current-version cached evidence. Do not stall playback for a
+                // third decode/model pass; the playlist preparation queue warms this cache.
+                let loaded = core
+                    .library
+                    .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
+                    .ok()
+                    .flatten();
+                let hash = loaded.as_ref().map(evidence_key).transpose()?;
+                (loaded.map(FollowingAnalysis::Owned), hash)
+            }
+        } else {
+            (None, None)
+        };
+    let following_analysis = following_holder.as_ref().map(FollowingAnalysis::as_ref);
     let following_cues = following
         .map(|id| core.library.cues(id))
         .transpose()
@@ -60,8 +127,8 @@ pub(super) fn scheduled_pair(
     let key = format!(
         "{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{}",
         entry.to_bits(),
-        evidence_key(&a.analysis)?,
-        evidence_key(&b.analysis)?,
+        a.evidence_hash()?,
+        b.evidence_hash()?,
         a.track.id.0,
         b.track.id.0,
         a.track.content_hash,
@@ -71,7 +138,7 @@ pub(super) fn scheduled_pair(
         serde_json::to_string(&ca).map_err(|e| e.to_string())?,
         serde_json::to_string(&cb).map_err(|e| e.to_string())?,
         following,
-        following_analysis.as_ref().map(evidence_key).transpose()?,
+        following_hash,
         stem_playback,
         live_moves,
         serde_json::to_string(&following_cues).map_err(|e| e.to_string())?,
@@ -97,7 +164,7 @@ pub(super) fn scheduled_pair(
             0.,
             entry,
             false,
-            following_analysis.as_ref(),
+            following_analysis,
             &following_cues,
             stem_playback,
             live_moves,
@@ -131,7 +198,7 @@ pub(super) fn scheduled_pair(
         earliest,
         entry,
         true,
-        following_analysis.as_ref(),
+        following_analysis,
         &following_cues,
         stem_playback,
         live_moves,

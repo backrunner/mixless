@@ -318,6 +318,7 @@ fn run(core: &AppCore, id: TrackId, generation: u64) -> Result<PreparedTrack, St
         track: core.library.get_track(id).map_err(|e| e.to_string())?,
         analysis: Arc::new(analysis),
         wave: prepared.wave,
+        evidence_hash: Arc::new(OnceLock::new()),
     };
     replace_cached(core, &enhanced);
     reanalysis::update_loaded(core, &enhanced, false)?;

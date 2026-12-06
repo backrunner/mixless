@@ -47,6 +47,36 @@ pub struct PreparedTrack {
     pub track: Track,
     pub analysis: Arc<TrackAnalysis>,
     pub wave: Arc<mixless_protocol::Waveform>,
+    // Cached stream-hash of `analysis` JSON; invalidated automatically whenever
+    // a new `PreparedTrack` is constructed (reanalysis or stem enhancement).
+    pub(crate) evidence_hash: Arc<OnceLock<u64>>,
+}
+
+impl PreparedTrack {
+    pub(crate) fn evidence_hash(&self) -> Result<u64, String> {
+        if let Some(&hash) = self.evidence_hash.get() {
+            return Ok(hash);
+        }
+        let hash = hash_analysis(&self.analysis)?;
+        Ok(*self.evidence_hash.get_or_init(|| hash))
+    }
+}
+
+pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<u64, String> {
+    use std::hash::Hasher;
+    struct Sink(std::collections::hash_map::DefaultHasher);
+    impl std::io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.write(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Default::default());
+    serde_json::to_writer(&mut sink, analysis).map_err(|e| e.to_string())?;
+    Ok(sink.0.finish())
 }
 
 #[derive(Default)]
@@ -171,6 +201,25 @@ impl AnalysisJobs {
             states.insert(id, Status::Failed(error));
             self.revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub fn cached_prepared(&self, id: TrackId, content_hash: &str) -> Option<PreparedTrack> {
+        if let Some(found) = self
+            .prepared
+            .lock()
+            .expect("prepared cache")
+            .iter()
+            .find(|p| p.track.id == id && p.track.content_hash == content_hash)
+        {
+            return Some(found.clone());
+        }
+        self.loaded
+            .lock()
+            .expect("loaded decks")
+            .iter()
+            .flatten()
+            .find(|p| p.track.id == id && p.track.content_hash == content_hash)
+            .cloned()
     }
 
     pub fn forget(&self, id: TrackId) {
@@ -435,6 +484,7 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
         track,
         analysis: Arc::new(analysis),
         wave,
+        evidence_hash: Arc::new(OnceLock::new()),
     };
     let mut cache = core.analysis.prepared.lock().expect("prepared cache");
     cache.retain(|p| p.track.id != id);
