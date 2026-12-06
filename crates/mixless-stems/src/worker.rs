@@ -53,6 +53,17 @@ fn receive<T>(
     }
 }
 
+pub(super) struct PendingRun {
+    receiver: mpsc::Receiver<(Result<Vec<DynValue>>, &'static str)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PendingRun {
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 impl ModelSession {
     pub fn load(
         path: &Path,
@@ -139,12 +150,12 @@ impl ModelSession {
         self.run_inputs(vec![(name.into(), input)], outputs, active)
     }
 
-    pub fn run_inputs(
+    pub fn submit_inputs(
         &mut self,
         inputs: Vec<(String, Tensor<f32>)>,
         outputs: &[&str],
         active: &impl Fn() -> bool,
-    ) -> Result<Vec<DynValue>> {
+    ) -> Result<PendingRun> {
         check(active)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -154,14 +165,35 @@ impl ModelSession {
             cancelled: cancelled.clone(),
             reply,
         })?;
+        Ok(PendingRun {
+            receiver,
+            cancelled,
+        })
+    }
+
+    pub fn finish_run(
+        &mut self,
+        pending: PendingRun,
+        active: &impl Fn() -> bool,
+    ) -> Result<Vec<DynValue>> {
         // Update diagnostics even when cancellation happened during recovery.
-        let (result, backend) = receive(&receiver, &cancelled, active)?;
+        let (result, backend) = receive(&pending.receiver, &pending.cancelled, active)?;
         self.backend = backend;
-        if cancelled.load(Ordering::Acquire) {
+        if pending.cancelled.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
         check(active)?;
         result
+    }
+
+    pub fn run_inputs(
+        &mut self,
+        inputs: Vec<(String, Tensor<f32>)>,
+        outputs: &[&str],
+        active: &impl Fn() -> bool,
+    ) -> Result<Vec<DynValue>> {
+        let pending = self.submit_inputs(inputs, outputs, active)?;
+        self.finish_run(pending, active)
     }
 
     fn send(&self, request: Request) -> Result<()> {

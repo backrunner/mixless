@@ -1,11 +1,11 @@
 //! libFLAC level 8, streamed off the audio thread with bounded conversion memory.
 use super::codec_error;
-use crate::{Result, check, storage::RATE};
+use crate::{check, storage::RATE, Result};
 use libflac_sys::*;
 use std::{
-    ffi::{CStr, c_void},
+    ffi::{c_void, CStr},
     fs::File,
-    io::{Seek, SeekFrom, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
     ptr::NonNull,
 };
@@ -24,15 +24,15 @@ pub(super) fn encode(
     gain: f32,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
-    // The file stays at a stable address until the synchronous encoder is dropped.
-    let mut file = File::create(path)?;
+    // The buffered file stays at a stable address until the synchronous encoder is dropped.
+    let mut writer = BufWriter::with_capacity(256 * 1024, File::create(path)?);
     // SAFETY: allocation returns either null or a uniquely owned encoder.
     let encoder = Encoder(
         NonNull::new(unsafe { FLAC__stream_encoder_new() })
             .ok_or_else(|| codec_error("Cannot create FLAC encoder"))?,
     );
     let ptr = encoder.0.as_ptr();
-    // SAFETY: all calls use this live encoder; callbacks only borrow `file`
+    // SAFETY: all calls use this live encoder; callbacks only borrow `writer`
     // synchronously and no callback or pointer escapes this function.
     unsafe {
         let configured = FLAC__stream_encoder_set_channels(ptr, 2)
@@ -50,7 +50,7 @@ pub(super) fn encode(
             Some(seek),
             Some(tell),
             None,
-            (&mut file as *mut File).cast(),
+            (&mut writer as *mut BufWriter<File>).cast(),
         );
         if status != FLAC__STREAM_ENCODER_INIT_STATUS_OK {
             return Err(codec_error(format!(
@@ -58,13 +58,16 @@ pub(super) fn encode(
             )));
         }
     }
+    let scale = 8388608.0 / gain as f64;
     let mut pcm = Vec::with_capacity(16384);
     for block in samples.chunks(16384) {
         check(active)?;
         pcm.clear();
-        pcm.extend(block.iter().map(|&s| {
-            ((s as f64 / gain as f64 * 8388608.).round() as i32).clamp(-8388608, 8388607)
-        }));
+        pcm.extend(
+            block
+                .iter()
+                .map(|&s| ((s as f64 * scale).round() as i32).clamp(-8388608, 8388607)),
+        );
         // SAFETY: pcm contains exactly two valid i32 samples per frame. It stays
         // alive and unchanged throughout this synchronous call.
         if unsafe {
@@ -75,10 +78,11 @@ pub(super) fn encode(
         }
     }
     check(active)?;
-    // SAFETY: the encoder and its callback file are still alive.
+    // SAFETY: the encoder and its callback writer are still alive.
     if unsafe { FLAC__stream_encoder_finish(ptr) } == 0 {
         return Err(state_error(ptr));
     }
+    writer.flush()?;
     Ok(())
 }
 
@@ -96,14 +100,14 @@ unsafe extern "C" fn write(
     _: u32,
     client: *mut c_void,
 ) -> FLAC__StreamEncoderWriteStatus {
-    // SAFETY: init_stream supplies the live File; libFLAC supplies `bytes`
+    // SAFETY: init_stream supplies the live BufWriter<File>; libFLAC supplies `bytes`
     // readable bytes for the duration of this callback.
-    let file = unsafe { &mut *client.cast::<File>() };
+    let writer = unsafe { &mut *client.cast::<BufWriter<File>>() };
     if bytes == 0 {
         return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
     }
     let data = unsafe { std::slice::from_raw_parts(buffer, bytes) };
-    if file.write_all(data).is_ok() {
+    if writer.write_all(data).is_ok() {
         FLAC__STREAM_ENCODER_WRITE_STATUS_OK
     } else {
         FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR
@@ -114,9 +118,9 @@ unsafe extern "C" fn seek(
     offset: u64,
     client: *mut c_void,
 ) -> FLAC__StreamEncoderSeekStatus {
-    // SAFETY: init_stream supplies the live File for this synchronous callback.
-    let file = unsafe { &mut *client.cast::<File>() };
-    if file.seek(SeekFrom::Start(offset)).is_ok() {
+    // SAFETY: init_stream supplies the live BufWriter<File> for this synchronous callback.
+    let writer = unsafe { &mut *client.cast::<BufWriter<File>>() };
+    if writer.seek(SeekFrom::Start(offset)).is_ok() {
         FLAC__STREAM_ENCODER_SEEK_STATUS_OK
     } else {
         FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR
@@ -127,9 +131,9 @@ unsafe extern "C" fn tell(
     offset: *mut u64,
     client: *mut c_void,
 ) -> FLAC__StreamEncoderTellStatus {
-    // SAFETY: init_stream supplies the live File; libFLAC supplies a writable offset.
-    let file = unsafe { &mut *client.cast::<File>() };
-    match file.stream_position() {
+    // SAFETY: init_stream supplies the live BufWriter<File>; libFLAC supplies a writable offset.
+    let writer = unsafe { &mut *client.cast::<BufWriter<File>>() };
+    match writer.stream_position() {
         Ok(pos) => {
             unsafe { *offset = pos };
             FLAC__STREAM_ENCODER_TELL_STATUS_OK

@@ -81,6 +81,7 @@ pub(crate) fn read(
         )
         .map_err(codec_error)?;
     let mut samples = Vec::with_capacity(frames as usize * 2);
+    let mut pcm = Vec::new();
     loop {
         check(active)?;
         let packet = match format.next_packet() {
@@ -98,17 +99,25 @@ pub(crate) fn read(
         if decoded.spec().rate() != RATE || decoded.spec().channels().count() != 2 {
             return Err(codec_error("Stem format changed during decoding"));
         }
-        let mut pcm = vec![0f32; decoded.samples_interleaved()];
-        decoded.copy_to_slice_interleaved(&mut pcm);
-        if samples.len() + pcm.len() > frames as usize * 2 {
+        let needed = decoded.samples_interleaved();
+        if samples.len() + needed > frames as usize * 2 {
             return Err(codec_error("Stem has extra audio frames"));
         }
-        for &sample in &pcm {
-            let sample = sample * gain;
-            if !sample.is_finite() {
+        pcm.resize(needed, 0f32);
+        decoded.copy_to_slice_interleaved(&mut pcm);
+        if gain == 1.0 {
+            if pcm.iter().any(|s| !s.is_finite()) {
                 return Err(codec_error("Non-finite stem audio"));
             }
-            samples.push(sample);
+            samples.extend_from_slice(&pcm);
+        } else {
+            for &sample in &pcm {
+                let sample = sample * gain;
+                if !sample.is_finite() {
+                    return Err(codec_error("Non-finite stem audio"));
+                }
+                samples.push(sample);
+            }
         }
     }
     if samples.len() != frames as usize * 2 {

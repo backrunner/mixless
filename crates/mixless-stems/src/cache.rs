@@ -133,17 +133,44 @@ pub fn save(dir: &Path, stems: &Stems, analysis: &StemAnalysis) -> Result<()> {
 }
 
 #[cfg(stems_ort)]
-pub(crate) fn save_as(
-    dir: &Path,
-    stems: &Stems,
-    analysis: &StemAnalysis,
+pub(crate) struct StagedAudio {
+    temp: tempfile::TempDir,
+    storage: Storage,
+}
+
+#[cfg(stems_ort)]
+fn stage_one_stem(
+    temp_dir: &Path,
+    name: &str,
+    samples: &[f32],
+    frames: u64,
     format: StorageFormat,
     active: &impl Fn() -> bool,
-) -> Result<()> {
+) -> Result<(f32, u64, String)> {
+    let path = temp_dir.join(format!("{name}.{}", format.extension()));
+    let gain = crate::codec::write(&path, samples, format, active)?;
+    let bytes = fs::metadata(&path)?.len();
+    let hash = digest(&path, active)?;
+    // Refuse to publish an encoder output that cannot be decoded with the
+    // exact production timing/PCM contract, including the final samples.
+    crate::codec::read(&path, format, frames, gain, active).map_err(|e| match e {
+        Error::Cancelled => Error::Cancelled,
+        _ => Error::Model(format!("{name}: {e}")),
+    })?;
+    fs::File::open(path)?.sync_all()?;
+    Ok((gain, bytes, hash))
+}
+
+#[cfg(stems_ort)]
+pub(crate) fn stage_audio(
+    dir: &Path,
+    stems: &Stems,
+    format: StorageFormat,
+    active: &impl Fn() -> bool,
+) -> Result<StagedAudio> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let frames = stems.audio[0].len() as u64 / 2;
-    if !crate::is_current(analysis)
-        || frames == 0
-        || (frames as f64 / RATE as f64 - analysis.duration_sec as f64).abs() > 0.05
+    if frames == 0
         || stems.audio.iter().any(|s| s.len() != frames as usize * 2)
         || stems.bass.len() != frames as usize * 2
     {
@@ -157,6 +184,61 @@ pub(crate) fn save_as(
         .prefix(".stems-")
         .suffix(".partial")
         .tempdir_in(root)?;
+    let temp_path = temp.path();
+
+    let cancelled = AtomicBool::new(false);
+    let bg_active = || !cancelled.load(Ordering::Relaxed);
+    let fg_active = || {
+        if active() {
+            true
+        } else {
+            cancelled.store(true, Ordering::Relaxed);
+            false
+        }
+    };
+
+    let results: [Result<(f32, u64, String)>; 4] = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| {
+            stage_one_stem(
+                temp_path,
+                NAMES[1],
+                &stems.audio[1],
+                frames,
+                format,
+                &bg_active,
+            )
+        });
+        let h2 = scope.spawn(|| {
+            stage_one_stem(
+                temp_path,
+                NAMES[2],
+                &stems.audio[2],
+                frames,
+                format,
+                &bg_active,
+            )
+        });
+        let h3 = scope
+            .spawn(|| stage_one_stem(temp_path, NAMES[3], &stems.bass, frames, format, &bg_active));
+        let r0 = stage_one_stem(
+            temp_path,
+            NAMES[0],
+            &stems.audio[0],
+            frames,
+            format,
+            &fg_active,
+        );
+        if r0.is_err() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        [
+            r0,
+            h1.join().expect("drums encode thread"),
+            h2.join().expect("instruments encode thread"),
+            h3.join().expect("bass encode thread"),
+        ]
+    });
+
     let mut storage = Storage {
         version: crate::storage::STORAGE_VERSION,
         format,
@@ -165,39 +247,68 @@ pub(crate) fn save_as(
         bytes: [0; 4],
         blake3: Default::default(),
     };
-    for (i, name) in NAMES.iter().enumerate() {
-        let path = temp.path().join(format!("{name}.{}", format.extension()));
-        let samples = if i == 3 { &stems.bass } else { &stems.audio[i] };
-        storage.gain[i] = crate::codec::write(&path, samples, format, active)?;
-        storage.bytes[i] = fs::metadata(&path)?.len();
-        storage.blake3[i] = digest(&path, active)?;
-        // Refuse to publish an encoder output that cannot be decoded with the
-        // exact production timing/PCM contract, including the final samples.
-        crate::codec::read(&path, format, frames, storage.gain[i], active).map_err(
-            |e| match e {
-                Error::Cancelled => Error::Cancelled,
-                _ => Error::Model(format!("{name}: {e}")),
-            },
-        )?;
-        fs::File::open(path)?.sync_all()?;
+    for (i, res) in results.into_iter().enumerate() {
+        let (gain, bytes, hash) = res?;
+        storage.gain[i] = gain;
+        storage.bytes[i] = bytes;
+        storage.blake3[i] = hash;
     }
+    crate::check(active)?;
+    Ok(StagedAudio { temp, storage })
+}
+
+#[cfg(stems_ort)]
+pub(crate) fn commit_staged(
+    dir: &Path,
+    staged: StagedAudio,
+    analysis: &StemAnalysis,
+    active: &impl Fn() -> bool,
+) -> Result<()> {
+    let frames = staged.storage.frames;
+    if !crate::is_current(analysis)
+        || (frames as f64 / RATE as f64 - analysis.duration_sec as f64).abs() > 0.05
+    {
+        return Err(Error::Model("Invalid stem cache input".into()));
+    }
+    let root = dir
+        .parent()
+        .ok_or_else(|| Error::Model("Cache path has no parent".into()))?;
     let manifest = Manifest {
         analysis: analysis.clone(),
-        storage: Some(storage),
+        storage: Some(staged.storage),
     };
     fs::write(
-        temp.path().join("analysis.json"),
+        staged.temp.path().join("analysis.json"),
         serde_json::to_vec(&manifest)?,
     )?;
-    fs::File::open(temp.path().join("analysis.json"))?.sync_all()?;
+    fs::File::open(staged.temp.path().join("analysis.json"))?.sync_all()?;
     crate::check(active)?;
     if dir.exists() {
         fs::remove_dir_all(dir)?;
     }
-    fs::rename(temp.path(), dir)?;
+    fs::rename(staged.temp.path(), dir)?;
     #[cfg(unix)]
     fs::File::open(root)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(all(test, stems_ort))]
+pub(crate) fn save_as(
+    dir: &Path,
+    stems: &Stems,
+    analysis: &StemAnalysis,
+    format: StorageFormat,
+    active: &impl Fn() -> bool,
+) -> Result<()> {
+    let frames = stems.audio[0].len() as u64 / 2;
+    if !crate::is_current(analysis)
+        || frames == 0
+        || (frames as f64 / RATE as f64 - analysis.duration_sec as f64).abs() > 0.05
+    {
+        return Err(Error::Model("Invalid stem cache input".into()));
+    }
+    let staged = stage_audio(dir, stems, format, active)?;
+    commit_staged(dir, staged, analysis, active)
 }
 
 /// Published entries are content-keyed 64-hex directories; `.partial`

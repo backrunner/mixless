@@ -1,5 +1,5 @@
 use super::codec_error;
-use crate::{Result, StorageFormat, check, storage::RATE};
+use crate::{check, storage::RATE, Result, StorageFormat};
 use std::{
     fs::File,
     io::{Seek, SeekFrom, Write},
@@ -16,11 +16,22 @@ pub(crate) fn write(
     if samples.is_empty()
         || samples.len() % 2 != 0
         || samples.len() as u64 / 2 > crate::storage::MAX_FRAMES
-        || samples.iter().any(|s| !s.is_finite() || s.abs() > 64.)
     {
         return Err(codec_error("Invalid stem PCM"));
     }
-    let peak = samples.iter().fold(0f32, |p, s| p.max(s.abs()));
+    let mut peak = 0f32;
+    for &s in samples {
+        if !s.is_finite() {
+            return Err(codec_error("Invalid stem PCM"));
+        }
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    if peak > 64. {
+        return Err(codec_error("Invalid stem PCM"));
+    }
     // Power-of-two scaling is exactly reversible in f32. Keep integer and
     // lossy encoders below full scale without clipping separator overshoots.
     let gain = if format == StorageFormat::Wav || peak < 1. {

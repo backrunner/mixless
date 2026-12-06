@@ -217,32 +217,56 @@ impl Processor {
         let format = self.storage_format();
         let stems = inference.separate(&audio.samples, audio.sample_rate, progress, active)?;
         drop(audio);
-        let mut notes = Vec::new();
-        for (index, name, stem) in [
-            (0, "vocals", StemKind::Vocals),
-            (2, "instruments", StemKind::Instruments),
-        ] {
-            notes.extend(
-                inference
-                    .transcribe(&stems.audio[index], name, progress, active)?
-                    .into_iter()
-                    .map(|n| StemNote {
-                        stem,
-                        start_sec: n.start_sec,
-                        end_sec: n.end_sec,
-                        midi: n.midi,
-                        confidence: n.confidence,
-                    }),
-            );
-        }
-        let analysis = crate::evidence::extract(&stems, notes);
-        if !analysis.valid(duration) {
-            return Err(Error::Model("Incomplete or invalid stem analysis".into()));
-        }
+        let path = self.cache_path(content_hash);
+        // Overlap 4-stem parallel audio staging (into a private `.partial` tempdir)
+        // with Basic Pitch GPU transcription and spectral evidence extraction.
+        // Nothing is published until `analysis.valid(duration)` passes.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let bg_active = || !cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        let fg_active = || {
+            if active() {
+                true
+            } else {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        };
+        let (analysis_res, staged_res) = std::thread::scope(|scope| {
+            let stage = scope.spawn(|| cache::stage_audio(&path, &stems, format, &bg_active));
+            let res = (|| -> Result<StemAnalysis> {
+                let mut notes = Vec::new();
+                for (index, name, stem) in [
+                    (0, "vocals", StemKind::Vocals),
+                    (2, "instruments", StemKind::Instruments),
+                ] {
+                    notes.extend(
+                        inference
+                            .transcribe(&stems.audio[index], name, progress, &fg_active)?
+                            .into_iter()
+                            .map(|n| StemNote {
+                                stem,
+                                start_sec: n.start_sec,
+                                end_sec: n.end_sec,
+                                midi: n.midi,
+                                confidence: n.confidence,
+                            }),
+                    );
+                }
+                let analysis = crate::evidence::extract(&stems, notes);
+                if !analysis.valid(duration) {
+                    return Err(Error::Model("Incomplete or invalid stem analysis".into()));
+                }
+                Ok(analysis)
+            })();
+            if res.is_err() {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            (res, stage.join().expect("stem audio staging thread"))
+        });
+        let analysis = analysis_res?;
         check(active)?;
         progress(Progress::Saving);
-        let path = self.cache_path(content_hash);
-        cache::save_as(&path, &stems, &analysis, format, active)?;
+        cache::commit_staged(&path, staged_res?, &analysis, active)?;
         Ok(analysis)
     }
 
