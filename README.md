@@ -28,17 +28,14 @@ mixless turns a folder of music into a continuous set. Mix by hand, let AutoMix 
 
 Audio and analysis stay on your Mac. Choose the standard installer (verified models download on first use) or the installer with models for offline stem analysis on Apple Silicon. Spotify supplies metadata, not mixing audio; optional audio acquisition requires separately installed tools. See [Privacy](PRIVACY.md).
 
-## Current beta
+## Current release
 
-mixless is in active beta development. The **0.1.0-beta.4** source includes:
+[**mixless 0.1.0**](https://github.com/backrunner/mixless/releases/tag/v0.1.0) is the first stable release for macOS (universal Apple Silicon and Intel, Developer ID signed and Apple notarized). Highlights include:
 
-- Improved tempo, phrase and drop analysis, with more flexible handoffs through measured recovery passages and clearer respect for build-ups and manual cues.
-- Spinback and loop-out transitions, configurable **Live moves**, and automatic overlap gain compensation that yields to manual control.
-- Background folder imports, per-playlist drag ordering, missing-file recovery, and expanded MIDI controls.
-- Safer signed updates, library compatibility backups, and recording finalization.
-- Low-latency macOS audio by default, adjustable buffers, and device-supported output sample rate and physical bit depth controls with actual format readback.
-- MLX-first stem analysis on supported Apple Silicon systems, with CoreML and CPU fallback, plus an installer with verified models for offline first use.
-- A refreshed About window, consistent lowercase branding, and a bilingual website with Retina product images, accessible motion and automatic release downloads.
+- Separate AutoMix transition planning and background Best order workers, with phrase, vocal, rhythm, and sounding-key checks across consecutive transitions while respecting manual IN/OUT cues.
+- Single-model BS-RoFormer 4-stem separation (vocals, drums, bass, other) with MLX acceleration on Apple Silicon, CoreML and CPU fallbacks, and an optional offline installer with verified models.
+- Low-latency macOS audio by default, pinned statically linked FFmpeg audio processing, recording metadata preservation, and device-supported sample rate and bit depth controls.
+- Independent MIDI/HID controller presets, community adapter ABI, direct mapping controls, background folder imports, and missing-file recovery.
 
 Analysis and transition choices remain estimates: preview unfamiliar pairs before using them in a set. See [release notes](https://github.com/backrunner/mixless/releases) for version-specific changes and known limitations.
 
