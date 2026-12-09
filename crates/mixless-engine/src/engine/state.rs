@@ -33,6 +33,8 @@ impl DeckSlot {
             stem_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
             stem_stretch_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
             stem_stretch_active: AtomicBool::new(false),
+            drum_pitch_preserve: AtomicBool::new(false),
+            send_stem_mask: AtomicU8::new(0),
             beat_grid: Mutex::new(None),
             buffer: Mutex::new(None),
             title: Mutex::new(None),

@@ -52,6 +52,7 @@ impl DeckRt {
             fx_clock: None,
             resampler: Resampler::new(),
             music: MusicStretch::new(sr),
+            drum_music: MusicStretch::new_transient(sr),
             music_params: StretchParams {
                 rate: 1.0,
                 semitones: 0.0,
@@ -59,8 +60,10 @@ impl DeckRt {
                 loop_range: None,
             },
             music_mode: false,
+            drum_pitch_split: false,
             music_blend: SmoothValue::new(0.0, sr, 0.006),
             last_music_blend: 0.0,
+            send_sample: [0.0; 2],
             transition_tail: vec![[0.0; 2]; (sr * 0.006).round().max(2.0) as usize],
             tail_index: (sr * 0.006).round().max(2.0) as usize,
         }
@@ -132,6 +135,7 @@ impl AudioRt {
             }),
             sends: std::array::from_fn(|_| Effect::new(sample_rate)),
             send_levels: std::array::from_fn(|_| SmoothValue::new(0.0, sample_rate, 0.005)),
+            overlap_ducker: overlap::OverlapDucker::new(sample_rate),
             master_chain: crate::master::MasterChain::new(sample_rate),
             automation: automation::AutomationRt::default(),
         }
@@ -237,9 +241,31 @@ impl Shared {
             .map(|(anchor, beat, slope)| beat + (ph - anchor) * slope);
 
         if amplitude > 0.0 && (rt.music_mode || music_blend > 0.0) {
-            let (music, music_step) =
+            let (music, music_step) = if rt.drum_pitch_split {
+                if let Some(stems) = rt.stems.as_ref().map(|s| s.audio.as_ref()) {
+                    let pitched_src =
+                        crate::source::StemSource::pitched_only(buf, stems, rt.stem_stretch_values);
+                    let drum_src =
+                        crate::source::DrumOnlySource::new(stems, rt.stem_stretch_values[1]);
+                    let (pitched, p_step) =
+                        rt.music
+                            .next(&pitched_src, &rt.resampler, ph, rt.music_params);
+                    let drum_params = StretchParams {
+                        semitones: 0.0,
+                        ..rt.music_params
+                    };
+                    let (drums, _) = rt
+                        .drum_music
+                        .next(&drum_src, &rt.resampler, ph, drum_params);
+                    ([pitched[0] + drums[0], pitched[1] + drums[1]], p_step)
+                } else {
+                    rt.music
+                        .next(&stretch_source, &rt.resampler, ph, rt.music_params)
+                }
+            } else {
                 rt.music
-                    .next(&stretch_source, &rt.resampler, ph, rt.music_params);
+                    .next(&stretch_source, &rt.resampler, ph, rt.music_params)
+            };
             l += music_blend * (music[0] - l);
             r += music_blend * (music[1] - r);
             if rt.music_mode {
@@ -316,8 +342,25 @@ impl Shared {
             .process(stereo[0] * input_gain, stereo[1] * input_gain);
         rt.cue_sample = [left, right];
         let fader = rt.fader.next();
-        l = left * fader * rt.balance_l.next();
-        r = right * fader * rt.balance_r.next();
+        let bal_l = rt.balance_l.next();
+        let bal_r = rt.balance_r.next();
+        l = left * fader * bal_l;
+        r = right * fader * bal_r;
+        let send_mask = slot.send_stem_mask.load(Ordering::Relaxed);
+        rt.send_sample =
+            if send_mask != 0 && send_mask != 0b1111 && amplitude > 0.0 && rt.stems.is_some() {
+                if let Some(stems) = rt.stems.as_ref().map(|s| s.audio.as_ref()) {
+                    let masked =
+                        crate::source::StemSource::masked(buf, stems, rt.stem_values, send_mask);
+                    let (ml, mr) = rt.resampler.stereo_at(&masked, ph, step);
+                    let scale = normalized_amplitude * input_gain * fader;
+                    [ml * scale * bal_l, mr * scale * bal_r]
+                } else {
+                    [l, r]
+                }
+            } else {
+                [l, r]
+            };
         rt.last_l = l;
         rt.last_r = r;
         (l, r)

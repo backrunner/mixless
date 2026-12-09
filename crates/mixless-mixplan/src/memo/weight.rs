@@ -35,6 +35,7 @@ fn plan(p: &MixPlan) -> usize {
         failure_reason,
         requires_stems: _,
         send_fx: _,
+        send_fx_b: _,
         insert_a: _,
         incoming_varispeed: _,
     } = p;

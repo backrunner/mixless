@@ -287,6 +287,10 @@ pub struct MixPlan {
     /// rung out; without it the send keeps the user's effect.
     #[serde(default)]
     pub send_fx: Option<SendFx>,
+    /// Optional independent send effect for the incoming deck (e.g. ambient
+    /// wash-in while outgoing deck rings out on send 0).
+    #[serde(default)]
+    pub send_fx_b: Option<SendFx>,
     /// A beat-repeat effect on the outgoing deck from `on_bar` until the end
     /// of the plan, e.g. a roll that tightens into the incoming drop.
     #[serde(default)]
@@ -327,17 +331,29 @@ pub struct SendFx {
     pub decay_seconds: f32,
     /// Seconds the tail keeps ringing after the plan ends.
     pub tail_seconds: f32,
+    /// Optional per-stem send bitmask (bit 0=Vocals, 1=Drums, 2=Instruments, 3=Bass).
+    /// Zero or 0b1111 sends the full post-EQ deck signal.
+    #[serde(default)]
+    pub stem_mask: u8,
 }
 
 impl SendFx {
+    pub const ALL_STEMS: u8 = 0;
+    pub const VOCALS_ONLY: u8 = 0b0001;
+    pub const TONAL_STEMS: u8 = 0b0101; // Vocals + Instruments (drums & bass stay dry)
+
     pub fn valid(&self) -> bool {
         let tail = (self.kind.is_delay()
             && !matches!(self.kind, FxKind::EchoOut | FxKind::ReverseDelay))
-            || matches!(self.kind, FxKind::Reverb | FxKind::Space);
+            || matches!(
+                self.kind,
+                FxKind::Reverb | FxKind::Space | FxKind::FreezeVerb
+            );
         tail && (0.0625..=4.0).contains(&self.beats)
             && (0.0..=0.88).contains(&self.feedback)
             && (0.1..=20.0).contains(&self.decay_seconds)
             && (0.0..=30.0).contains(&self.tail_seconds)
+            && self.stem_mask <= 0b1111
     }
 }
 

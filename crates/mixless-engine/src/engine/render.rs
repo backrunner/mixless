@@ -145,13 +145,16 @@ impl Shared {
                 deck.balance_l = SmoothValue::new(1. - balance.max(0.), sr, 0.003);
                 deck.balance_r = SmoothValue::new(1. + balance.min(0.), sr, 0.003);
                 deck.music.invalidate();
+                deck.drum_music.invalidate();
                 deck.music_mode = false;
+                deck.drum_pitch_split = false;
                 deck.music_blend = SmoothValue::new(0.0, sr, 0.006);
                 deck.last_music_blend = 0.0;
                 deck.tail_index = deck.transition_tail.len();
                 for effect in &mut deck.inserts {
                     effect.reset();
                 }
+                rt.overlap_ducker.reset();
             }
             let was_playing = deck.playing;
             if let Ok(stems) = slot.stems.try_lock() {
@@ -186,6 +189,7 @@ impl Shared {
             }
             if deck.playing && !was_playing {
                 deck.music.invalidate();
+                deck.drum_music.invalidate();
             }
             let source_rate = bufs[index]
                 .as_ref()
@@ -251,10 +255,21 @@ impl Shared {
                 deck.old_ph = deck.position;
                 deck.seek.start(xf_len);
             }
-            if (music_mode && !deck.music_mode) || source_changed || loop_changed {
+            let drum_pitch_split = music_mode
+                && keylock
+                && pitch.abs() > 0.0001
+                && deck.stems.is_some()
+                && slot.drum_pitch_preserve.load(Ordering::Acquire);
+            if (music_mode && !deck.music_mode)
+                || source_changed
+                || loop_changed
+                || (drum_pitch_split != deck.drum_pitch_split)
+            {
                 deck.music.invalidate();
+                deck.drum_music.invalidate();
             }
             deck.music_mode = music_mode;
+            deck.drum_pitch_split = drum_pitch_split;
             deck.music_blend.set(if music_mode { 1.0 } else { 0.0 });
             deck.music_params = StretchParams {
                 rate: rate as f64,
@@ -352,6 +367,7 @@ impl Shared {
                     deck.capture_music_tail(buffer);
                 }
                 deck.music.invalidate();
+                deck.drum_music.invalidate();
                 deck.old_ph = deck.position;
                 deck.position = (slot.seek_to.load(Ordering::Relaxed) as f64 / 65536.0)
                     .min(slot.frames.load(Ordering::Relaxed).saturating_sub(1) as f64);
@@ -444,23 +460,53 @@ impl Shared {
             peak[1][1] = peak[1][1].max(br.abs());
             let cross_a = rt.cross[0].next();
             let cross_b = rt.cross[1].next();
-            let mut l = al * cross_a + bl * cross_b;
-            let mut r = ar * cross_a + br * cross_b;
+            let overlap_active = self.automation.enabled.load(Ordering::Relaxed)
+                && rt.decks[0].playing
+                && rt.decks[1].playing
+                && cross_a > 0.05
+                && cross_b > 0.05
+                && !preview[0]
+                && !preview[1];
+            let dominant = usize::from(cross_b > cross_a);
+            let ([dal, dar], [dbl, dbr]) = rt.overlap_ducker.process(
+                [al * cross_a, ar * cross_a],
+                [bl * cross_b, br * cross_b],
+                dominant,
+                overlap_active,
+            );
+            let sum = if overlap_active {
+                overlap::OverlapDucker::soft_knee_sum([dal + dbl, dar + dbr])
+            } else {
+                [dal + dbl, dar + dbr]
+            };
+            let (mut l, mut r) = (sum[0], sum[1]);
             let send_a = rt.send_levels[0].next() * cross_a;
             let send_b = rt.send_levels[1].next() * cross_b;
-            let send = [al * send_a + bl * send_b, ar * send_a + br * send_b];
-            for effect in &mut rt.sends {
-                let wet = effect.process(send, true);
-                l += wet[0];
-                r += wet[1];
+            let sa = rt.decks[0].send_sample;
+            let sb = rt.decks[1].send_sample;
+            if self.automation.dual_sends.load(Ordering::Relaxed) {
+                let wet_a = rt.sends[0].process([sa[0] * send_a, sa[1] * send_a], true);
+                let wet_b = rt.sends[1].process([sb[0] * send_b, sb[1] * send_b], true);
+                l += wet_a[0] + wet_b[0];
+                r += wet_a[1] + wet_b[1];
+            } else {
+                let send = [
+                    sa[0] * send_a + sb[0] * send_b,
+                    sa[1] * send_a + sb[1] * send_b,
+                ];
+                for effect in &mut rt.sends {
+                    let wet = effect.process(send, true);
+                    l += wet[0];
+                    r += wet[1];
+                }
             }
             let master_gain = rt.master_gain.next();
             if OBSERVE {
                 observed[i] = [
-                    al * cross_a,
-                    ar * cross_a,
-                    bl * cross_b,
-                    br * cross_b,
+                    dal,
+                    dar,
+                    dbl,
+                    dbr,
                     l,
                     r,
                     rt.decks[0].limiter.gain(),

@@ -17,6 +17,7 @@ pub(crate) fn echo(kind: FxKind, beats: f32, feedback: f32, bpm: f32) -> SendFx 
         feedback,
         decay_seconds: 1.6,
         tail_seconds: (period * repeats).clamp(1., 8.),
+        stem_mask: 0,
     }
 }
 
@@ -27,6 +28,7 @@ pub(crate) fn reverb(decay_seconds: f32) -> SendFx {
         feedback: 0.35,
         decay_seconds,
         tail_seconds: decay_seconds * 1.5,
+        stem_mask: 0,
     }
 }
 

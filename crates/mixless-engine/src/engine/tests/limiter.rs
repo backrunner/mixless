@@ -40,14 +40,12 @@ fn limiter_gain_is_independent_of_trim_and_rejects_non_finite_values() {
     assert_eq!(snapshot.decks[1].limiter_gain_db, 0.0);
 
     for db in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(
-            engine
-                .dispatch(Command::SetDeckLimiterGain {
-                    deck: DeckId::A,
-                    db,
-                })
-                .is_err()
-        );
+        assert!(engine
+            .dispatch(Command::SetDeckLimiterGain {
+                deck: DeckId::A,
+                db,
+            })
+            .is_err());
     }
     assert_eq!(engine.snapshot().decks[0].limiter_gain_db, 6.0);
     for (db, expected) in [(-100.0, -12.0), (100.0, 12.0)] {
@@ -243,11 +241,9 @@ fn master_chain_commands_are_atomic_and_meters_follow_actual_output() {
     assert!(output.iter().all(|s| s.abs() <= 0.5011883));
     let mut invalid = p;
     invalid.eq[3].gain_db = f32::NAN;
-    assert!(
-        engine
-            .dispatch(Command::SetMasterChain { settings: invalid })
-            .is_err()
-    );
+    assert!(engine
+        .dispatch(Command::SetMasterChain { settings: invalid })
+        .is_err());
     assert_eq!(engine.snapshot().master_chain, p);
     // A busy host update must never block the callback.
     let _settings = engine.shared.master_chain.settings.lock().unwrap();

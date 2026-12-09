@@ -2,7 +2,7 @@
 //! validation, callback rendering, FX parameter transfer and snapshots.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mixless_protocol::{
@@ -20,6 +20,7 @@ mod commands;
 mod fx;
 mod host;
 mod master;
+mod overlap;
 mod presentation;
 mod recording;
 mod render;
@@ -122,10 +123,13 @@ struct DeckRt {
     fx_clock: Option<(f64, f64, f64)>,
     resampler: Resampler,
     music: MusicStretch,
+    drum_music: MusicStretch,
     music_params: StretchParams,
     music_mode: bool,
+    drum_pitch_split: bool,
     music_blend: SmoothValue,
     last_music_blend: f32,
+    send_sample: [f32; 2],
     transition_tail: Vec<[f32; 2]>,
     tail_index: usize,
 }
@@ -162,6 +166,7 @@ pub(crate) struct AudioRt {
     cross: [SmoothValue; 2],
     sends: [Effect; 2],
     send_levels: [SmoothValue; 2],
+    overlap_ducker: overlap::OverlapDucker,
     master_chain: crate::master::MasterChain,
     automation: automation::AutomationRt,
 }
@@ -187,6 +192,8 @@ struct DeckSlot {
     stem_gain: [AtomicU32; 4],
     stem_stretch_gain: [AtomicU32; 4],
     stem_stretch_active: AtomicBool,
+    drum_pitch_preserve: AtomicBool,
+    send_stem_mask: AtomicU8,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
     title: Mutex<Option<String>>,

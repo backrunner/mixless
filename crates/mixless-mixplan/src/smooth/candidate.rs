@@ -1322,6 +1322,7 @@ pub(super) fn direct(
         failure_reason: None,
         requires_stems: false,
         send_fx: None,
+        send_fx_b: None,
         insert_a: None,
         incoming_varispeed: unlocked.is_some(),
     };

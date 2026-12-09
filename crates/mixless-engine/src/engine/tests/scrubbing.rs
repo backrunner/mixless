@@ -62,12 +62,10 @@ fn relative_and_absolute_scrubs_route_by_playback_without_changing_pfl() {
                         );
                         assert!(energy(&headphones) > 0.0001, "paused scrub is silent");
                     }
-                    assert!(
-                        master
-                            .iter()
-                            .chain(&headphones)
-                            .all(|v| v.is_finite() && v.abs() <= 0.98)
-                    );
+                    assert!(master
+                        .iter()
+                        .chain(&headphones)
+                        .all(|v| v.is_finite() && v.abs() <= 0.98));
                     let state = engine.snapshot();
                     assert_eq!(state.deck(deck).playing, playing);
                     assert!(!state.deck(deck).pfl);

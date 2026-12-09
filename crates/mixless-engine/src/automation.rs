@@ -35,6 +35,7 @@ pub(super) struct AutomationShared {
     /// With key lock off, a solo tempo glide is also a pitch move.
     recovery_rate: AtomicU32,
     pub(super) gain_cancelled: AtomicBool,
+    pub(super) dual_sends: AtomicBool,
     gain_revision: AtomicU64,
     skip: AtomicBool,
 }
@@ -305,7 +306,9 @@ impl DensePlan {
                 return Err(invalid());
             }
         }
-        if plan.send_fx.is_some_and(|fx| !fx.valid()) {
+        if plan.send_fx.is_some_and(|fx| !fx.valid())
+            || plan.send_fx_b.is_some_and(|fx| !fx.valid())
+        {
             return Err(invalid());
         }
         if plan
@@ -1099,7 +1102,10 @@ impl Engine {
                 for slot in &self.shared.decks {
                     slot.automix_cue.store(0, Ordering::Relaxed);
                     slot.stem_stretch_active.store(false, Ordering::Release);
+                    slot.drum_pitch_preserve.store(false, Ordering::Release);
+                    slot.send_stem_mask.store(0, Ordering::Relaxed);
                 }
+                auto.dual_sends.store(false, Ordering::Release);
                 0
             }
             _ => 0,
@@ -1116,7 +1122,10 @@ impl Shared {
         if !auto.enabled.load(Ordering::Acquire) {
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
+                deck.drum_pitch_preserve.store(false, Ordering::Release);
+                deck.send_stem_mask.store(0, Ordering::Relaxed);
             }
+            auto.dual_sends.store(false, Ordering::Release);
             if rt.paused {
                 if let Some(plan) = rt
                     .plan
@@ -1163,7 +1172,10 @@ impl Shared {
         {
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
+                deck.drum_pitch_preserve.store(false, Ordering::Release);
+                deck.send_stem_mask.store(0, Ordering::Relaxed);
             }
+            auto.dual_sends.store(false, Ordering::Release);
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1208,15 +1220,38 @@ impl Shared {
             if let Some(restore) = rt.send_restore.take() {
                 self.restore_sends(&restore);
             }
-            if let Some(fx) = &plan.plan.send_fx {
+            a.send_stem_mask.store(
+                plan.plan.send_fx.map_or(0, |fx| fx.stem_mask),
+                Ordering::Relaxed,
+            );
+            b.send_stem_mask.store(
+                plan.plan.send_fx_b.map_or(0, |fx| fx.stem_mask),
+                Ordering::Relaxed,
+            );
+            if plan.plan.send_fx.is_some() || plan.plan.send_fx_b.is_some() {
                 let saved = [self.sends[0].save(), self.sends[1].save()];
-                self.sends[0].apply_send(fx);
-                // Only the planned tail may colour the transition.
-                self.sends[1].bypass.store(true, Ordering::Release);
+                let mut tail_sec = 0.0f32;
+                let mut kind_a = self.sends[0].kind.load(Ordering::Acquire);
+                if let Some(fx) = &plan.plan.send_fx {
+                    self.sends[0].apply_send(fx);
+                    tail_sec = tail_sec.max(fx.tail_seconds);
+                    kind_a = fx.kind as u32;
+                } else {
+                    self.sends[0].bypass.store(true, Ordering::Release);
+                }
+                if let Some(fx_b) = &plan.plan.send_fx_b {
+                    self.sends[1].apply_send(fx_b);
+                    tail_sec = tail_sec.max(fx_b.tail_seconds);
+                    auto.dual_sends.store(true, Ordering::Release);
+                } else {
+                    // Only the planned tail may colour the transition.
+                    self.sends[1].bypass.store(true, Ordering::Release);
+                    auto.dual_sends.store(false, Ordering::Release);
+                }
                 rt.send_restore = Some(SendRestore {
                     saved,
-                    kind: fx.kind as u32,
-                    tail_frames: (fx.tail_seconds * plan.sample_rate as f32) as usize,
+                    kind: kind_a,
+                    tail_frames: (tail_sec * plan.sample_rate as f32) as usize,
                     remaining: None,
                 });
             } else if plan
@@ -1413,6 +1448,12 @@ impl Shared {
             }
             if cancelled & bit(index, 5) == 0 {
                 s.pitch_centi.store(p.pitch, Ordering::Relaxed);
+                // Preserve drum pitch at 0 semitones during transposed AutoMix
+                // playback whenever aligned stems are attached.
+                let pitch_active =
+                    p.pitch != 2400 && !(relative == 1 && plan.plan.incoming_varispeed);
+                s.drum_pitch_preserve
+                    .store(pitch_active && s.stems_ready(), Ordering::Release);
             }
             if cancelled & bit(index, 6) == 0 {
                 let op = if relative == 0 {
@@ -1478,7 +1519,10 @@ impl Shared {
             }
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
+                deck.drum_pitch_preserve.store(false, Ordering::Release);
+                deck.send_stem_mask.store(0, Ordering::Relaxed);
             }
+            auto.dual_sends.store(false, Ordering::Release);
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1765,6 +1809,7 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 2.,
             tail_seconds: 1.,
+            stem_mask: 0,
         });
         assert!(engine.load_plan(invalid).is_err());
         plan.send_fx = Some(mixless_protocol::SendFx {
@@ -1773,6 +1818,7 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 3.,
             tail_seconds: 1.,
+            stem_mask: 0,
         });
         engine.load_plan(plan).unwrap();
         let mut applied = false;
@@ -1805,6 +1851,7 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 2.,
             tail_seconds: 0.1,
+            stem_mask: 0,
         });
         plan.insert_a = Some(mixless_protocol::InsertFx {
             kind: mixless_protocol::FxKind::LoopRoll,
@@ -3057,5 +3104,167 @@ mod tests {
             tail_before > 1e-4 && rms_after < tail_before * 0.08,
             "expected prompt latency-aligned stem cut: before={tail_before:.6}, after={rms_after:.6}"
         );
+    }
+
+    #[test]
+    fn automix_transposition_preserves_drum_pitch_and_per_stem_send_isolates_vocals() {
+        let engine = super::super::tests::test_engine(48000);
+        let frames = 48000usize * 6;
+        let mut vocals = Vec::with_capacity(frames * 2);
+        let mut drums = Vec::with_capacity(frames * 2);
+        let mut bass = Vec::with_capacity(frames * 2);
+        let mut mix = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 48000.0;
+            let v = if i < 48000 * 2 {
+                0.15 * (std::f32::consts::TAU * 660.0 * t).sin()
+            } else {
+                0.0
+            };
+            let d = 0.2 * (std::f32::consts::TAU * 100.0 * t).sin();
+            let b = 0.1 * (std::f32::consts::TAU * 55.0 * t).sin();
+            vocals.extend([v, v]);
+            drums.extend([d, d]);
+            bass.extend([b, b]);
+            mix.extend([v + d + b, v + d + b]);
+        }
+        for deck in [DeckId::A, DeckId::B] {
+            let source = Arc::new(crate::decode::AudioBuffer {
+                samples: mix.clone(),
+                frames: frames as u64,
+                sample_rate: 48000,
+                loudness: Default::default(),
+            });
+            let wave = Arc::new(crate::compute_preview_waveform(&source, 32));
+            engine
+                .load_buffer_if(
+                    deck,
+                    TrackId(deck.index() as i64 + 1),
+                    source.clone(),
+                    wave,
+                    "fixture".into(),
+                    "".into(),
+                    || true,
+                )
+                .unwrap();
+            engine
+                .attach_stems(
+                    deck,
+                    TrackId(deck.index() as i64 + 1),
+                    &source,
+                    Arc::new(
+                        crate::StemBuffer::with_bass(
+                            48000,
+                            vocals.clone(),
+                            drums.clone(),
+                            bass.clone(),
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (TrackId(1), TrackId(2)),
+                strategy: mixless_protocol::StrategyId::StemSwap,
+                score: 0.9,
+                used_fallback: false,
+                length_bars: 2,
+            }),
+            transition_mode: Some(mixless_protocol::TransitionMode::BeatBlend),
+            requires_stems: true,
+            t_in_a: 0.5,
+            t_out_a: 4.5,
+            t_in_b: 0.5,
+            t_end_b: 4.5,
+            incoming_start_bar: 0.0,
+            clock: Polyline {
+                nodes: vec![(0.0, 0.0), (2.0, 4.0)],
+            },
+            outgoing_source: Polyline {
+                nodes: vec![(0.0, 0.5), (2.0, 4.5)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0.0, 0.5), (2.0, 4.5)],
+            },
+            outgoing_offset: PerformanceOffset::identity(),
+            incoming_offset_end: PerformanceOffset {
+                rate: 1.0,
+                pitch_semitones: 2.0,
+            },
+            send_fx: Some(mixless_protocol::SendFx {
+                kind: mixless_protocol::FxKind::Space,
+                beats: 1.0,
+                feedback: 0.4,
+                decay_seconds: 2.0,
+                tail_seconds: 2.0,
+                stem_mask: mixless_protocol::SendFx::VOCALS_ONLY,
+            }),
+            lanes: mixless_protocol::AutomationLanes {
+                xfader: Polyline::constant(0.0),
+                gain_a: Polyline::constant(0.0),
+                gain_b: Polyline::constant(0.0),
+                eq_a: mixless_protocol::EqLane {
+                    low: Polyline::constant(0.0),
+                    mid: Polyline::constant(0.0),
+                    high: Polyline::constant(0.0),
+                },
+                eq_b: mixless_protocol::EqLane {
+                    low: Polyline::constant(0.0),
+                    mid: Polyline::constant(0.0),
+                    high: Polyline::constant(0.0),
+                },
+                filter_a: mixless_protocol::FilterLane {
+                    lp_hz: Polyline::constant(20000.0),
+                    hp_hz: Polyline::constant(20.0),
+                },
+                filter_b: mixless_protocol::FilterLane {
+                    lp_hz: Polyline::constant(20000.0),
+                    hp_hz: Polyline::constant(20.0),
+                },
+                fx_send_a: Polyline::constant(0.4),
+                fx_send_b: Polyline::constant(0.0),
+                rate_a: Polyline::constant(1.0),
+                rate_b: Polyline::constant(1.0),
+                pitch_a: Polyline::constant(0.0),
+                pitch_b: Polyline::constant(2.0),
+                ..Default::default()
+            },
+            stem_mix: Some(mixless_protocol::StemMix {
+                outgoing: std::array::from_fn(|_| Polyline::constant(1.0)),
+                incoming: std::array::from_fn(|_| Polyline::constant(1.0)),
+            }),
+            ..Default::default()
+        };
+        plan.master_bpm = Polyline::constant(120.0);
+        engine.shared.decks[0].set_playhead(24000.0);
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan_on(plan, DeckId::A).unwrap();
+        // Verify zero allocations in the callback with drum split + per-stem send + overlap ducker.
+        let mut rt = engine.rt.lock().unwrap();
+        let mut out = [0.0f32; 512];
+        for _ in 0..8 {
+            engine.shared.process_block(&mut rt, &mut out, 2);
+        }
+        let allocs = super::super::tests::allocation::measure(|| {
+            for _ in 0..32 {
+                engine.shared.process_block(&mut rt, &mut out, 2);
+            }
+        });
+        assert_eq!(allocs, [0; 3], "zero allocations with Step 4 DSP active");
+        assert!(
+            rt.decks[1].drum_pitch_split,
+            "incoming transposed deck preserves drum pitch"
+        );
+        assert!(
+            engine.shared.decks[0]
+                .send_stem_mask
+                .load(Ordering::Relaxed)
+                == mixless_protocol::SendFx::VOCALS_ONLY
+        );
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }
