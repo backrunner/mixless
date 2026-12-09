@@ -105,6 +105,10 @@ impl MusicStretch {
         self.primed
     }
 
+    pub fn total_latency(&self) -> usize {
+        self.input_latency + self.output_latency
+    }
+
     fn input_count(&mut self, output_frames: usize, rate: f64) -> usize {
         let exact = output_frames as f64 * rate + self.remainder;
         let frames = exact.floor() as usize;

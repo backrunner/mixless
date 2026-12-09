@@ -98,6 +98,8 @@ struct DeckRt {
     stems: Option<Arc<stems::PreparedStems>>,
     stem_gain: [SmoothValue; 4],
     stem_values: [f32; 4],
+    stem_stretch_gain: [SmoothValue; 4],
+    stem_stretch_values: [f32; 4],
     touching: bool,
     /// Retained through the release/insert tail so paused audition never reaches master.
     monitor_scrub: bool,
@@ -183,6 +185,8 @@ struct AtomicFx {
 struct DeckSlot {
     stems: Mutex<Option<Arc<stems::PreparedStems>>>,
     stem_gain: [AtomicU32; 4],
+    stem_stretch_gain: [AtomicU32; 4],
+    stem_stretch_active: AtomicBool,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
     title: Mutex<Option<String>>,

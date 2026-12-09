@@ -28,8 +28,10 @@ impl DeckRt {
             source_revision: 0,
             source: None,
             stems: None,
-            stem_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15)),
+            stem_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025)),
             stem_values: [1.; 4],
+            stem_stretch_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.008)),
+            stem_stretch_values: [1.; 4],
             touching: false,
             monitor_scrub: false,
             scratch_speed: 0.0,
@@ -152,10 +154,16 @@ impl Shared {
             return (output[0], output[1]);
         };
         rt.stem_values = std::array::from_fn(|i| rt.stem_gain[i].next());
+        rt.stem_stretch_values = std::array::from_fn(|i| rt.stem_stretch_gain[i].next());
         let source = crate::source::StemSource::new(
             buf,
             rt.stems.as_ref().map(|s| s.audio.as_ref()),
             rt.stem_values,
+        );
+        let stretch_source = crate::source::StemSource::new(
+            buf,
+            rt.stems.as_ref().map(|s| s.audio.as_ref()),
+            rt.stem_stretch_values,
         );
 
         let src_sr = buf.sample_rate.max(1) as f32;
@@ -229,7 +237,9 @@ impl Shared {
             .map(|(anchor, beat, slope)| beat + (ph - anchor) * slope);
 
         if amplitude > 0.0 && (rt.music_mode || music_blend > 0.0) {
-            let (music, music_step) = rt.music.next(&source, &rt.resampler, ph, rt.music_params);
+            let (music, music_step) =
+                rt.music
+                    .next(&stretch_source, &rt.resampler, ph, rt.music_params);
             l += music_blend * (music[0] - l);
             r += music_blend * (music[1] - r);
             if rt.music_mode {

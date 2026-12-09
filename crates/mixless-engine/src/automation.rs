@@ -72,6 +72,7 @@ pub(super) struct AutomationRt {
     pub(super) clock_deck: Option<usize>,
     pub(super) tempo: Option<f32>,
     incoming_started: bool,
+    start_overshoot_sec: f64,
     resume_playing: [bool; 2],
     send_restore: Option<SendRestore>,
     /// The outgoing deck's insert, held while a planned roll plays.
@@ -102,6 +103,7 @@ struct DeckPoint {
     loop_on: bool,
     scratch_touch: bool,
     scratch_target: u64,
+    expected_source_sec: f32,
 }
 #[derive(Clone, Copy)]
 struct Point {
@@ -119,6 +121,7 @@ struct DensePlan {
     outgoing: usize,
     start_frame: f64,
     incoming_frame: u64,
+    incoming_frame_fixed: u64,
     incoming_start_frames: usize,
     overlap_frames: usize,
     handoff_frame: Option<usize>,
@@ -519,6 +522,7 @@ impl DensePlan {
                             0
                         }
                     },
+                    expected_source_sec: f32::NAN,
                 }
             });
             let overlap = plan.clock.sample(summary.length_bars as f32) as f64;
@@ -528,23 +532,29 @@ impl DensePlan {
                 && !plan.incoming_source.nodes.is_empty()
             {
                 let next_sec = ((j * STEP + STEP) as f64 / sr as f64).min(overlap);
-                let rate = (source_at_seconds(&plan, &plan.incoming_source, next_sec)
-                    - source_at_seconds(&plan, &plan.incoming_source, sec))
+                let src_now = source_at_seconds(&plan, &plan.incoming_source, sec);
+                let rate = (source_at_seconds(&plan, &plan.incoming_source, next_sec) - src_now)
                     / (next_sec - sec);
                 if !rate.is_finite() || !(0.4999..=2.0001).contains(&rate) {
                     return Err(invalid());
                 }
                 decks[1].rate = (rate.clamp(0.5, 2.0) * 1_000_000.0).round() as u32;
+                if !decks[1].loop_on && !decks[1].scratch_touch && lanes.loop_b.is_none() {
+                    decks[1].expected_source_sec = src_now as f32;
+                }
             }
             if sec < overlap && !plan.outgoing_source.nodes.is_empty() {
                 let next_sec = ((j * STEP + STEP) as f64 / sr as f64).min(overlap);
-                let rate = (source_at_seconds(&plan, &plan.outgoing_source, next_sec)
-                    - source_at_seconds(&plan, &plan.outgoing_source, sec))
+                let src_now = source_at_seconds(&plan, &plan.outgoing_source, sec);
+                let rate = (source_at_seconds(&plan, &plan.outgoing_source, next_sec) - src_now)
                     / (next_sec - sec);
                 if !rate.is_finite() || !(0.4999..=2.0001).contains(&rate) {
                     return Err(invalid());
                 }
                 decks[0].rate = (rate.clamp(0.5, 2.0) * 1_000_000.0).round() as u32;
+                if !decks[0].loop_on && !decks[0].scratch_touch && lanes.loop_a.is_none() {
+                    decks[0].expected_source_sec = src_now as f32;
+                }
             }
             points.push(Point {
                 tempo: plan.master_bpm.sample(u),
@@ -565,7 +575,12 @@ impl DensePlan {
             start_frame,
             incoming_start_frames: (plan.clock.sample(plan.incoming_start_bar) * sr as f32).round()
                 as usize,
-            incoming_frame: (plan.t_in_b * b.src_sr.load(Ordering::Relaxed) as f32).round() as u64,
+            incoming_frame: (plan.t_in_b as f64 * b.src_sr.load(Ordering::Relaxed) as f64).round()
+                as u64,
+            incoming_frame_fixed: (plan.t_in_b as f64
+                * b.src_sr.load(Ordering::Relaxed) as f64
+                * 65536.0)
+                .round() as u64,
             overlap_frames: (plan.clock.sample(summary.length_bars as f32) * sr as f32).round()
                 as usize,
             handoff_frame: plan
@@ -744,7 +759,7 @@ impl Engine {
         b.automix_cue
             .store(dense.incoming_frame + 1, Ordering::Relaxed);
         b.seek_to
-            .store(dense.incoming_frame * 65536, Ordering::Relaxed);
+            .store(dense.incoming_frame_fixed, Ordering::Relaxed);
         b.seek_pending.store(true, Ordering::Release);
         // Cue, tempo, key and tone are visible on the paused incoming deck well
         // before launch. Prime the paused channel to its launch level; the
@@ -1083,6 +1098,7 @@ impl Engine {
                 auto.paused.store(false, Ordering::Release);
                 for slot in &self.shared.decks {
                     slot.automix_cue.store(0, Ordering::Relaxed);
+                    slot.stem_stretch_active.store(false, Ordering::Release);
                 }
                 0
             }
@@ -1092,12 +1108,15 @@ impl Engine {
     }
 }
 impl Shared {
-    fn automation_tick(&self, rt: &mut AutomationRt) -> bool {
+    fn automation_tick(&self, rt: &mut AutomationRt, stretch_latency: [usize; 2]) -> bool {
         let auto = &self.automation;
         let Ok(_control) = auto.control.try_lock() else {
             return false;
         };
         if !auto.enabled.load(Ordering::Acquire) {
+            for deck in &self.decks {
+                deck.stem_stretch_active.store(false, Ordering::Release);
+            }
             if rt.paused {
                 if let Some(plan) = rt
                     .plan
@@ -1126,6 +1145,7 @@ impl Shared {
                     rt.elapsed = 0;
                     rt.started = false;
                     rt.incoming_started = false;
+                    rt.start_overshoot_sec = 0.0;
                     rt.paused = false;
                     rt.clock_deck = None;
                 }
@@ -1141,6 +1161,9 @@ impl Shared {
             || a.track_id.load(Ordering::Relaxed) != summary.pair.0 .0 as u64
             || b.track_id.load(Ordering::Relaxed) != summary.pair.1 .0 as u64
         {
+            for deck in &self.decks {
+                deck.stem_stretch_active.store(false, Ordering::Release);
+            }
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1172,6 +1195,12 @@ impl Shared {
                 return false;
             }
             rt.started = true;
+            let a_sr = a.src_sr.load(Ordering::Relaxed).max(1) as f64;
+            rt.start_overshoot_sec = if skip || natural_end {
+                0.0
+            } else {
+                ((a.playhead_frames() - plan.start_frame) / a_sr).clamp(0.0, 0.005)
+            };
             if let Some((deck, saved)) = rt.insert_restore.take() {
                 self.decks[deck].inserts[INSERT].restore(&saved);
             }
@@ -1249,18 +1278,35 @@ impl Shared {
             }
         }
         if !rt.incoming_started && rt.elapsed >= plan.incoming_start_frames {
-            b.seek_to
-                .store(plan.incoming_frame * 65536, Ordering::Relaxed);
+            let overshoot_fixed = if plan.plan.lanes.loop_b.is_some() {
+                0
+            } else {
+                let b_sr = b.src_sr.load(Ordering::Relaxed).max(1) as f64;
+                let init_rate = plan.points[(rt.elapsed / STEP).min(plan.points.len() - 1)].decks[1]
+                    .rate as f64
+                    / 1_000_000.0;
+                (rt.start_overshoot_sec * b_sr * init_rate * 65536.0)
+                    .round()
+                    .max(0.0) as u64
+            };
+            let max_fixed = b.frames.load(Ordering::Relaxed).saturating_sub(1) * 65536;
+            b.seek_to.store(
+                plan.incoming_frame_fixed
+                    .saturating_add(overshoot_fixed)
+                    .min(max_fixed),
+                Ordering::Relaxed,
+            );
             b.seek_pending.store(true, Ordering::Release);
             b.preview_cue.store(0, Ordering::Release);
             b.playing.store(true, Ordering::Relaxed);
             rt.incoming_started = true;
         }
-        let point = plan.points[if rt.elapsed >= plan.total_frames {
+        let idx = if rt.elapsed >= plan.total_frames {
             plan.points.len() - 1
         } else {
-            rt.elapsed / STEP
-        }];
+            (rt.elapsed / STEP).min(plan.points.len() - 1)
+        };
+        let point = plan.points[idx];
         rt.tempo = (point.tempo > 0.).then_some(point.tempo);
         let cancelled = auto.cancelled.load(Ordering::Acquire);
         if cancelled & XF == 0 {
@@ -1299,11 +1345,24 @@ impl Shared {
                 );
             }
             if let Some(stems) = p.stems {
+                let adv_idx = ((rt.elapsed + stretch_latency[index]).min(plan.total_frames) / STEP)
+                    .min(plan.points.len() - 1);
+                let adv_stems = plan.points[adv_idx].decks[relative].stems.unwrap_or(stems);
+                let mut any_stem_auto = false;
                 for i in 0..4 {
                     if cancelled & bit(index, 7 + i) == 0 {
                         s.stem_gain[i].store(stems[i], Ordering::Relaxed);
+                        s.stem_stretch_gain[i].store(adv_stems[i], Ordering::Relaxed);
+                        any_stem_auto = true;
+                    } else {
+                        let manual = s.stem_gain[i].load(Ordering::Relaxed);
+                        s.stem_stretch_gain[i].store(manual, Ordering::Relaxed);
                     }
                 }
+                s.stem_stretch_active
+                    .store(any_stem_auto, Ordering::Release);
+            } else {
+                s.stem_stretch_active.store(false, Ordering::Release);
             }
             if cancelled & bit(index, 0) == 0 {
                 s.gain_milli.store(p.gain, Ordering::Relaxed);
@@ -1322,7 +1381,35 @@ impl Shared {
                 s.send_milli.store(p.send, Ordering::Relaxed);
             }
             if cancelled & bit(index, 4) == 0 {
-                s.rate_micro.store(p.rate, Ordering::Relaxed);
+                // Closed-loop micro-PLL during synchronized overlaps keeps both
+                // decks phase-locked across stretcher/resampler boundaries without
+                // disturbing final settled rate or unlocked pitch fidelity.
+                let mut rate_micro = p.rate;
+                if !skip
+                    && rt.elapsed + STEP < plan.overlap_frames
+                    && p.expected_source_sec.is_finite()
+                    && !p.loop_on
+                    && !p.scratch_touch
+                    && s.playing.load(Ordering::Relaxed)
+                    && !s.seek_pending.load(Ordering::Acquire)
+                {
+                    let src_sr = s.src_sr.load(Ordering::Relaxed).max(1) as f64;
+                    let actual_sec = s.playhead_frames() / src_sr;
+                    let expected_sec = p.expected_source_sec as f64
+                        + rt.start_overshoot_sec * (p.rate as f64 / 1_000_000.0);
+                    let err = expected_sec - actual_sec;
+                    if err.abs() > 0.00015 && err.abs() < 0.05 {
+                        let max_bend = if relative == 1 && plan.plan.incoming_varispeed {
+                            0.003
+                        } else {
+                            0.008
+                        };
+                        let corr = (1.0 + err * 4.0).clamp(1.0 - max_bend, 1.0 + max_bend);
+                        rate_micro =
+                            (p.rate as f64 * corr).round().clamp(500_000.0, 2_000_000.0) as u32;
+                    }
+                }
+                s.rate_micro.store(rate_micro, Ordering::Relaxed);
             }
             if cancelled & bit(index, 5) == 0 {
                 s.pitch_centi.store(p.pitch, Ordering::Relaxed);
@@ -1389,6 +1476,9 @@ impl Shared {
             {
                 b.keylock.store(true, Ordering::Relaxed);
             }
+            for deck in &self.decks {
+                deck.stem_stretch_active.store(false, Ordering::Release);
+            }
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1449,8 +1539,12 @@ impl Shared {
             self.process_audio_block_observed::<OBSERVE>(rt, out, channels, observed);
             return;
         }
+        let stretch_latency = [
+            rt.decks[0].music.total_latency(),
+            rt.decks[1].music.total_latency(),
+        ];
         for (i, chunk) in out.chunks_mut(STEP * channels).enumerate() {
-            let advance = self.automation_tick(&mut rt.automation);
+            let advance = self.automation_tick(&mut rt.automation, stretch_latency);
             let capture = if OBSERVE {
                 &mut observed[i * STEP..i * STEP + chunk.len() / channels]
             } else {
@@ -2820,5 +2914,148 @@ mod tests {
                 amount: f32::NAN,
             })
             .is_err());
+    }
+
+    #[test]
+    fn stem_automation_aligns_with_stretched_playback_without_150ms_lag() {
+        let engine = super::super::tests::test_engine(48000);
+        for deck in [DeckId::A, DeckId::B] {
+            let frames = 48000usize * 8;
+            let mut bass = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let b = 0.2 * (std::f32::consts::TAU * 65.0 * i as f32 / 48000.0).sin();
+                bass.extend([b, b]);
+            }
+            let zeros = vec![0.0f32; frames * 2];
+            let source = Arc::new(crate::decode::AudioBuffer {
+                samples: bass.clone(),
+                frames: frames as u64,
+                sample_rate: 48000,
+                loudness: Default::default(),
+            });
+            let wave = Arc::new(crate::compute_preview_waveform(&source, 32));
+            engine
+                .load_buffer_if(
+                    deck,
+                    TrackId(deck.index() as i64 + 1),
+                    source.clone(),
+                    wave,
+                    "fixture".into(),
+                    "".into(),
+                    || true,
+                )
+                .unwrap();
+            engine
+                .attach_stems(
+                    deck,
+                    TrackId(deck.index() as i64 + 1),
+                    &source,
+                    Arc::new(
+                        crate::StemBuffer::with_bass(48000, zeros.clone(), zeros, bass).unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+        // Play deck A stretched at +6% and swap bass stem out sharply at bar 1 (t = 2.0s).
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (TrackId(1), TrackId(2)),
+                strategy: mixless_protocol::StrategyId::StemSwap,
+                score: 0.9,
+                used_fallback: false,
+                length_bars: 2,
+            }),
+            transition_mode: Some(mixless_protocol::TransitionMode::BeatBlend),
+            requires_stems: true,
+            t_in_a: 1.0,
+            t_out_a: 5.0,
+            t_in_b: 1.0,
+            t_end_b: 5.0,
+            incoming_start_bar: 0.0,
+            clock: Polyline {
+                nodes: vec![(0.0, 0.0), (2.0, 4.0)],
+            },
+            outgoing_source: Polyline {
+                nodes: vec![(0.0, 1.0), (2.0, 5.24)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0.0, 1.0), (2.0, 5.0)],
+            },
+            outgoing_offset: PerformanceOffset {
+                rate: 1.06,
+                pitch_semitones: 0.0,
+            },
+            incoming_offset_end: PerformanceOffset::identity(),
+            lanes: mixless_protocol::AutomationLanes {
+                xfader: Polyline::constant(-1.0),
+                gain_a: Polyline::constant(0.0),
+                gain_b: Polyline::constant(0.0),
+                eq_a: mixless_protocol::EqLane {
+                    low: Polyline::constant(0.0),
+                    mid: Polyline::constant(0.0),
+                    high: Polyline::constant(0.0),
+                },
+                eq_b: mixless_protocol::EqLane {
+                    low: Polyline::constant(0.0),
+                    mid: Polyline::constant(0.0),
+                    high: Polyline::constant(0.0),
+                },
+                filter_a: mixless_protocol::FilterLane {
+                    lp_hz: Polyline::constant(20000.0),
+                    hp_hz: Polyline::constant(20.0),
+                },
+                filter_b: mixless_protocol::FilterLane {
+                    lp_hz: Polyline::constant(20000.0),
+                    hp_hz: Polyline::constant(20.0),
+                },
+                fx_send_a: Polyline::constant(0.0),
+                fx_send_b: Polyline::constant(0.0),
+                rate_a: Polyline::constant(1.06),
+                rate_b: Polyline::constant(1.0),
+                pitch_a: Polyline::constant(0.0),
+                pitch_b: Polyline::constant(0.0),
+                ..Default::default()
+            },
+            stem_mix: Some(mixless_protocol::StemMix {
+                outgoing: [
+                    Polyline::constant(0.0),
+                    Polyline::constant(0.0),
+                    Polyline::constant(0.0),
+                    // Bass stem cuts cleanly from 1.0 to 0.0 across [0.99, 1.01] bars (~40 ms at t=2.0s)
+                    Polyline {
+                        nodes: vec![(0.0, 1.0), (0.99, 1.0), (1.01, 0.0), (2.0, 0.0)],
+                    },
+                ],
+                incoming: std::array::from_fn(|_| Polyline::constant(0.0)),
+            }),
+            ..Default::default()
+        };
+        plan.master_bpm = Polyline::constant(120.0);
+        engine.shared.decks[0].set_playhead(48000.0);
+        engine
+            .dispatch(Command::SetRate {
+                deck: DeckId::A,
+                rate: 1.06,
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan_on(plan, DeckId::A).unwrap();
+        // Render 2.035 s (35 ms past the bar-1 cut at t=2.0s).
+        // With the old 150 ms smoother + stretch output_latency, bass would still be loud here.
+        let before = engine.render_offline(93_600); // up to 1.95s
+        let tail_before: f32 = before[before.len() - 4800..]
+            .iter()
+            .map(|s| s * s)
+            .sum::<f32>()
+            / 4800.0;
+        let _crossing = engine.render_offline(4_080); // 1.95s .. 2.035s (85 ms)
+        let after = engine.render_offline(1_920); // 2.035s .. 2.075s
+        let rms_after: f32 = after.iter().map(|s| s * s).sum::<f32>() / after.len() as f32;
+        assert!(
+            tail_before > 1e-4 && rms_after < tail_before * 0.08,
+            "expected prompt latency-aligned stem cut: before={tail_before:.6}, after={rms_after:.6}"
+        );
     }
 }

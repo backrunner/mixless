@@ -109,8 +109,10 @@ impl Shared {
                 deck.fx_clock = None;
                 deck.source = bufs[index].clone();
                 deck.stems = None;
-                deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15));
+                deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025));
                 deck.stem_values = [1.; 4];
+                deck.stem_stretch_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.008));
+                deck.stem_stretch_values = [1.; 4];
                 deck.position = if buffer_id == 0 {
                     0.
                 } else {
@@ -162,9 +164,18 @@ impl Shared {
                     })
                     .cloned();
             }
+            let auto_active = self.automation.enabled.load(Ordering::Acquire);
+            let stem_smooth = if auto_active { 0.008 } else { 0.025 };
             for i in 0..4 {
+                deck.stem_gain[i].set_duration(sr, stem_smooth);
+                deck.stem_stretch_gain[i].set_duration(sr, stem_smooth);
                 deck.stem_gain[i].set(if deck.stems.is_some() {
                     slot.effective_stem(i, self.compensation_active())
+                } else {
+                    1.
+                });
+                deck.stem_stretch_gain[i].set(if deck.stems.is_some() {
+                    slot.effective_stem_stretched(i, self.compensation_active())
                 } else {
                     1.
                 });
