@@ -91,6 +91,9 @@ pub(super) fn direct(
         return miss!();
     }
     let requested_hold = options.strategy == Some(S::EnergyHold) && blend;
+    if options.strategy == Some(S::EnergyHold) && !blend {
+        return miss!();
+    }
     if options.strategy == Some(S::DropCut) && (blend || loop_roll) {
         return miss!();
     }
@@ -176,24 +179,6 @@ pub(super) fn direct(
     if relative_exit && !part_candidate {
         return miss!();
     }
-    let hold = blend
-        && (requested_hold
-            // The voice keeps the pulse it was sung to: A stays at its own
-            // tempo and B is matched underneath it.
-            || carry
-            || options.strategy.is_none()
-                && 1.875 * correction.ln().abs() / ((end - start) / ctx.offset_a.rate).max(0.01)
-                    > MAX_LOG_TEMPO_PER_SEC);
-    // Deterministic rotation between equally valid techniques — the pair, the
-    // exit and the incoming entry decide, so the same inputs always produce
-    // the same strategy.
-    let variety = {
-        let mut h = (a.track_id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h = (h ^ b.track_id.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h = (h ^ ((end * 10.) as u32) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h = (h ^ ((input * 10.) as u32) as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (h ^ (h >> 29)) as u32
-    };
     let mut bin = gb.sec(input);
     if mode == TransitionMode::PhraseBridge && input <= 0.001 {
         // A manually marked pickup can precede the first measured beat.
@@ -221,6 +206,26 @@ pub(super) fn direct(
         gb.sec(input + n * ga.meter() * factor)
     } else {
         bin + (end - start) / ctx.offset_a.rate * ctx.offset_b.rate
+    };
+    let beatless_window = crate::musical::beatless(a, start, end)
+        || crate::musical::beatless(b, bin, incoming_end.min(b.duration_sec));
+    let hold = blend
+        && (requested_hold
+            // The voice keeps the pulse it was sung to: A stays at its own
+            // tempo and B is matched underneath it.
+            || carry
+            || options.strategy.is_none()
+                && 1.875 * correction.ln().abs() / ((end - start) / ctx.offset_a.rate).max(0.01)
+                    > tempo_slope_limit(beatless_window));
+    // Deterministic rotation between equally valid techniques — the pair, the
+    // exit and the incoming entry decide, so the same inputs always produce
+    // the same strategy.
+    let variety = {
+        let mut h = (a.track_id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ b.track_id.0 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ ((end * 10.) as u32) as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = (h ^ ((input * 10.) as u32) as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (h ^ (h >> 29)) as u32
     };
     let resolve_tonal = || {
         let (key, shift, key_reliable) = crate::score::overlap_key_match(
@@ -597,7 +602,13 @@ pub(super) fn direct(
                     | mixless_protocol::SectionLabel::Break
                     | mixless_protocol::SectionLabel::Breakdown
             ))
-        && (options.strategy == Some(S::LoopOut) || variety % 3 == 0);
+        && (options.strategy == Some(S::LoopOut)
+            || options.live_moves == crate::LiveMoves::Active
+            || (available <= 8 && !explicit_out)
+            || (!matches!(
+                options.recent_strategies.last().copied(),
+                Some(S::LoopOut | S::LoopConstruct)
+            ) && (variety % 3 == 0 || (!harmonic && stem_pair))));
     if loop_out {
         lanes.loop_a = Some(mixless_protocol::LoopOp {
             start_src_frame: (start * a.sample_rate as f32).round().max(0.) as u64,
@@ -818,8 +829,19 @@ pub(super) fn direct(
         && (accent_strategy
             || (options.strategy.is_none() && options.live_moves == crate::LiveMoves::Active));
     // A roll repeats the outgoing last bar's opening beat: it must be a
-    // driving, vocal-free beat inside a build or a drop.
-    let roll = spinback
+    // driving, vocal-free beat inside a build or a drop. In Subtle mode,
+    // allow a restrained build-roll only on a verified BuildUp -> Drop swap
+    // when the previous transition was not already an accent.
+    let last_was_accent = matches!(
+        options.recent_strategies.last().copied(),
+        Some(S::DropCut | S::Spinback | S::TapeStop | S::BuildRoll | S::ScratchCut)
+    );
+    let roll = (spinback
+        || (drop_cut
+            && options.strategy.is_none()
+            && options.live_moves == crate::LiveMoves::Subtle
+            && !last_was_accent
+            && options.recent_strategies.contains(&S::DropCut)))
         && matches!(
             sa,
             mixless_protocol::SectionLabel::BuildUp | mixless_protocol::SectionLabel::Drop
@@ -1087,6 +1109,11 @@ pub(super) fn direct(
             gb.sec(input + gb.meter()).min(b.duration_sec),
         )
     };
+    let groove = if blend || loop_roll {
+        crate::rhythm::groove_compatibility(a, b, (start, end), (bin, b_end))
+    } else {
+        1.0
+    };
     let evidence = ranking::Evidence {
         start,
         end,
@@ -1100,6 +1127,7 @@ pub(super) fn direct(
         key,
         key_shift,
         clash,
+        groove,
         drop_cut,
         scratch_cut,
         spinback: matches!(
@@ -1125,9 +1153,11 @@ pub(super) fn direct(
     let score = fitted_score
         - if filtered { 0.10 } else { 0. }
         // Stem-layered tonal material never overlaps, so there is no measured
-        // progression tension; a flat penalty keeps true harmonic blends ahead.
+        // progression tension; a modest penalty keeps true native-key harmonic
+        // blends ahead while allowing clean stem separation to beat transposing
+        // an entire track unnecessarily.
         - if stem_layer {
-            0.06
+            0.035
         } else if blend && !filtered {
             crate::progression::tension(
                 a,

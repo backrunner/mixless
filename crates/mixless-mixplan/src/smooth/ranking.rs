@@ -15,6 +15,7 @@ pub(super) struct Evidence {
     pub key: f32,
     pub key_shift: f32,
     pub clash: f32,
+    pub groove: f32,
     pub drop_cut: bool,
     pub scratch_cut: bool,
     pub spinback: bool,
@@ -69,6 +70,7 @@ mod tests {
             key: 1.,
             key_shift: 0.,
             clash: 0.,
+            groove: 1.,
             drop_cut: false,
             scratch_cut: false,
             spinback: false,
@@ -107,6 +109,7 @@ impl Evidence {
             key,
             key_shift,
             clash,
+            groove,
             drop_cut,
             scratch_cut,
             spinback,
@@ -182,16 +185,16 @@ impl Evidence {
             // A looped-out handoff is a genuine improvement on the same blend
             // window, so it scores a touch above a plain swap.
             0.57 + 0.10 * key + 0.10 * structural_score - 0.10 * clash
-                + if loop_out { 0.04 } else { 0. }
+                + if loop_out { 0.05 } else { 0. }
                 + if loop_out && stem_pair { 0.04 } else { 0. }
         } else if loop_roll {
-            0.39 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
+            0.50 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
         } else {
             0.35 + 0.10 * structural_score
                 + 0.02 * fx_decision.confidence
                 + 0.08 * (1. - vocal_a.min(vocal_b))
-                + if drop_cut { 0.08 } else { 0. }
-                + if spinback { 0.06 } else { 0. }
+                + if drop_cut { 0.22 } else { 0. }
+                + if spinback { 0.08 } else { 0. }
                 // A handoff that has passed every safety gate as a real
                 // overlap is smoother than a dry boundary cut at the same
                 // place. Performance cuts carry their own accent reward.
@@ -250,25 +253,75 @@ impl Evidence {
             // Judge sustained compatibility across the whole interval. A useful
             // long blend earns room to develop, with no penalty beyond 24/32 bars.
             blend_duration_reward(n, key, clash)
+        } else if loop_roll {
+            0.14 * (1. - (-n / 16.).exp()) * (0.6 + 0.4 * key)
         } else if recovery_overlap && !drop_cut && !scratch_cut && n >= 4. {
             0.10 * (1. - (-n / 16.).exp())
         } else {
             0.
         };
-        let score =
-            ((quality + position + phrase * 0.12 + energy * 0.05 + kick * 0.03 + length_fit
-                - crate::score::shift_cost(key_shift)
-                - quiet_pair * 0.25
-                - surge * 0.15
-                - if n < 2. {
-                    0.35 * crate::energy::unearned_rise(a, b, end, bin)
+        // Straight-vs-triplet rhythmic clashes hurt whole-track blends more than
+        // stem pairs (where drums can swap cleanly instead of overlapping).
+        let groove_penalty = if blend || loop_roll {
+            let weight = if stem_pair { 0.03 } else { 0.08 };
+            (1.0 - groove.clamp(0.0, 1.0)) * weight
+        } else {
+            0.0
+        };
+        // Gentle transition-history variety: cool down repeating a headline accent
+        // or loop move back-to-back, and nudge complementary valid moves when the
+        // last two pairs used the exact same flat blend/cut family.
+        let history_delta = if options.strategy.is_none() && !options.recent_strategies.is_empty() {
+            let last = options.recent_strategies.last().copied();
+            let is_accent = drop_cut || spinback || scratch_cut;
+            let last_was_accent = matches!(
+                last,
+                Some(S::DropCut | S::Spinback | S::TapeStop | S::BuildRoll | S::ScratchCut)
+            );
+            let is_loop = loop_out || loop_roll;
+            let last_was_loop = matches!(last, Some(S::LoopOut | S::LoopConstruct));
+            if is_accent && last_was_accent {
+                -0.06
+            } else if is_loop && last_was_loop {
+                -0.04
+            } else if options.recent_strategies.len() >= 2 {
+                let prev2 = &options.recent_strategies[options.recent_strategies.len() - 2..];
+                let repeated_plain = prev2[0] == prev2[1]
+                    && matches!(
+                        prev2[0],
+                        S::PhraseBlend | S::BassSwap | S::StemSwap | S::DryCut
+                    );
+                if repeated_plain && (is_accent || is_loop) {
+                    0.025
                 } else {
-                    0.
+                    0.0
                 }
-                - crate::energy::contrast_cost(a, b, end, bin)
-                + if structural { 0.03 } else { 0. })
-                / 1.4)
-                .clamp(0., 1.);
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let score = ((quality
+            + position
+            + phrase * 0.12
+            + energy * 0.05
+            + kick * 0.03
+            + length_fit
+            + history_delta
+            - groove_penalty
+            - crate::score::shift_cost(key_shift)
+            - quiet_pair * 0.25
+            - surge * 0.15
+            - if n < 2. {
+                0.35 * crate::energy::unearned_rise(a, b, end, bin)
+            } else {
+                0.
+            }
+            - crate::energy::contrast_cost(a, b, end, bin)
+            + if structural { 0.03 } else { 0. })
+            / 1.4)
+            .clamp(0., 1.);
         Some(score)
     }
 }

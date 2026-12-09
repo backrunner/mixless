@@ -14,9 +14,12 @@ pub use source::StemBuffer;
 mod stretch;
 mod waveform;
 
-pub use decode::{AudioBuffer, decode_file};
-pub use device::{AudioConfig, AudioDevice, AudioOutputFormat, DeviceError, output_devices};
-pub use engine::{Engine, EngineConfig, EngineError, PreparedMix, RecordingStatus};
+pub use decode::{decode_file, AudioBuffer};
+pub use device::{output_devices, AudioConfig, AudioDevice, AudioOutputFormat, DeviceError};
+pub use engine::{
+    Engine, EngineConfig, EngineError, EnginePerformanceLane, EnginePerformanceMove, PreparedMix,
+    RecordingStatus,
+};
 pub use loudness::Loudness;
 pub use mixless_protocol as proto;
 pub use waveform::{compute_preview_waveform, compute_waveform};

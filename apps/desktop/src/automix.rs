@@ -294,37 +294,25 @@ pub fn run(
             ));
             preparation::following(&core, b.track.id, &order, tracks.len(), shuffled);
             let mut updates = updates::Watch::new(staged_revision);
-            // Live gestures on the playing deck until the plan's automation
-            // takes the lanes over. The status line already shows "Next: …";
-            // a separate "Live: …" message would fight it, so none is sent.
-            let mut performer = {
+            // Engine-timed live gestures on the playing deck evaluated inside
+            // the audio callback at 32-frame precision until the plan starts.
+            let publish_moves = |analysis: &mixless_protocol::TrackAnalysis, until: f32| {
                 let snapshot = core.engine.snapshot();
                 let d = snapshot.deck(outgoing);
                 let now = d.frame as f32 / d.src_sample_rate.max(1) as f32;
-                performance::Performer::new(mixless_mixplan::performance_moves(
-                    &a.analysis,
+                let moves = mixless_mixplan::performance_moves(
+                    analysis,
                     now,
-                    start,
+                    until,
                     core.engine.stems_ready(outgoing),
                     core.settings.get().live_moves,
-                ))
+                );
+                core.engine
+                    .set_performance_moves(outgoing, performance::to_engine_moves(moves));
             };
-            // Live gestures go through Engine::perform so the committed plan
-            // never reads them as user takeover of its automation lanes.
-            let release = |performer: &mut performance::Performer| {
-                let _ = guarded(&core, &active, || {
-                    let snapshot = core.engine.snapshot();
-                    let d = snapshot.deck(outgoing);
-                    for cmd in performer.release_owned(
-                        outgoing,
-                        d.filter_amount,
-                        d.stem_gain,
-                        performance::eq_snapshot(d),
-                    ) {
-                        core.engine.perform(cmd).map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
-                });
+            publish_moves(&a.analysis, start);
+            let release = || {
+                core.engine.clear_performance_moves(outgoing, true);
             };
             // Look one track ahead while the staged pair plays. Decode is
             // bounded by the shared PCM cache, independent of the UI clock.
@@ -339,7 +327,7 @@ pub fn run(
             let mut phase = String::new();
             loop {
                 if !active() {
-                    release(&mut performer);
+                    release();
                     return Ok(());
                 }
                 if let Some(update) = updates.poll(
@@ -362,23 +350,14 @@ pub fn run(
                             outgoing,
                         );
                     } else if let Some(next) = update.publish(&core, outgoing, &plan, &active)? {
-                        release(&mut performer);
+                        release();
                         a = next.outgoing;
                         b = next.incoming;
                         if let Some(replacement) = next.transition {
                             plan = replacement;
                             start = plan.t_in_a;
                             next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
-                            let d = core.engine.snapshot().deck(outgoing).clone();
-                            let now = d.frame as f32 / d.src_sample_rate.max(1) as f32;
-                            performer =
-                                performance::Performer::new(mixless_mixplan::performance_moves(
-                                    &a.analysis,
-                                    now,
-                                    start,
-                                    core.engine.stems_ready(outgoing),
-                                    core.settings.get().live_moves,
-                                ));
+                            publish_moves(&a.analysis, start);
                             let _ = tx.send(AutomixMsg::Plan(
                                 outgoing,
                                 plan.clone(),
@@ -399,38 +378,15 @@ pub fn run(
                 }
                 let snapshot = core.engine.snapshot();
                 if !snapshot.automix_on {
-                    release(&mut performer);
-                    if snapshot.automix_progress < 1.0 {
+                    let completed = snapshot.automix_progress >= 1.0;
+                    core.engine.clear_performance_moves(outgoing, !completed);
+                    if !completed {
                         return Err("Automix stopped after a playback change".into());
                     }
                     break;
                 }
                 let seconds = snapshot.deck(outgoing).frame as f32
                     / snapshot.deck(outgoing).src_sample_rate.max(1) as f32;
-                if snapshot.automix_progress > 0. {
-                    // A delayed host tick must not reset the engine's new envelope.
-                    performer.handoff();
-                } else if !snapshot.automix_paused && seconds < start - 0.25 {
-                    let d = snapshot.deck(outgoing);
-                    let commands = performer.tick(
-                        seconds,
-                        d.filter_amount,
-                        d.stem_gain,
-                        performance::eq_snapshot(d),
-                        outgoing,
-                    );
-                    if !commands.is_empty() {
-                        let _ = guarded(&core, &active, || {
-                            for cmd in commands {
-                                core.engine.perform(cmd).map_err(|e| e.to_string())?;
-                            }
-                            Ok(())
-                        });
-                    }
-                }
-                if snapshot.automix_progress == 0. && seconds >= start - 0.25 {
-                    release(&mut performer);
-                }
                 let next_phase = if snapshot.automix_paused {
                     "Paused".into()
                 } else if seconds < start && snapshot.automix_progress == 0. {

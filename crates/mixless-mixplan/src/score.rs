@@ -131,7 +131,7 @@ pub(crate) const MAX_KEY_SHIFT: f32 = 2.;
 /// has to beat a mix that leaves the record alone by a clear margin.
 pub(crate) fn shift_cost(semitones: f32) -> f32 {
     let s = semitones.abs();
-    0.025 * s + 0.06 * (s - 1.).max(0.)
+    0.025 * s + 0.08 * (s - 1.).max(0.)
 }
 
 // Match the sounding keys, including fine tuning carried from an unlocked

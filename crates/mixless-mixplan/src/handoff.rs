@@ -142,7 +142,17 @@ fn handoff(ctx: &PlanContext<'_>, earliest: f32, internal_exit: Option<f32>) -> 
             || !(crate::phrasing::exit_boundary(a, out)
                 || internal_exit.is_some() && crate::phrasing::vocal_release(a, out)));
     if terminal {
-        out = a.duration_sec;
+        // Avoid sitting through a silent/dead-air tail if the outgoing voice
+        // already released cleanly before `audible_end`.
+        let clean_audible = audible_end < a.duration_sec - 4.0
+            && audible_end > earliest + 0.5
+            && crate::vocals::safe_exit(a, audible_end)
+            && crate::continuity::voice_released(a, audible_end);
+        out = if clean_audible {
+            audible_end
+        } else {
+            a.duration_sec
+        };
     } else if !released {
         return fail();
     }
@@ -340,7 +350,17 @@ fn handoff(ctx: &PlanContext<'_>, earliest: f32, internal_exit: Option<f32>) -> 
         // last downbeat, then launch B; the emergency path cannot bypass it.
         let beat =
             (60. / b.tempo.global_bpm.max(30.)).min((b.duration_sec - input) / ctx.offset_b.rate);
-        let fade = (0.04 / seconds).min(0.25);
+        let incoming_drop = crate::drops::peaks(b)
+            .iter()
+            .any(|p| (p.0 - input).abs() < 0.08);
+        // Non-drop phrase cuts use a smooth 140 ms equal-power release to
+        // soften the spectral seam; raw drop hits and terminal ends stay tight.
+        let fade_sec = if !terminal && !incoming_drop {
+            0.14
+        } else {
+            0.04
+        };
+        let fade = (fade_sec / seconds).min(0.25);
         plan.incoming_start_bar = 1.;
         plan.handoff_bar = Some(1.);
         plan.clock = line(&[(0., 0.), (1., seconds), (1.25, seconds + beat)]);

@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut sites = std::collections::BTreeMap::<&str, u32>::new();
     let mut pair_data = Vec::new();
     let mut plans = Vec::new();
+    let mut recent_strategies: Vec<mixless_protocol::StrategyId> = Vec::new();
     // Optional durable progress for long corpus runs; the final plans file
     // remains an atomic-at-completion result for the whole input sequence.
     let mut progress = std::env::var_os("AUDIT_PROGRESS_OUT")
@@ -69,6 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             outgoing_entry_sec: entry,
             earliest_outgoing_sec: earliest,
             stem_playback: stems,
+            recent_strategies: recent_strategies.clone(),
             ..Default::default()
         });
         let mut plan = planner.plan_with_following(&ctx, tracks.get(i + 2));
@@ -118,6 +120,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         bars += length as u32;
 
         if let Some(s) = &plan.summary {
+            recent_strategies.push(s.strategy);
+            if recent_strategies.len() > 4 {
+                recent_strategies.remove(0);
+            }
             pair_data.push(serde_json::json!({
                 "pair": [a.track_id, b.track_id],
                 "strategy": format!("{:?}", s.strategy).to_lowercase(),

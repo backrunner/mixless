@@ -70,7 +70,10 @@ pub(super) fn candidate(
     }
     let change = (rate / ctx.offset_a.rate).ln().abs();
     // Quintic easing has maximum derivative 1.875; integrate and check again.
-    let seconds = 1.875 * change / MAX_LOG_TEMPO_PER_SEC * 1.1;
+    let join_sec = ga.sec(join);
+    let est_start = (join_sec - 1.875 * change / MAX_LOG_TEMPO_BEATLESS * 1.1).max(0.);
+    let prep_slope = tempo_slope_limit(crate::musical::beatless(ctx.outgoing, est_start, join_sec));
+    let seconds = 1.875 * change / prep_slope * 1.1;
     let needed = (seconds * a_bpm.max(target) / (60. * ga.meter()))
         .ceil()
         .max(1.);
@@ -165,6 +168,11 @@ fn prepend(
     let mut prev_sec = ga.sec(begin);
     let mut prev_rate = ctx.offset_a.rate;
     let mut prev_bpm = ga.bpm(begin) * prev_rate;
+    let prep_slope = tempo_slope_limit(crate::musical::beatless(
+        ctx.outgoing,
+        ga.sec(begin),
+        ga.sec(begin + bars * ga.meter()),
+    ));
     for j in 1..=bars as usize * 64 {
         let u = j as f32 / 64.;
         let beat = begin + u * ga.meter();
@@ -172,7 +180,7 @@ fn prepend(
         let rate = ctx.offset_a.rate * ((target / ctx.offset_a.rate).ln() * ease(u / bars)).exp();
         let dt = 2. * (sec - prev_sec) / (rate + prev_rate);
         let bpm = ga.bpm(beat) * rate;
-        if dt <= 0. || (bpm / prev_bpm).ln().abs() / dt > MAX_LOG_TEMPO_PER_SEC * 1.02 {
+        if dt <= 0. || (bpm / prev_bpm).ln().abs() / dt > prep_slope * 1.02 {
             return miss!();
         }
         wall += dt;

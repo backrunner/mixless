@@ -20,6 +20,7 @@ use candidate::pair;
 mod coverage;
 mod expansion;
 mod lanes;
+mod loop_extend;
 mod preparation;
 mod ranking;
 mod search;
@@ -28,7 +29,20 @@ mod timing;
 use lanes::{ease, neutral};
 
 pub(crate) const MAX_LOG_TEMPO_PER_SEC: f32 = 0.0035;
+/// Inside drumless/beatless breakdowns or intros there is no steady kick pulse
+/// to betray a faster pitch-fader glide, so tempo offsets can resolve smoothly
+/// roughly 2.8x faster than on beat-bearing passages.
+pub(crate) const MAX_LOG_TEMPO_BEATLESS: f32 = 0.010;
 const KILL: f32 = -96.;
+
+#[inline]
+pub(crate) fn tempo_slope_limit(beatless: bool) -> f32 {
+    if beatless {
+        MAX_LOG_TEMPO_BEATLESS
+    } else {
+        MAX_LOG_TEMPO_PER_SEC
+    }
+}
 fn fits_region(
     t: &TrackAnalysis,
     kind: mixless_protocol::MixRegionKind,
@@ -280,6 +294,14 @@ pub(crate) fn plan(
         .as_ref()
         .is_none_or(|(_, p)| crate::handoff::terminal_cut(p, a))
     {
+        if let Some(looped) = loop_extend::rescue(ctx, options) {
+            if best
+                .as_ref()
+                .is_none_or(|old| crate::experience::merit(&looped, a, b) > old.0)
+            {
+                return looped;
+            }
+        }
         if let Some(internal) = crate::handoff::phrase_handoff(ctx, options) {
             if best
                 .as_ref()

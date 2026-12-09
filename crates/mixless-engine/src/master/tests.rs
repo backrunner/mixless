@@ -161,11 +161,10 @@ fn extreme_live_changes_remain_finite_and_bounded() {
             } else {
                 (i as f32 * 0.4).sin() * 4.
             };
-            assert!(
-                c.process([input, -input])
-                    .iter()
-                    .all(|v| v.is_finite() && v.abs() <= 0.98001)
-            );
+            assert!(c
+                .process([input, -input])
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 0.98001));
         }
     }
 }

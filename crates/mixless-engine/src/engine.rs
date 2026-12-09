@@ -306,4 +306,4 @@ impl EventRx {
     }
 }
 
-pub use automation::PreparedMix;
+pub use automation::{EnginePerformanceLane, EnginePerformanceMove, PreparedMix};

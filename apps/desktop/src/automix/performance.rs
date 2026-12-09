@@ -1,22 +1,44 @@
 //! Between transitions the outgoing deck is untouched; these moves add a
 //! little played-in feel. Any hand on the lane ends the gesture for the rest
 //! of the track; the transition plan always takes the lanes back.
+use mixless_engine::{EnginePerformanceLane, EnginePerformanceMove};
 use mixless_mixplan::{PerformanceLane, PerformanceMove};
 use mixless_protocol::{Command, DeckId};
 use std::collections::{HashMap, HashSet};
 
+pub(super) fn to_engine_moves(moves: Vec<PerformanceMove>) -> Vec<EnginePerformanceMove> {
+    moves
+        .into_iter()
+        .map(|m| EnginePerformanceMove {
+            lane: match m.lane {
+                PerformanceLane::Filter => EnginePerformanceLane::Filter,
+                PerformanceLane::Stem(stem) => EnginePerformanceLane::Stem(stem),
+                PerformanceLane::Eq(band) => EnginePerformanceLane::Eq(band),
+            },
+            start_sec: m.start_sec,
+            end_sec: m.end_sec,
+            curve: m.curve,
+        })
+        .collect()
+}
+
 // A snapshot value this far from what we last sent is the user's hand, not
 // automation drift: the lane is theirs for the rest of the track.
+#[allow(dead_code)]
 const FILTER_TOUCH: f32 = 0.02;
+#[allow(dead_code)]
 const STEM_TOUCH: f32 = 0.05;
 // Below this, consecutive sends are inaudible churn on the command channel.
+#[allow(dead_code)]
 const SEND_EPSILON: f32 = 0.004;
 
+#[allow(dead_code)]
 pub(super) fn eq_snapshot(d: &mixless_protocol::DeckSnapshot) -> [f32; 3] {
     // A killed band is a deliberate user choice even when its knob reads zero.
     std::array::from_fn(|i| if d.eq_kill[i] { -96. } else { d.eq_db[i] })
 }
 
+#[allow(dead_code)]
 fn neutral(lane: PerformanceLane) -> f32 {
     match lane {
         PerformanceLane::Filter => 0.,
@@ -25,6 +47,7 @@ fn neutral(lane: PerformanceLane) -> f32 {
     }
 }
 
+#[allow(dead_code)]
 fn command(deck: DeckId, lane: PerformanceLane, value: f32) -> Command {
     match lane {
         PerformanceLane::Filter => Command::SetChannelFilter {
@@ -40,6 +63,7 @@ fn command(deck: DeckId, lane: PerformanceLane, value: f32) -> Command {
     }
 }
 
+#[allow(dead_code)]
 pub(super) struct Performer {
     moves: Vec<PerformanceMove>,
     last_sent: HashMap<PerformanceLane, f32>,
@@ -47,6 +71,7 @@ pub(super) struct Performer {
     active: HashSet<PerformanceLane>,
 }
 
+#[allow(dead_code)]
 impl Performer {
     pub fn new(moves: Vec<PerformanceMove>) -> Self {
         Self {

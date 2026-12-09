@@ -122,6 +122,12 @@ pub(crate) fn choose(e: Evidence) -> Decision {
         && e.incoming_kick >= 0.5
         && e.incoming_vocal < 0.75
     {
+        if e.roll && e.requested.is_none() && e.outgoing_vocal < 0.35 && e.incoming_kick >= 0.55 {
+            return Decision {
+                technique: Technique::BuildRoll,
+                confidence: 0.87,
+            };
+        }
         return Decision {
             technique: Technique::DropCut,
             confidence: 0.88,

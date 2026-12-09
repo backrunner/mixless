@@ -29,13 +29,13 @@ pub struct PerformanceMove {
     pub label: &'static str,
 }
 
-// At Subtle the high-pass corner reaches 90 Hz (bass shading); Active can
-// reach 180 Hz. Neither removes the whole low midrange as the old 400 Hz sweep did.
+// At Subtle the high-pass corner reaches 160 Hz (clear bass tension); Active
+// reaches 280 Hz for club-style pre-drop risers while keeping vocal intelligibility.
 fn riser_depth(level: LiveMoves) -> f32 {
     let cutoff: f32 = if level == LiveMoves::Active {
-        180.
+        280.
     } else {
-        90.
+        160.
     };
     (cutoff / 30.).ln() / 600f32.ln()
 }
@@ -67,6 +67,8 @@ pub fn performance_moves(
     let mut moves = filter_risers(t, &grid, level, &fits);
     if stems_ready {
         moves.extend(drum_pulls(t, &grid, level, &fits));
+    } else {
+        moves.extend(pre_drop_low_cuts(t, &grid, level, &fits, &moves));
     }
     moves.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     // One gesture per lane at a time; a crowded boundary keeps the earlier move.
@@ -147,7 +149,10 @@ fn filter_risers(
         let end_beat = grid.beat(p0);
         let start_beat = (end_beat - sweep_beats).max(grid.beat(section.start_sec));
         let start = grid.sec(start_beat);
-        let rise_end = grid.sec(end_beat - 1.);
+        // Hold filter tension until just before the drop downbeat (~1/12 beat,
+        // ~35 ms at 140 BPM), then snap cleanly open onto Beat 1 so tension
+        // releases directly into the drop impact.
+        let rise_end = grid.sec((end_beat - 0.08).max(start_beat + 0.25));
         if rise_end <= start + 0.05 {
             continue;
         }
@@ -160,15 +165,13 @@ fn filter_risers(
             .fold(0f32, f32::max);
         // Sustained vocals get at most half of the already restrained move.
         let depth = riser_depth(level) * if vocal >= 0.45 { 0.5 } else { 1. };
-        // Recover through the last beat, reaching neutral on the downbeat;
-        // do not snap a 400 Hz high-pass open in 25 ms.
         let mut nodes = Vec::new();
         for k in 0..=32 {
             let f = k as f32 / 32.;
             nodes.push((start + (rise_end - start) * f, depth * ease(f)));
         }
-        for k in 1..=16 {
-            let f = k as f32 / 16.;
+        for k in 1..=8 {
+            let f = k as f32 / 8.;
             nodes.push((rise_end + (p0 - rise_end) * f, depth * (1. - ease(f))));
         }
         if !fits(start, p0) {
@@ -243,11 +246,11 @@ fn drum_pulls(
                 start_sec: start,
                 end_sec: b,
                 curve: Polyline {
-                    // -3 dB in Subtle, -6 dB in Active; never an automatic mute.
+                    // -5 dB in Subtle, -9 dB in Active; audible pocket pull without muting.
                     nodes: (0..=32)
                         .map(|i| {
                             let phase = i as f32 / 32.;
-                            let db = if level == LiveMoves::Active { -6. } else { -3. };
+                            let db = if level == LiveMoves::Active { -9. } else { -5. };
                             let depth = if phase < 0.5 {
                                 ease(phase * 2.)
                             } else {
@@ -260,6 +263,67 @@ fn drum_pulls(
                 label: "Drum dip",
             });
         }
+    }
+    moves
+}
+
+/// Stemless pre-drop low-EQ cutout on short verified builds (2–4 bars) where a
+/// full filter riser did not trigger: scoop bass over the final 2 beats and
+/// restore cleanly on Beat 1 of the drop.
+fn pre_drop_low_cuts(
+    t: &TrackAnalysis,
+    grid: &Grid,
+    level: LiveMoves,
+    fits: &impl Fn(f32, f32) -> bool,
+    existing: &[PerformanceMove],
+) -> Vec<PerformanceMove> {
+    let mut moves = Vec::new();
+    for &(p0, _) in &crate::drops::peaks(t) {
+        if existing.iter().any(|m| (m.end_sec - p0).abs() < 0.5) {
+            continue;
+        }
+        let Some(section) = t.sections.iter().find(|s| (s.end_sec - p0).abs() < 0.08) else {
+            continue;
+        };
+        if matches!(section.label, S::Drop | S::Chorus | S::Silence) {
+            continue;
+        }
+        let bar = bar_seconds(t, section.end_sec - 0.01);
+        let section_len = section.end_sec - section.start_sec;
+        if section_len < 2. * bar - 0.05 || section_len >= 4. * bar - 0.05 {
+            continue;
+        }
+        if !mixless_protocol::has_buildup(&t.bars, section.start_sec, section.end_sec) {
+            continue;
+        }
+        let end_beat = grid.beat(p0);
+        let start_beat = (end_beat - 2.).max(grid.beat(section.start_sec));
+        let start = grid.sec(start_beat);
+        let snap = grid.sec((end_beat - 0.08).max(start_beat + 0.25));
+        if snap <= start + 0.05 || !covered(t, start, p0) || !fits(start, p0) {
+            continue;
+        }
+        let db = if level == LiveMoves::Active {
+            -10.
+        } else {
+            -6.
+        };
+        let mut nodes = Vec::with_capacity(25);
+        for k in 0..=16 {
+            let f = k as f32 / 16.;
+            nodes.push((start + (snap - start) * f, db * ease(f)));
+        }
+        for k in 1..=8 {
+            let f = k as f32 / 8.;
+            nodes.push((snap + (p0 - snap) * f, db * (1. - ease(f))));
+        }
+        moves.push(PerformanceMove {
+            lane: PerformanceLane::Eq(mixless_protocol::EqBand::Low),
+            start_sec: start,
+            end_sec: p0,
+            curve: Polyline { nodes },
+            label: "Pre-drop bass cutout",
+        });
     }
     moves
 }
@@ -460,5 +524,55 @@ mod tests {
         t.tempo.segments[0].confidence = 0.4;
         assert!(performance_moves(&t, 0., 200., true, LiveMoves::Active).is_empty());
         assert!(performance_moves(&t, 0., 200., true, LiveMoves::Off).is_empty());
+    }
+
+    #[test]
+    fn short_build_gets_stemless_pre_drop_low_cut_while_flat_break_stays_clean() {
+        let mut t = track(2, 128., "8A", S::Intro, 48, 0.8, 0.6);
+        let bar = 240. / 128.;
+        t.sections = vec![
+            Section {
+                start_sec: 0.,
+                end_sec: 13. * bar,
+                label: S::Intro,
+            },
+            Section {
+                start_sec: 13. * bar,
+                end_sec: 16. * bar,
+                label: S::BuildUp,
+            },
+            Section {
+                start_sec: 16. * bar,
+                end_sec: 48. * bar,
+                label: S::Drop,
+            },
+        ];
+        for b in &mut t.bars {
+            b.vocal_presence = 0.1;
+            b.vocal_confidence = Some(0.1);
+            if (13..16).contains(&b.bar_index) {
+                b.rms = 0.12 + (b.bar_index - 13) as f32 * 0.12;
+                b.onset_density = 0.4 + (b.bar_index - 13) as f32 * 0.4;
+            }
+            b.section = t
+                .sections
+                .iter()
+                .find(|s| s.start_sec <= b.start_sec + 0.01 && b.end_sec <= s.end_sec + 0.01)
+                .map_or(S::Unknown, |s| s.label);
+        }
+        let moves = performance_moves(&t, 0., 80., false, LiveMoves::Subtle);
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        assert_eq!(
+            moves[0].lane,
+            PerformanceLane::Eq(mixless_protocol::EqBand::Low)
+        );
+        assert!((moves[0].end_sec - 16. * bar).abs() < 0.05);
+        assert_eq!(moves[0].curve.sample(moves[0].end_sec), 0.0);
+        // Counterexample: flat bars with no buildup evidence emit no cutout.
+        for b in &mut t.bars {
+            b.rms = 0.25;
+            b.onset_density = 0.4;
+        }
+        assert!(performance_moves(&t, 0., 80., false, LiveMoves::Active).is_empty());
     }
 }

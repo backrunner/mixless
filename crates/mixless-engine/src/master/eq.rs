@@ -90,5 +90,9 @@ impl EqBand {
     }
 }
 fn tiny(v: f64) -> f64 {
-    if v.abs() < 1e-20 { 0. } else { v }
+    if v.abs() < 1e-20 {
+        0.
+    } else {
+        v
+    }
 }

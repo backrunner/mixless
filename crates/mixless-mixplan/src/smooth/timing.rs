@@ -168,7 +168,11 @@ pub(super) fn prepare(
         prev_rate = ra as f64;
         prev_log = bpm_log;
     }
-    if blend && max_slope > MAX_LOG_TEMPO_PER_SEC * 1.02 {
+    let slope_limit = tempo_slope_limit(
+        crate::musical::beatless(a, start, end)
+            || crate::musical::beatless(b, bin, blend_end.min(b.duration_sec)),
+    );
+    if blend && max_slope > slope_limit * 1.02 {
         return miss!();
     }
     // Keep the plan alive for one incoming beat after the cut. This lets the

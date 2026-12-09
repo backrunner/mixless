@@ -408,14 +408,20 @@ mod tests {
                 }
                 let measured = frequency(&samples, output_rate as f64);
                 let expected = 440.0 * 2.0f64.powf(semitones as f64 / 12.0);
-                assert!((stereo_error / samples.len() as f32).sqrt() < 0.001,
-                    "stereo: src={source_rate} dst={output_rate} rate={rate} key={semitones} rms={} peak={peak_stereo_error}", (stereo_error / samples.len() as f32).sqrt());
+                assert!(
+                    (stereo_error / samples.len() as f32).sqrt() < 0.001,
+                    "stereo: src={source_rate} dst={output_rate} rate={rate} key={semitones} rms={} peak={peak_stereo_error}",
+                    (stereo_error / samples.len() as f32).sqrt()
+                );
                 let tolerance = if (0.88..=1.12).contains(&rate) && semitones.abs() <= 7.0 {
                     0.002
                 } else {
                     0.005
                 };
-                assert!((measured - expected).abs() < expected * tolerance, "src={source_rate} dst={output_rate} rate={rate} key={semitones} measured={measured} expected={expected}");
+                assert!(
+                    (measured - expected).abs() < expected * tolerance,
+                    "src={source_rate} dst={output_rate} rate={rate} key={semitones} measured={measured} expected={expected}"
+                );
                 assert!(
                     (position - start - source_rate as f64 * rate).abs()
                         < source_rate as f64 / output_rate as f64 + 0.01

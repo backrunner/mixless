@@ -71,8 +71,14 @@ impl Planner {
         // it again for C. This path is useful even when harmonic evidence is absent.
         let mut held = self.options.clone();
         held.strategy = Some(mixless_protocol::StrategyId::EnergyHold);
+        let native_needed = self.options.harmonic_key_shift;
+        let held_needed = held_can_differ(ctx);
         let native = Planner::with_options(native);
         let held = Planner::with_options(held);
+        let empty = || MixPlan {
+            failure_reason: Some("Skipped redundant lookahead branch".into()),
+            ..Default::default()
+        };
         // These forecasts share inputs but not carried state. Resolve them in
         // the original order so scheduling cannot change equal-score choices.
         // Trace collectors are thread-local; keep offline rejection audits on
@@ -82,14 +88,30 @@ impl Planner {
         {
             (
                 self.plan_choices(ctx, true),
-                native.plan_next(ctx),
-                held.plan_next(ctx),
+                if native_needed {
+                    native.plan_next(ctx)
+                } else {
+                    empty()
+                },
+                if held_needed {
+                    held.plan_next(ctx)
+                } else {
+                    empty()
+                },
             )
         } else {
             let mut results = crate::order::parallel::map(3, |i| match i {
                 0 => self.plan_choices(ctx, true),
-                1 => vec![native.plan_next(ctx)],
-                _ => vec![held.plan_next(ctx)],
+                1 => vec![if native_needed {
+                    native.plan_next(ctx)
+                } else {
+                    empty()
+                }],
+                _ => vec![if held_needed {
+                    held.plan_next(ctx)
+                } else {
+                    empty()
+                }],
             });
             let held = results.pop().unwrap().remove(0);
             let alternative = results.pop().unwrap().remove(0);
@@ -132,6 +154,53 @@ impl Planner {
         }
         best
     }
+}
+
+/// Whether a dedicated `EnergyHold` branch can legally run a `BeatBlend` and
+/// differ from a normal constant-tempo blend. Skips provably impossible (>8.5%
+/// tempo gap across all segments, or mismatched meter) and provably redundant
+/// (constant identical sounding BPMs) branches.
+fn held_can_differ(ctx: &PlanContext<'_>) -> bool {
+    let (a, b) = (ctx.outgoing, ctx.incoming);
+    if a.tempo.meter_num != b.tempo.meter_num {
+        return false;
+    }
+    let bpms = |t: &TrackAnalysis| -> Vec<f32> {
+        let mut v: Vec<f32> = t
+            .tempo
+            .segments
+            .iter()
+            .map(|s| s.bpm)
+            .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+            .collect();
+        if v.is_empty() && t.tempo.global_bpm.is_finite() && t.tempo.global_bpm > 0.0 {
+            v.push(t.tempo.global_bpm);
+        }
+        v
+    };
+    let ba = bpms(a);
+    let bb = bpms(b);
+    let mut any_within_blend = false;
+    let mut any_differs = false;
+    for &x in &ba {
+        let sx = x * ctx.offset_a.rate;
+        for &y in &bb {
+            let sy = y * ctx.offset_b.rate;
+            if sy <= 0.0 {
+                continue;
+            }
+            let ratio = sx / sy;
+            let factor = crate::grid::tempo_factor(ratio);
+            let err = (ratio * factor - 1.0).abs();
+            if err <= 0.085 {
+                any_within_blend = true;
+                if err > 0.002 {
+                    any_differs = true;
+                }
+            }
+        }
+    }
+    any_within_blend && any_differs
 }
 
 /// What the listener keeps hearing after the handoff: a transposition or a

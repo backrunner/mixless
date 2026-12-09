@@ -94,6 +94,9 @@ pub struct PlannerOptions {
     pub stem_playback: bool,
     /// Automatic headline accents require Active; explicit strategies remain available.
     pub live_moves: LiveMoves,
+    /// Recently chosen strategies in the current set (most recent last), used to
+    /// vary transitions musically without repeating headline accents back-to-back.
+    pub recent_strategies: Vec<StrategyId>,
 }
 impl Default for PlannerOptions {
     fn default() -> Self {
@@ -107,6 +110,7 @@ impl Default for PlannerOptions {
             outgoing_entry_sec: 0.0,
             stem_playback: false,
             live_moves: LiveMoves::Subtle,
+            recent_strategies: Vec::new(),
         }
     }
 }

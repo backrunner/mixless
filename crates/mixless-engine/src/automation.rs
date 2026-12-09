@@ -4,6 +4,9 @@ use super::*;
 use mixless_protocol::{LaneId, MixPlan, MixPlanSummary, Polyline};
 #[path = "automation/gain.rs"]
 mod gain;
+#[path = "automation/performance.rs"]
+mod performance;
+pub use performance::{EnginePerformanceLane, EnginePerformanceMove};
 
 const STEP: usize = 32;
 /// The outgoing deck's last insert slot carries a planned roll.
@@ -38,6 +41,7 @@ pub(super) struct AutomationShared {
     pub(super) dual_sends: AtomicBool,
     gain_revision: AtomicU64,
     skip: AtomicBool,
+    perf: performance::PerfShared,
 }
 impl AutomationShared {
     pub(super) fn invalidate_compensation(&self) {
@@ -62,6 +66,7 @@ impl AutomationShared {
                 .lock()
                 .expect("automation control initialization"),
         );
+        self.perf.initialize_callback_lock();
     }
 }
 #[derive(Default)]
@@ -78,6 +83,7 @@ pub(super) struct AutomationRt {
     send_restore: Option<SendRestore>,
     /// The outgoing deck's insert, held while a planned roll plays.
     insert_restore: Option<(usize, super::fx::SavedFx)>,
+    perf: performance::PerfRt,
 }
 /// The user's sends, held while a planned tail effect rings out.
 struct SendRestore {
@@ -991,6 +997,7 @@ impl Engine {
 
     pub(super) fn automation_command(&self, cmd: &Command) {
         let auto = &self.shared.automation;
+        auto.perf.record_user_command(cmd);
         if matches!(
             cmd,
             Command::SetDeckLimiterGain { .. }
@@ -1204,8 +1211,10 @@ impl Shared {
                 return false;
             }
             if !skip && !natural_end && a.playhead_frames() + 0.5 < plan.start_frame {
+                self.tick_performance(&mut rt.perf, plan.outgoing);
                 return false;
             }
+            self.handoff_performance(&mut rt.perf, plan.outgoing);
             rt.started = true;
             let a_sr = a.src_sr.load(Ordering::Relaxed).max(1) as f64;
             rt.start_overshoot_sec = if skip || natural_end {
@@ -1580,6 +1589,10 @@ impl Shared {
         let channels = channels.max(1);
         self.count_send_restore(&mut rt.automation, out.len() / channels);
         if !self.automation.enabled.load(Ordering::Acquire) && !rt.automation.paused {
+            if self.automation.perf.has_any.load(Ordering::Relaxed) {
+                self.tick_performance(&mut rt.automation.perf, 0);
+                self.tick_performance(&mut rt.automation.perf, 1);
+            }
             self.process_audio_block_observed::<OBSERVE>(rt, out, channels, observed);
             return;
         }
