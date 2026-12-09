@@ -1,0 +1,89 @@
+import unittest
+from automix_eval import perceptual
+
+
+def _mock_eval(score=85.0, playouts=0, heard_4bar=4, transposed=0.05, deviating=1):
+    return {
+        'observer_version': 8,
+        'runs': [{
+            'realism': {
+                'score': score,
+                'score_bounds': [score, score],
+                'unscored_transitions': 0,
+                'levels': {'default': {'clean': 4 - deviating, 'deviating': deviating, 'unknown': 0, 'by_check': {}}},
+                'overlap': {'played_out': playouts, 'at_least_four_heard_bars': heard_4bar},
+                'dj_reference': {'transposed_share': transposed, 'mean_gap_percentage_points': 5.0},
+            },
+            'pairs': [{'handoff': {'overlap': {'seconds_lower': 8.0}}} for _ in range(4)],
+        }],
+    }
+
+
+def _mock_pcm(excess_step=0.5, dip=0.8, seam=2.0, flam=0.03, punch_loss=0.4, lag=15.0, lim=0.2):
+    return {
+        'version': 1,
+        'true_peak_dbtp': -2.0,
+        'transitions': [{
+            'index': i,
+            'pair': [i, i + 1],
+            'loudness': {
+                'excess_step_lu': excess_step,
+                'loudness_dip_lu': dip,
+                'loudness_surge_lu': 0.9,
+                'true_peak_dbtp': -2.0,
+            },
+            'spectrum': {
+                'low_doubling_db': 1.0,
+                'mud_buildup_db': 1.0,
+                'vocal_masking_db': 1.0,
+                'seam_spectral_jump_db': seam,
+            },
+            'transients': {
+                'overlap_beats': 16,
+                'flam_excess': flam,
+                'width_excess_ms': 1.5,
+                'punch_loss_db': punch_loss,
+            },
+            'timing': {'control_audio_lag_ms': lag},
+            'fx': {'tail_flatness': 0.45},
+            'dynamics': {'limiter_gr_max_db': lim},
+        } for i in range(4)],
+    }
+
+
+class PerceptualBenchmarkTests(unittest.TestCase):
+    def test_smooth_diverse_mix_outranks_flamming_playout_mix(self):
+        analyses = [{'bars': [{'rms': 0.20 + 0.01 * i}]} for i in range(5)]
+        good_plans = [
+            {'summary': {'strategy': 'StemSwap', 'length_bars': 16}, 'lanes': {}},
+            {'summary': {'strategy': 'EchoOut', 'length_bars': 8}, 'send_fx': {'kind': 'LowCutEcho'}, 'lanes': {}},
+            {'summary': {'strategy': 'VocalRide', 'length_bars': 16}, 'lanes': {}},
+            {'summary': {'strategy': 'LoopOut', 'length_bars': 8}, 'lanes': {'loop_a': {'length_bars': 2}}},
+        ]
+        bad_plans = [{'summary': {'strategy': 'DryCut', 'length_bars': 0}, 'lanes': {}} for _ in range(4)]
+
+        good = perceptual.evaluate_set_naturalness(
+            _mock_eval(score=90.0, playouts=0, heard_4bar=4, transposed=0.05, deviating=0),
+            good_plans, analyses, _mock_pcm(),
+        )
+        bad = perceptual.evaluate_set_naturalness(
+            _mock_eval(score=65.0, playouts=3, heard_4bar=0, transposed=0.45, deviating=3),
+            bad_plans, analyses, _mock_pcm(excess_step=4.0, dip=5.0, seam=10.0, flam=0.28, punch_loss=3.5, lag=140.0, lim=4.5),
+        )
+        self.assertGreater(good['axes']['audio_smoothness'], bad['axes']['audio_smoothness'] + 35.0)
+        self.assertGreater(good['axes']['beat_precision_and_punch'], bad['axes']['beat_precision_and_punch'] + 40.0)
+        self.assertGreater(good['axes']['live_dj_craft'], bad['axes']['live_dj_craft'] + 40.0)
+
+    def test_non_regression_gate_catches_legacy_or_perf_regression(self):
+        analyses = [{'bars': [{'rms': 0.25}]} for _ in range(5)]
+        plans = [{'summary': {'strategy': 'StemSwap', 'length_bars': 16}, 'lanes': {}} for _ in range(4)]
+        base = perceptual.evaluate_set_naturalness(_mock_eval(score=88.0, deviating=1), plans, analyses, _mock_pcm())
+        worse = perceptual.evaluate_set_naturalness(_mock_eval(score=80.0, deviating=3), plans, analyses, _mock_pcm())
+        cmp_res = perceptual.compare_reports(base, worse, baseline_sec=10.0, candidate_sec=14.0)
+        self.assertFalse(cmp_res['passed_non_regression'])
+        self.assertTrue(any('realism_score' in r for r in cmp_res['regressions']))
+        self.assertTrue(any('planner runtime' in r for r in cmp_res['regressions']))
+
+
+if __name__ == '__main__':
+    unittest.main()
