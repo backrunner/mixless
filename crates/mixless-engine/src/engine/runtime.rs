@@ -32,6 +32,8 @@ impl DeckRt {
             stem_values: [1.; 4],
             stem_stretch_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.008)),
             stem_stretch_values: [1.; 4],
+            drum_stretch_gain: SmoothValue::new(1., sr, 0.008),
+            drum_stretch_value: 1.,
             touching: false,
             monitor_scrub: false,
             scratch_speed: 0.0,
@@ -159,6 +161,7 @@ impl Shared {
         };
         rt.stem_values = std::array::from_fn(|i| rt.stem_gain[i].next());
         rt.stem_stretch_values = std::array::from_fn(|i| rt.stem_stretch_gain[i].next());
+        rt.drum_stretch_value = rt.drum_stretch_gain.next();
         let source = crate::source::StemSource::new(
             buf,
             rt.stems.as_ref().map(|s| s.audio.as_ref()),
@@ -245,8 +248,7 @@ impl Shared {
                 if let Some(stems) = rt.stems.as_ref().map(|s| s.audio.as_ref()) {
                     let pitched_src =
                         crate::source::StemSource::pitched_only(buf, stems, rt.stem_stretch_values);
-                    let drum_src =
-                        crate::source::DrumOnlySource::new(stems, rt.stem_stretch_values[1]);
+                    let drum_src = crate::source::DrumOnlySource::new(stems, rt.drum_stretch_value);
                     let (pitched, p_step) =
                         rt.music
                             .next(&pitched_src, &rt.resampler, ph, rt.music_params);

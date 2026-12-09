@@ -101,6 +101,8 @@ struct DeckRt {
     stem_values: [f32; 4],
     stem_stretch_gain: [SmoothValue; 4],
     stem_stretch_values: [f32; 4],
+    drum_stretch_gain: SmoothValue,
+    drum_stretch_value: f32,
     touching: bool,
     /// Retained through the release/insert tail so paused audition never reaches master.
     monitor_scrub: bool,
@@ -191,6 +193,7 @@ struct DeckSlot {
     stems: Mutex<Option<Arc<stems::PreparedStems>>>,
     stem_gain: [AtomicU32; 4],
     stem_stretch_gain: [AtomicU32; 4],
+    drum_stretch_gain: AtomicU32,
     stem_stretch_active: AtomicBool,
     drum_pitch_preserve: AtomicBool,
     send_stem_mask: AtomicU8,

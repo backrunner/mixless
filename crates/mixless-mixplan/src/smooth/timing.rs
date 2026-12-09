@@ -168,12 +168,15 @@ pub(super) fn prepare(
         prev_rate = ra as f64;
         prev_log = bpm_log;
     }
-    let slope_limit = tempo_slope_limit(
-        crate::musical::beatless(a, start, end)
-            || crate::musical::beatless(b, bin, blend_end.min(b.duration_sec)),
-    );
-    if blend && max_slope > slope_limit * 1.02 {
-        return miss!();
+    if blend && max_slope > MAX_LOG_TEMPO_PER_SEC * 1.02 {
+        if max_slope > MAX_LOG_TEMPO_BEATLESS * 1.02 {
+            return miss!();
+        }
+        let beatless = crate::musical::beatless(a, start, end)
+            || crate::musical::beatless(b, bin, blend_end.min(b.duration_sec));
+        if max_slope > tempo_slope_limit(beatless) * 1.02 {
+            return miss!();
+        }
     }
     // Keep the plan alive for one incoming beat after the cut. This lets the
     // engine launch B exactly at n even when A finishes at the file boundary.

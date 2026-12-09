@@ -292,6 +292,10 @@ pub(super) fn loop_out(plan: &mut MixPlan) {
         line(&[(0., 1.), (n / 2., 1.), (n / 2. + 0.25, 0.), (n, 0.)]);
     mix.incoming[StemKind::Bass.index()] =
         line(&[(0., 0.), (n / 2., 0.), (n / 2. + 0.25, 1.), (n, 1.)]);
+    // Duck the looped outgoing kit at the bass exchange so two dense breakbeats
+    // never flam across the second half of the handoff.
+    mix.outgoing[StemKind::Drums.index()] =
+        line(&[(0., 1.), (n / 2., 1.), (n / 2. + 0.5, 0.2), (n, 0.)]);
     plan.requires_stems = true;
     plan.stem_mix = Some(mix);
 }

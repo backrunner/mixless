@@ -207,16 +207,19 @@ pub(super) fn direct(
     } else {
         bin + (end - start) / ctx.offset_a.rate * ctx.offset_b.rate
     };
-    let beatless_window = crate::musical::beatless(a, start, end)
-        || crate::musical::beatless(b, bin, incoming_end.min(b.duration_sec));
     let hold = blend
         && (requested_hold
             // The voice keeps the pulse it was sung to: A stays at its own
             // tempo and B is matched underneath it.
             || carry
-            || options.strategy.is_none()
-                && 1.875 * correction.ln().abs() / ((end - start) / ctx.offset_a.rate).max(0.01)
-                    > tempo_slope_limit(beatless_window));
+            || options.strategy.is_none() && {
+                let slope =
+                    1.875 * correction.ln().abs() / ((end - start) / ctx.offset_a.rate).max(0.01);
+                slope > MAX_LOG_TEMPO_PER_SEC
+                    && (slope > MAX_LOG_TEMPO_BEATLESS
+                        || !(crate::musical::beatless(a, start, end)
+                            || crate::musical::beatless(b, bin, incoming_end.min(b.duration_sec))))
+            });
     // Deterministic rotation between equally valid techniques — the pair, the
     // exit and the incoming entry decide, so the same inputs always produce
     // the same strategy.
@@ -608,7 +611,7 @@ pub(super) fn direct(
             || (!matches!(
                 options.recent_strategies.last().copied(),
                 Some(S::LoopOut | S::LoopConstruct)
-            ) && (variety % 3 == 0 || (!harmonic && stem_pair))));
+            ) && variety % 3 == 0));
     if loop_out {
         lanes.loop_a = Some(mixless_protocol::LoopOp {
             start_src_frame: (start * a.sample_rate as f32).round().max(0.) as u64,

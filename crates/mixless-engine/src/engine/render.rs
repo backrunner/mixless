@@ -113,6 +113,8 @@ impl Shared {
                 deck.stem_values = [1.; 4];
                 deck.stem_stretch_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.008));
                 deck.stem_stretch_values = [1.; 4];
+                deck.drum_stretch_gain = SmoothValue::new(1., sr, 0.008);
+                deck.drum_stretch_value = 1.;
                 deck.position = if buffer_id == 0 {
                     0.
                 } else {
@@ -183,6 +185,12 @@ impl Shared {
                     1.
                 });
             }
+            deck.drum_stretch_gain.set_duration(sr, stem_smooth);
+            deck.drum_stretch_gain.set(if deck.stems.is_some() {
+                slot.effective_drum_stretched(self.compensation_active())
+            } else {
+                1.
+            });
             deck.playing = slot.playing.load(Ordering::Relaxed);
             if deck.playing {
                 deck.paused_seek = false;

@@ -27,11 +27,22 @@ impl DeckSlot {
         }
     }
 
+    pub(super) fn effective_drum_stretched(&self, active: bool) -> f32 {
+        if self.stem_stretch_active.load(Ordering::Acquire) {
+            (self.drum_stretch_gain.load(Ordering::Relaxed) as f32 / 1000.
+                * db_to_lin(self.tone_offset(1 + 3, active)))
+            .min(1.)
+        } else {
+            self.effective_stem(1, active)
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             stems: Mutex::new(None),
             stem_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
             stem_stretch_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
+            drum_stretch_gain: AtomicU32::new(1000),
             stem_stretch_active: AtomicBool::new(false),
             drum_pitch_preserve: AtomicBool::new(false),
             send_stem_mask: AtomicU8::new(0),

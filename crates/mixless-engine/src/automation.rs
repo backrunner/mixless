@@ -1121,7 +1121,12 @@ impl Engine {
     }
 }
 impl Shared {
-    fn automation_tick(&self, rt: &mut AutomationRt, stretch_latency: [usize; 2]) -> bool {
+    fn automation_tick(
+        &self,
+        rt: &mut AutomationRt,
+        stretch_latency: [usize; 2],
+        drum_stretch_latency: [usize; 2],
+    ) -> bool {
         let auto = &self.automation;
         let Ok(_control) = auto.control.try_lock() else {
             return false;
@@ -1392,15 +1397,27 @@ impl Shared {
                 let adv_idx = ((rt.elapsed + stretch_latency[index]).min(plan.total_frames) / STEP)
                     .min(plan.points.len() - 1);
                 let adv_stems = plan.points[adv_idx].decks[relative].stems.unwrap_or(stems);
+                let drum_adv_idx =
+                    ((rt.elapsed + drum_stretch_latency[index]).min(plan.total_frames) / STEP)
+                        .min(plan.points.len() - 1);
+                let adv_drum = plan.points[drum_adv_idx].decks[relative]
+                    .stems
+                    .unwrap_or(stems)[1];
                 let mut any_stem_auto = false;
                 for i in 0..4 {
                     if cancelled & bit(index, 7 + i) == 0 {
                         s.stem_gain[i].store(stems[i], Ordering::Relaxed);
                         s.stem_stretch_gain[i].store(adv_stems[i], Ordering::Relaxed);
+                        if i == 1 {
+                            s.drum_stretch_gain.store(adv_drum, Ordering::Relaxed);
+                        }
                         any_stem_auto = true;
                     } else {
                         let manual = s.stem_gain[i].load(Ordering::Relaxed);
                         s.stem_stretch_gain[i].store(manual, Ordering::Relaxed);
+                        if i == 1 {
+                            s.drum_stretch_gain.store(manual, Ordering::Relaxed);
+                        }
                     }
                 }
                 s.stem_stretch_active
@@ -1600,8 +1617,13 @@ impl Shared {
             rt.decks[0].music.total_latency(),
             rt.decks[1].music.total_latency(),
         ];
+        let drum_stretch_latency = [
+            rt.decks[0].drum_music.total_latency(),
+            rt.decks[1].drum_music.total_latency(),
+        ];
         for (i, chunk) in out.chunks_mut(STEP * channels).enumerate() {
-            let advance = self.automation_tick(&mut rt.automation, stretch_latency);
+            let advance =
+                self.automation_tick(&mut rt.automation, stretch_latency, drum_stretch_latency);
             let capture = if OBSERVE {
                 &mut observed[i * STEP..i * STEP + chunk.len() / channels]
             } else {

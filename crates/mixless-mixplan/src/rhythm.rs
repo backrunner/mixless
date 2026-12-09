@@ -55,25 +55,55 @@ pub(crate) fn groove_compatibility(
         if t.moments.is_empty() || hi <= lo + 0.5 {
             return None;
         }
-        let grid = crate::grid::Grid(t);
+        let beats = &t.tempo.beats;
         let first = t.moments.partition_point(|m| m.end_sec <= lo);
         let last = t.moments.partition_point(|m| m.start_sec < hi);
         let mut bins = [0.0f32; 12];
         let mut total = 0.0f32;
-        for m in &t.moments[first..last] {
-            let w = m.onset.max(0.0) + 0.6 * m.low_onset.max(0.0);
-            if w < 0.25 {
-                continue;
+        if beats.len() >= 2 {
+            // Walk the sorted beat array with a monotonic cursor rather than
+            // repeating a binary search per moment inside candidate scoring.
+            let mut bi = beats.partition_point(|&b| b <= lo).saturating_sub(1);
+            let max_bi = beats.len() - 2;
+            for m in &t.moments[first..last] {
+                let w = m.onset.max(0.0) + 0.6 * m.low_onset.max(0.0);
+                if w < 0.25 {
+                    continue;
+                }
+                let sec = if m.low_onset >= 0.45 && m.attack_sec > 0.0 {
+                    (m.attack_sec - 0.03).max(0.0)
+                } else {
+                    0.5 * (m.start_sec + m.end_sec)
+                };
+                while bi < max_bi && beats[bi + 1] <= sec {
+                    bi += 1;
+                }
+                while bi > 0 && beats[bi] > sec {
+                    bi -= 1;
+                }
+                let span = (beats[bi + 1] - beats[bi]).max(1e-4);
+                let phase = ((sec - beats[bi]) / span).rem_euclid(1.0);
+                let idx = ((phase * 12.0).round() as usize) % 12;
+                bins[idx] += w;
+                total += w;
             }
-            let sec = if m.low_onset >= 0.45 && m.attack_sec > 0.0 {
-                (m.attack_sec - 0.03).max(0.0)
-            } else {
-                0.5 * (m.start_sec + m.end_sec)
-            };
-            let phase = grid.beat(sec).rem_euclid(1.0);
-            let idx = ((phase * 12.0).round() as usize) % 12;
-            bins[idx] += w;
-            total += w;
+        } else {
+            let grid = crate::grid::Grid(t);
+            for m in &t.moments[first..last] {
+                let w = m.onset.max(0.0) + 0.6 * m.low_onset.max(0.0);
+                if w < 0.25 {
+                    continue;
+                }
+                let sec = if m.low_onset >= 0.45 && m.attack_sec > 0.0 {
+                    (m.attack_sec - 0.03).max(0.0)
+                } else {
+                    0.5 * (m.start_sec + m.end_sec)
+                };
+                let phase = grid.beat(sec).rem_euclid(1.0);
+                let idx = ((phase * 12.0).round() as usize) % 12;
+                bins[idx] += w;
+                total += w;
+            }
         }
         if total < 2.0 {
             return None;

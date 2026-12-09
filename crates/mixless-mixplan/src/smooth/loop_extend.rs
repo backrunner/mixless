@@ -257,6 +257,28 @@ pub(super) fn rescue(ctx: &PlanContext<'_>, options: &PlannerOptions) -> Option<
                 };
                 if stem_pair {
                     crate::stem_mix::loop_out(&mut plan);
+                    // Avoid double-kit flamming on rescued loops (especially fast
+                    // breakbeat/DnB): let A's loop drive until the bar before handoff,
+                    // then swap drums cleanly alongside the bass exchange.
+                    if let Some(mix) = plan.stem_mix.as_mut() {
+                        let tease = (handoff - 1.0).max(0.25);
+                        mix.outgoing[mixless_protocol::StemKind::Drums.index()] = Polyline {
+                            nodes: vec![
+                                (0.0, 1.0),
+                                (handoff, 1.0),
+                                ((handoff + 0.25).min(blend_bars), 0.15),
+                                (blend_bars, 0.0),
+                            ],
+                        };
+                        mix.incoming[mixless_protocol::StemKind::Drums.index()] = Polyline {
+                            nodes: vec![
+                                (0.0, 0.0),
+                                (tease, 0.25),
+                                (handoff, 1.0),
+                                (blend_bars, 1.0),
+                            ],
+                        };
+                    }
                 }
                 crate::level::sanitize(&mut plan);
                 let merit = crate::experience::merit(&plan, a, b);
