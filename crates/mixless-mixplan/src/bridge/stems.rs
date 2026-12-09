@@ -43,9 +43,21 @@ fn powers(t: &TrackAnalysis, sec: f32, width: f32) -> Option<([[f32; 3]; 4], f32
         voice = voice.max(f.vocal_activity);
         for part in 0..3 {
             onset[part] = onset[part].max(f.onset[part]);
+        }
+        if let Some(bass_db) = f.bass_band_db {
             for band in 0..3 {
-                let target = if part == 2 && band == 0 { 3 } else { part };
-                bands[target][band] += power[part][band] / 5.;
+                bands[0][band] += power[0][band] / 5.;
+                bands[1][band] += power[1][band] / 5.;
+                let bass_p = 10f32.powf(bass_db[band] / 10.);
+                bands[2][band] += (power[2][band] - bass_p).max(0.) / 5.;
+                bands[3][band] += bass_p / 5.;
+            }
+        } else {
+            for part in 0..3 {
+                for band in 0..3 {
+                    let target = if part == 2 && band == 0 { 3 } else { part };
+                    bands[target][band] += power[part][band] / 5.;
+                }
             }
         }
     }

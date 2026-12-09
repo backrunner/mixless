@@ -120,7 +120,8 @@ pub(crate) fn detect(
         }
     }
     let mut cuts = vec![0, bars.len()];
-    cuts.extend(dynamics::edges(&driving));
+    let drop_edges = dynamics::edges(&driving);
+    cuts.extend(&drop_edges);
     if let Some((start, at)) = resolved {
         cuts.extend([start, at]);
     }
@@ -140,10 +141,14 @@ pub(crate) fn detect(
     cuts.dedup();
     // Novelty peaks tend to fire one bar off the 4-bar phrase grid. When the
     // movable cuts agree on a phase, snap the one-bar stragglers onto it.
-    // Cuts at silence edges and the track ends keep their measured position.
+    // Cuts at measured drop edges, silence edges and the track ends keep their
+    // measured position.
     let mut fixed = vec![false; bars.len() + 1];
     fixed[0] = true;
     fixed[bars.len()] = true;
+    for &e in &drop_edges {
+        fixed[e] = true;
+    }
     if let Some((start, at)) = resolved {
         fixed[start] = true;
         fixed[at] = true;

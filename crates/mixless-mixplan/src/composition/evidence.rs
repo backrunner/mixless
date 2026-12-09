@@ -31,12 +31,23 @@ pub(super) fn frames(p: &MixPlan, ctx: &PlanContext<'_>) -> Option<Vec<Frame>> {
                         .clamp(0., t.duration_sec - 0.001);
                     let (f, power) = crate::level::evidence::frame(t, sec)?;
                     voice[d] = voice[d].max(f.vocal_activity);
-                    for part in 0..3 {
+                    if let Some(bass_db) = f.bass_band_db {
+                        // True 4-stem measurement: separate bass from upper instruments.
                         for band in 0..3 {
-                            // Three measured groups, four playback stems. Low
-                            // instruments are a bass proxy, not a fourth meter.
-                            let s = if part == 2 && band == 0 { 3 } else { part };
-                            bands[d][s][band] += power[part][band] / 5.;
+                            bands[d][0][band] += power[0][band] / 5.;
+                            bands[d][1][band] += power[1][band] / 5.;
+                            let bass_p = 10f32.powf(bass_db[band] / 10.);
+                            let inst_p = (power[2][band] - bass_p).max(0.);
+                            bands[d][2][band] += inst_p / 5.;
+                            bands[d][3][band] += bass_p / 5.;
+                        }
+                    } else {
+                        for part in 0..3 {
+                            for band in 0..3 {
+                                // Legacy 3-group payload: low instruments act as bass proxy.
+                                let s = if part == 2 && band == 0 { 3 } else { part };
+                                bands[d][s][band] += power[part][band] / 5.;
+                            }
                         }
                     }
                 }

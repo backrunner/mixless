@@ -1,6 +1,6 @@
 //! Refine a coarse clock against measured attacks in overlapping phrases.
 //! Small tempo changes matter: one percent drift is a whole beat in 100 beats.
-use super::{Frame, tempo};
+use super::{tempo, Frame};
 
 fn score(frames: &[Frame], bpm: f32, phase: f32) -> f32 {
     let period = 60. / bpm;

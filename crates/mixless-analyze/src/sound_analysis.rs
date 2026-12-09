@@ -43,8 +43,21 @@ pub(crate) fn enhance(
     #[cfg(target_os = "macos")]
     {
         static MODEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let Ok(_guard) = MODEL.try_lock() else {
-            return VocalModelStatus::Busy;
+        // Wait briefly for concurrent batch imports instead of silently
+        // dropping native voice evidence on contention.
+        let wait_deadline =
+            std::time::Instant::now() + options.vocal_budget.min(std::time::Duration::from_secs(1));
+        let _guard = loop {
+            match MODEL.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= wait_deadline {
+                        return VocalModelStatus::Busy;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
         };
         let mut intervals =
             vec![Interval::default(); (analysis.duration_sec / 1.5).ceil() as usize + 2];

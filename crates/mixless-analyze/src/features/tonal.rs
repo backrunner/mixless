@@ -60,7 +60,8 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
             continue;
         }
         let mut peaks = Vec::new();
-        for k in 16..(3500. * SIZE as f32 / SR) as usize {
+        // Start at bin 12 (~32.3 Hz = C1) to include club sub-bass fundamentals.
+        for k in 12..(3500. * SIZE as f32 / SR) as usize {
             let mag = magnitudes[k];
             if mag < max * 0.008 || mag <= magnitudes[k - 1] || mag <= magnitudes[k + 1] {
                 continue;
@@ -104,7 +105,14 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
         }
         frames.push(((start + SIZE / 2) as f32 / SR, peaks));
     }
-    let detuning = tuning[1].atan2(tuning[0]) / std::f32::consts::TAU;
+    // Gate global detuning on resultant magnitude so percussive/atonal tracks
+    // do not receive a random phase offset from noise.
+    let resultant = tuning[0].hypot(tuning[1]);
+    let detuning = if !frames.is_empty() && resultant > frames.len() as f32 * 0.12 {
+        tuning[1].atan2(tuning[0]) / std::f32::consts::TAU
+    } else {
+        0.0
+    };
     let mut global = [0.; 12];
     let mut windows = Vec::new();
     let mut local = [0.; 12];
@@ -148,6 +156,47 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
         key: (key, camelot, confidence * (0.4 + 0.6 * agreement)),
         frames: chroma_frames,
     }
+}
+
+/// Lightweight 24-triad (major/minor) chord estimator for a single bar chroma.
+/// Returns `None` on silent, atonal, or highly ambiguous bars.
+pub(super) fn bar_chord(chroma: &[f32; 12]) -> Option<String> {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+    let norm = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm <= 1e-4 {
+        return None;
+    }
+    let mut best = (0.0f32, 0usize, false);
+    let mut second = 0.0f32;
+    for root in 0..12 {
+        for (minor, third) in [(false, 4usize), (true, 3usize)] {
+            let fifth = 7usize;
+            let triad = chroma[root]
+                + 0.85 * chroma[(root + third) % 12]
+                + 0.9 * chroma[(root + fifth) % 12];
+            let outside: f32 = (0..12)
+                .filter(|&pc| pc != root && pc != (root + third) % 12 && pc != (root + fifth) % 12)
+                .map(|pc| chroma[pc])
+                .sum();
+            let score = (triad - 0.35 * outside) / norm;
+            if score > best.0 {
+                second = best.0;
+                best = (score, root, minor);
+            } else if score > second {
+                second = score;
+            }
+        }
+    }
+    if best.0 < 0.75 || best.0 - second < 0.08 {
+        return None;
+    }
+    Some(if best.2 {
+        format!("{}m", NAMES[best.1])
+    } else {
+        NAMES[best.1].into()
+    })
 }
 
 #[cfg(test)]

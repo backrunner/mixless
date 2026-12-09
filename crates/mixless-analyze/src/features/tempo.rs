@@ -149,6 +149,9 @@ pub(super) fn tempo(frames: &[Frame], duration: f32) -> (f32, f32, f32) {
     if duration >= 60. {
         (bpm, phase) = refine(frames, bpm, phase);
     }
+    if duration >= 16. {
+        phase = snap_phase(frames, bpm, phase);
+    }
     // Autocorrelation magnitude depends on arrangement and transient density;
     // it is not a probability. Use prominence above other lags, then verify
     // that the measured phase beats displaced control grids locally.
@@ -213,6 +216,59 @@ fn refine(frames: &[Frame], bpm: f32, phase: f32) -> (f32, f32) {
         }
     }
     (best.0, best.2)
+}
+
+/// Sub-hop transient attack alignment (±24 ms in 2 ms steps). Reduces the
+/// 10–13 ms 64-bin quantization bias so beat ticks lock directly onto crisp
+/// kick/snare attacks instead of the broad window centroid.
+fn snap_phase(frames: &[Frame], bpm: f32, phase: f32) -> f32 {
+    let period = 60. / bpm;
+    let score_at = |cand: f32| -> f32 {
+        let mut onset_num = 0f32;
+        let mut onset_den = 0f32;
+        let mut low_num = 0f32;
+        let mut low_den = 0f32;
+        for f in frames {
+            let p = (f.time - cand).rem_euclid(period);
+            let d = p.min(period - p);
+            if d <= 0.016 {
+                let w = 1. - d / 0.016;
+                onset_num += f.onset * w;
+                onset_den += w;
+            }
+            let pl = (f.time - LOW_ONSET_LAG - cand).rem_euclid(period);
+            let dl = pl.min(period - pl);
+            if dl <= 0.018 {
+                let w = 1. - dl / 0.018;
+                low_num += f.low_onset * w;
+                low_den += w;
+            }
+        }
+        let onset_avg = if onset_den > 1e-6 {
+            onset_num / onset_den
+        } else {
+            0.0
+        };
+        let low_avg = if low_den > 1e-6 {
+            low_num / low_den
+        } else {
+            0.0
+        };
+        onset_avg + 0.5 * low_avg
+    };
+    let base = score_at(phase);
+    let mut best = (phase, base);
+    for step in -12..=12 {
+        if step == 0 {
+            continue;
+        }
+        let cand = (phase + step as f32 * 0.002).rem_euclid(period);
+        let s = score_at(cand);
+        if s > best.1 * 1.01 {
+            best = (cand, s);
+        }
+    }
+    best.0
 }
 
 /// Sub-150 Hz energy needs most of the 93 ms analysis window to build up, so
@@ -332,4 +388,48 @@ fn a_broad_fundamental_peak_does_not_hide_the_measured_beat() {
         .collect();
     let (bpm, _, _) = tempo(&frames, frames.last().unwrap().time);
     assert!((bpm - 128.).abs() < 0.15, "{bpm}");
+}
+
+#[cfg(test)]
+#[test]
+fn snap_phase_locks_onto_transient_attacks_and_leaves_uniform_flux_unchanged() {
+    let period = 0.5f32; // 120 BPM
+    let true_phase = 0.137f32;
+    let frames: Vec<Frame> = (0..2000)
+        .map(|i| {
+            let time = (i * HOP + FFT / 2) as f32 / SR;
+            let dist = (time - true_phase).rem_euclid(period);
+            let d = dist.min(period - dist);
+            let onset = if d < 0.008 { 1.0 } else { 0.02 };
+            let low_dist = (time - LOW_ONSET_LAG - true_phase).rem_euclid(period);
+            let dl = low_dist.min(period - low_dist);
+            let low_onset = if dl < 0.009 { 0.9 } else { 0.01 };
+            Frame {
+                time,
+                onset,
+                low_onset,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let biased = (true_phase + 0.014).rem_euclid(period);
+    let snapped = snap_phase(&frames, 120.0, biased);
+    let err = (snapped - true_phase).rem_euclid(period);
+    let err = err.min(period - err);
+    assert!(
+        err < 0.004,
+        "expected phase within 4ms, got {:.1}ms",
+        err * 1000.0
+    );
+
+    // Counterexample: flat/diffuse envelope must not shift phase.
+    let flat: Vec<Frame> = (0..1000)
+        .map(|i| Frame {
+            time: (i * HOP + FFT / 2) as f32 / SR,
+            onset: 0.25,
+            low_onset: 0.25,
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(snap_phase(&flat, 120.0, biased), biased);
 }

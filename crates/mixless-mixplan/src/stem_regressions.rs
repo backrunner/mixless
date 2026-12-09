@@ -14,6 +14,7 @@ pub(crate) fn with_stems(mut track: TrackAnalysis) -> TrackAnalysis {
             drum_low_onset: 0.,
             vocal_activity: 0.9,
             note_chroma: std::array::from_fn(|p| if p == 0 { 1. } else { 0. }),
+            ..Default::default()
         })
         .collect();
     track.stems = Some(StemAnalysis {

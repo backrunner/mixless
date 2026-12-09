@@ -259,6 +259,7 @@ pub(crate) mod chop_tests {
                         drum_low_onset: 0.,
                         vocal_activity: f32::from(vocal && active) * 0.8,
                         note_chroma: [0.; 12],
+                        ..Default::default()
                     }
                 })
                 .collect(),

@@ -65,7 +65,7 @@ pub struct StemNote {
     pub confidence: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StemFrame {
     pub start_sec: f32,
     pub end_sec: f32,
@@ -76,6 +76,13 @@ pub struct StemFrame {
     pub drum_low_onset: f32,
     pub vocal_activity: f32,
     pub note_chroma: [f32; 12],
+    /// Independent 4th-stem bass RMS when extracted by the 4-stem separator.
+    /// Absent in legacy v2 payloads; consumers fall back to instrument low band.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bass_rms: Option<f32>,
+    /// Independent 4th-stem bass 3-band power (dB) when extracted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bass_band_db: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +126,9 @@ impl StemAnalysis {
                     && f.end_sec > f.start_sec
                     && f.rms.iter().all(|v| v.is_finite() && *v >= 0.)
                     && f.band_db.iter().flatten().all(|v| v.is_finite())
+                    && f.bass_rms.is_none_or(|v| v.is_finite() && v >= 0.)
+                    && f.bass_band_db
+                        .is_none_or(|b| b.iter().all(|v| v.is_finite()))
                     && f.onset
                         .iter()
                         .chain(&f.note_chroma)

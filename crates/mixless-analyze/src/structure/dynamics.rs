@@ -40,6 +40,7 @@ pub(super) fn driving(bars: &[BarFeature], level: f32, attacks: f32) -> Vec<bool
             && start > 0
             && i < state.len()
             && bars[i - 1].end_sec - bars[start].start_sec < 6.
+            && i - start < 4
         {
             state[start..i].fill(true);
         }
@@ -138,4 +139,62 @@ pub(super) fn resolve_opening(bars: &[BarFeature], state: &mut [bool]) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mixless_protocol::SectionLabel;
+
+    fn bar(index: u32, start_sec: f32, end_sec: f32, driving_like: bool) -> BarFeature {
+        BarFeature {
+            bar_index: index,
+            start_sec,
+            end_sec,
+            rms: if driving_like { 0.35 } else { 0.08 },
+            crest: 2.0,
+            low_db: if driving_like { -8.0 } else { -26.0 },
+            mid_db: -12.0,
+            high_db: -14.0,
+            chroma: [0.0; 12],
+            chord: None,
+            local_key: None,
+            onset_density: if driving_like { 6.0 } else { 0.6 },
+            kick_salience: if driving_like { 0.8 } else { 0.1 },
+            hat_salience: 0.2,
+            vocal_presence: 0.0,
+            vocal_confidence: None,
+            energy_slope: 0.0,
+            section: SectionLabel::Unknown,
+        }
+    }
+
+    #[test]
+    fn fast_four_bar_dnb_breakdown_is_preserved_while_two_bar_fill_merges() {
+        // 175 BPM => 1 bar = 1.371s, so 4 bars = 5.49s (< 6s).
+        let bar_sec = 240.0 / 175.0;
+        let bars_4: Vec<_> = (0..20)
+            .map(|i| {
+                let is_break = (8..12).contains(&i);
+                bar(i, i as f32 * bar_sec, (i + 1) as f32 * bar_sec, !is_break)
+            })
+            .collect();
+        let state_4 = driving(&bars_4, 0.35, 6.0);
+        assert!(
+            state_4[8..12].iter().all(|&d| !d),
+            "4-bar breakdown at 175 BPM must remain non-driving: {state_4:?}"
+        );
+
+        let bars_2: Vec<_> = (0..20)
+            .map(|i| {
+                let is_fill = (8..10).contains(&i);
+                bar(i, i as f32 * bar_sec, (i + 1) as f32 * bar_sec, !is_fill)
+            })
+            .collect();
+        let state_2 = driving(&bars_2, 0.35, 6.0);
+        assert!(
+            state_2[8..10].iter().all(|&d| d),
+            "2-bar fill inside a drop must merge back into driving: {state_2:?}"
+        );
+    }
 }

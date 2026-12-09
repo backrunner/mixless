@@ -245,7 +245,7 @@ fn compute_major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
         })
         .collect();
     let top = medians.iter().copied().fold(0., f32::max);
-    let bar = 240. / track.tempo.global_bpm.max(20.);
+    let bar = track.tempo.meter_num.max(1) as f32 * 60. / track.tempo.global_bpm.max(20.);
     let major: Vec<_> = peaks
         .iter()
         .zip(medians)

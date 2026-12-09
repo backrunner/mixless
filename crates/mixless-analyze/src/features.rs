@@ -16,7 +16,7 @@ const FFT: usize = 2048;
 const HOP: usize = 256;
 // Bump whenever bar structure labels or cue-facing features change; cached
 // analyses from older classifiers must not drive Automix.
-pub const ANALYSIS_VERSION: u32 = 27;
+pub const ANALYSIS_VERSION: u32 = 28;
 
 #[derive(Default, Clone)]
 struct Frame {
@@ -265,12 +265,14 @@ pub(crate) fn analyze(id: TrackId, stereo: &[f32], sr: u32) -> TrackAnalysis {
     beats.retain(|sec| *sec <= duration);
     let constant = local_bpms.iter().all(|&v| (v / bpm - 1.).abs() < 0.001);
     // Downbeat phase is estimated from the strongest recurring low-frequency
-    // accent. Confidence includes accent ambiguity; a uniform click is not
-    // enough evidence for a musical bar-one.
+    // accent (compensated for the 30 ms sub-150 Hz window lag). When a 4/4
+    // track has uniform four-on-the-floor kicks, disambiguate beat 1 using
+    // harmonic/chord change, spectral novelty, and 2/4-beat snare backbeats.
     let mut accents = Vec::with_capacity(beats.len());
     for &beat in &beats {
-        let start = frames.partition_point(|f| f.time < beat - 0.06);
-        let end = frames.partition_point(|f| f.time <= beat + 0.06);
+        let shifted = beat + tempo::LOW_ONSET_LAG;
+        let start = frames.partition_point(|f| f.time < shifted - 0.045);
+        let end = frames.partition_point(|f| f.time <= shifted + 0.045);
         accents.push(
             frames[start..end]
                 .iter()
@@ -278,7 +280,56 @@ pub(crate) fn analyze(id: TrackId, stereo: &[f32], sr: u32) -> TrackAnalysis {
                 .fold(0., f32::max),
         );
     }
-    let meter = meter::detect(&accents);
+    let mut meter = meter::detect(&accents);
+    if meter.beats == 4 && meter.confidence < 0.45 && beats.len() >= 16 {
+        let mut cue_sum = [0.0f32; 4];
+        let mut cue_cnt = [0u32; 4];
+        let mut mid_hi = [0.0f32; 4];
+        for i in 1..beats.len().saturating_sub(1) {
+            let b0 = beats[i - 1];
+            let b1 = beats[i];
+            let b2 = beats[i + 1];
+            // 1. Harmonic/chroma change landing on beat i (chords change on beat 1).
+            let c_prev = tonal.chroma(b0, b1);
+            let c_next = tonal.chroma(b1, b2);
+            let chroma_diff: f32 = c_prev.iter().zip(&c_next).map(|(a, b)| (a - b).abs()).sum();
+            // 2. Spectral novelty / crash / phrase restart on beat i.
+            let s0 = frames.partition_point(|f| f.time < b1 - 0.04);
+            let s1 = frames.partition_point(|f| f.time <= b1 + 0.04);
+            let hi_onset = frames[s0..s1]
+                .iter()
+                .map(|f| f.onset)
+                .fold(0.0f32, f32::max);
+            let slot = i % 4;
+            cue_sum[slot] += chroma_diff;
+            mid_hi[slot] += hi_onset;
+            cue_cnt[slot] += 1;
+        }
+        let avg_cue: [f32; 4] = std::array::from_fn(|k| cue_sum[k] / cue_cnt[k].max(1) as f32);
+        let avg_mh: [f32; 4] = std::array::from_fn(|k| mid_hi[k] / cue_cnt[k].max(1) as f32);
+        // Combine chord-change salience with 2/4-beat snare/clap backbeat support.
+        let mut score = [0.0f32; 4];
+        for k in 0..4 {
+            let backbeat = 0.5 * (avg_mh[(k + 1) % 4] + avg_mh[(k + 3) % 4]);
+            let onbeat = 0.5 * (avg_mh[k] + avg_mh[(k + 2) % 4]);
+            let backbeat_bonus = ((backbeat - onbeat) / backbeat.max(1e-6)).clamp(0.0, 0.5);
+            score[k] = avg_cue[k] * (1.0 + 0.4 * backbeat_bonus);
+        }
+        let best_k = (0..4)
+            .max_by(|a, b| score[*a].total_cmp(&score[*b]))
+            .unwrap_or(meter.phase);
+        let runner = score
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != best_k)
+            .map(|(_, &v)| v)
+            .fold(0.0f32, f32::max);
+        let contrast = ((score[best_k] - runner) / score[best_k].max(1e-6)).clamp(0.0, 1.0);
+        if contrast >= 0.18 && avg_cue[best_k] > 0.08 {
+            meter.phase = best_k;
+            meter.confidence = meter.confidence.max((contrast / 0.35).clamp(0.0, 0.72));
+        }
+    }
     let mut downbeats: Vec<_> = beats
         .iter()
         .skip(meter.phase)
@@ -378,7 +429,7 @@ pub(crate) fn analyze(id: TrackId, stereo: &[f32], sr: u32) -> TrackAnalysis {
             mid_db: db(band[1]),
             high_db: db(band[2]),
             chroma,
-            chord: None,
+            chord: tonal::bar_chord(&chroma),
             local_key: None,
             onset_density: attacks / (p[1] - p[0]).max(0.01),
             kick_salience: (selected.iter().map(|f| f.low_onset / low_max).sum::<f32>()
