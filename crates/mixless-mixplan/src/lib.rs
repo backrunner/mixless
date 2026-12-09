@@ -7,7 +7,7 @@ mod instant;
 mod progression;
 #[cfg(test)]
 mod stem_regressions;
-pub use handoff::short_handoff;
+pub use handoff::{quick_mix_out, short_handoff};
 pub use performance::{performance_moves, LiveMoves, PerformanceLane, PerformanceMove};
 mod arrangement;
 mod bridge;
@@ -97,6 +97,8 @@ pub struct PlannerOptions {
     /// Recently chosen strategies in the current set (most recent last), used to
     /// vary transitions musically without repeating headline accents back-to-back.
     pub recent_strategies: Vec<StrategyId>,
+    /// Directional set energy progression for Best playlist ordering.
+    pub set_arc: order::SetArc,
 }
 impl Default for PlannerOptions {
     fn default() -> Self {
@@ -111,6 +113,7 @@ impl Default for PlannerOptions {
             stem_playback: false,
             live_moves: LiveMoves::Subtle,
             recent_strategies: Vec::new(),
+            set_arc: order::SetArc::Flow,
         }
     }
 }

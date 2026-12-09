@@ -22,6 +22,7 @@ struct Options {
     stems: bool,
     moves: u8,
     recent: [u8; 4],
+    set_arc: u8,
 }
 
 fn strategy_code(s: StrategyId) -> u8 {
@@ -76,6 +77,7 @@ impl Key {
             stem_playback,
             live_moves,
             recent_strategies,
+            set_arc,
         } = options;
         let mut recent = [0u8; 4];
         let skip = recent_strategies.len().saturating_sub(4);
@@ -119,6 +121,7 @@ impl Key {
                 stems: *stem_playback,
                 moves: *live_moves as u8,
                 recent,
+                set_arc: *set_arc as u8,
             },
         }
     }

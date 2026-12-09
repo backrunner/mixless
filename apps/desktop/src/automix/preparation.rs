@@ -51,6 +51,8 @@ pub struct Preparation {
     arranging: Mutex<Option<Arc<OrderingJob>>>,
     /// The current source has an explicit order choice.
     chosen: std::sync::atomic::AtomicBool,
+    /// Rolling window of recent committed transition strategies (most recent last).
+    recent_strategies: Mutex<Vec<mixless_protocol::StrategyId>>,
 }
 
 impl Default for Preparation {
@@ -71,11 +73,18 @@ impl Default for Preparation {
             chosen: std::sync::atomic::AtomicBool::new(false),
             arranged: Mutex::default(),
             arranging: Mutex::default(),
+            recent_strategies: Mutex::default(),
         }
     }
 }
 
 impl Preparation {
+    pub(super) fn recent_strategies(&self) -> Vec<mixless_protocol::StrategyId> {
+        self.recent_strategies
+            .lock()
+            .expect("recent strategies")
+            .clone()
+    }
     pub(super) fn scheduled(&self, key: &str, earliest: f32) -> Option<ScheduledPair> {
         self.sequence
             .lock()
@@ -148,6 +157,11 @@ pub fn refresh_previews(core: &Arc<AppCore>) {
 }
 
 pub(super) fn reset_session(core: &Arc<AppCore>) {
+    core.mix_preparation
+        .recent_strategies
+        .lock()
+        .expect("recent strategies")
+        .clear();
     let mut sequence = core.mix_preparation.sequence.lock().expect("set plan");
     sequence.following = None;
     sequence.anchor_entries = None;
@@ -166,6 +180,18 @@ pub(super) fn reset_session(core: &Arc<AppCore>) {
 
 /// Called only after successful engine publication, under automix_commit.
 pub(super) fn committed(core: &Arc<AppCore>, plan: Arc<mixless_protocol::MixPlan>) {
+    if let Some(summary) = &plan.summary {
+        let mut recent = core
+            .mix_preparation
+            .recent_strategies
+            .lock()
+            .expect("recent strategies");
+        recent.push(summary.strategy);
+        if recent.len() > 4 {
+            let drop_n = recent.len() - 4;
+            recent.drain(..drop_n);
+        }
+    }
     let tracks = core.mix_preparation.tracks();
     if tracks.is_empty() {
         return;

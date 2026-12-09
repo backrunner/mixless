@@ -87,6 +87,7 @@ fn fingerprint<'a>(
         stem_playback,
         live_moves,
         recent_strategies,
+        set_arc,
     } = options;
     serde_json::to_writer(
         &mut sink,
@@ -104,6 +105,7 @@ fn fingerprint<'a>(
             stem_playback,
             live_moves,
             recent_strategies,
+            set_arc,
         ),
     )?;
     for track in tracks {

@@ -176,7 +176,11 @@ pub(super) fn repair(
         for (from, to) in rushed {
             costs[from][to] += 0.2;
         }
-        order = super::order_by_with_progress(costs, &|| {});
+        let energies: Vec<_> = tracks
+            .iter()
+            .map(|t| mixless_protocol::track_energy(t))
+            .collect();
+        order = super::order_by_with_progress(costs, Some(&energies), &|| {});
     }
     active().then(|| best.map_or(order, |b| b.2))
 }

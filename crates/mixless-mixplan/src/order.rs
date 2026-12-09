@@ -4,7 +4,9 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 28;
+pub const ORDER_VERSION: u32 = 29;
+
+pub use mixless_protocol::SetArc;
 
 use crate::{Planner, PlannerOptions};
 use mixless_protocol::TrackAnalysis;
@@ -150,7 +152,7 @@ pub fn best_cycle_while_cached(
                 .map(|(j, b)| {
                     tempo_cost(a, b)
                         + key_cost(a, b)
-                        + energy_distance(energies[i], energies[j])
+                        + energy_distance_arc(energies[i], energies[j], options.set_arc)
                         + if same_recording(a, b) { 3. } else { 0. }
                 })
                 .collect();
@@ -162,7 +164,7 @@ pub fn best_cycle_while_cached(
         return None;
     }
     if n > PLANNED_TRACKS {
-        let order = order_by_with_progress(&rough, &advance);
+        let order = order_by_with_progress(&rough, Some(&energies), &advance);
         advance();
         return active().then_some(order);
     }
@@ -192,7 +194,7 @@ pub fn best_cycle_while_cached(
                     tracks[i],
                     tracks[j],
                     rough[i][j],
-                    energy_distance(energies[i], energies[j]),
+                    energy_distance_arc(energies[i], energies[j], options.set_arc),
                 );
                 if cost.is_finite() && cost >= 0. {
                     if let Some(cache) = cache {
@@ -215,7 +217,7 @@ pub fn best_cycle_while_cached(
     for (&(i, j), c) in pairs.iter().zip(costs) {
         cost[i][j] = c;
     }
-    let order = order_by_with_progress(&cost, &advance);
+    let order = order_by_with_progress(&cost, Some(&energies), &advance);
     #[cfg(feature = "audit")]
     audit::write(
         "matrix",
@@ -246,10 +248,14 @@ fn order_starts(n: usize) -> usize {
 /// transition before the one forced by closing the loop.
 #[cfg(test)]
 fn order_by(cost: &[Vec<f32>]) -> Vec<usize> {
-    order_by_with_progress(cost, &|| {})
+    order_by_with_progress(cost, None, &|| {})
 }
 
-fn order_by_with_progress(cost: &[Vec<f32>], advance: &(impl Fn() + Sync)) -> Vec<usize> {
+fn order_by_with_progress(
+    cost: &[Vec<f32>],
+    energies: Option<&[Option<f32>]>,
+    advance: &(impl Fn() + Sync),
+) -> Vec<usize> {
     let n = cost.len();
     let total = |tour: &[usize]| {
         (0..n)
@@ -272,11 +278,30 @@ fn order_by_with_progress(cost: &[Vec<f32>], advance: &(impl Fn() + Sync)) -> Ve
         }
     }
     let mut tour = best.map(|(_, t)| t).unwrap_or_default();
+    let max_edge = (0..n)
+        .map(|k| cost[tour[k]][tour[(k + 1) % n]])
+        .fold(f32::NEG_INFINITY, f32::max);
+    // Open the cycle after its worst edge; when multiple edges sit within a
+    // tight band of the worst edge, open right before the lower-energy opener
+    // so the set warms up naturally instead of starting cold on a peak track.
     let worst = (0..n)
         .max_by(|x, y| {
-            cost[tour[*x]][tour[(*x + 1) % n]]
-                .total_cmp(&cost[tour[*y]][tour[(*y + 1) % n]])
-                .then(y.cmp(x))
+            let cx = cost[tour[*x]][tour[(*x + 1) % n]];
+            let cy = cost[tour[*y]][tour[(*y + 1) % n]];
+            let near_tie =
+                max_edge.is_finite() && (max_edge - cx) <= 0.06 && (max_edge - cy) <= 0.06;
+            if near_tie {
+                if let Some(en) = energies {
+                    let ex = en[tour[(*x + 1) % n]].unwrap_or(f32::INFINITY);
+                    let ey = en[tour[(*y + 1) % n]].unwrap_or(f32::INFINITY);
+                    // Prefer the lower-energy opening track (smaller `ex` wins `max_by`).
+                    let opener = ey.total_cmp(&ex);
+                    if opener != std::cmp::Ordering::Equal {
+                        return opener;
+                    }
+                }
+            }
+            cx.total_cmp(&cy).then(y.cmp(x))
         })
         .unwrap_or(n - 1);
     tour.rotate_left((worst + 1) % n);
@@ -404,8 +429,43 @@ fn energy_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
 }
 
 fn energy_distance(a: Option<f32>, b: Option<f32>) -> f32 {
+    energy_distance_arc(a, b, SetArc::Flow)
+}
+
+fn energy_distance_arc(a: Option<f32>, b: Option<f32>, arc: SetArc) -> f32 {
     match (a, b) {
-        (Some(x), Some(y)) => ((x - y).abs() / 6.).min(1.) * 0.6,
+        (Some(x), Some(y)) => {
+            let delta = y - x;
+            let base = (delta.abs() / 6.).min(1.) * 0.6;
+            let weight = match arc {
+                SetArc::Flow => {
+                    if delta >= 0.0 {
+                        0.85
+                    } else if delta < -1.5 {
+                        1.15
+                    } else {
+                        1.0
+                    }
+                }
+                SetArc::WarmupToPeak => {
+                    if delta >= 0.0 && delta <= 4.0 {
+                        0.68
+                    } else if delta < -1.0 {
+                        1.35
+                    } else {
+                        1.0
+                    }
+                }
+                SetArc::Wave => {
+                    if (1.0..=3.5).contains(&delta.abs()) {
+                        0.82
+                    } else {
+                        1.05
+                    }
+                }
+            };
+            (base * weight).min(0.85)
+        }
         _ => 0.,
     }
 }
@@ -570,6 +630,28 @@ mod tests {
         let at = |i| order.iter().position(|x| *x == i).unwrap();
         assert_ne!((at(0) as i32 - at(1) as i32).rem_euclid(4), 1);
         assert_ne!((at(1) as i32 - at(0) as i32).rem_euclid(4), 1);
+    }
+
+    #[test]
+    fn directional_energy_arc_favors_builds_over_abrupt_drops_and_opens_low() {
+        let build = energy_distance_arc(Some(-12.0), Some(-9.0), SetArc::Flow);
+        let drop = energy_distance_arc(Some(-9.0), Some(-12.0), SetArc::Flow);
+        assert!(
+            build < drop,
+            "upward build ({build}) should cost less than equal downward drop ({drop})"
+        );
+        let warmup_build = energy_distance_arc(Some(-12.0), Some(-9.0), SetArc::WarmupToPeak);
+        let warmup_drop = energy_distance_arc(Some(-9.0), Some(-12.0), SetArc::WarmupToPeak);
+        assert!(warmup_build < build && warmup_drop > drop);
+
+        // When all cycle edges tie in cost, open right before the lowest-energy opener.
+        let flat_cost = vec![vec![0.5; 4]; 4];
+        let energies = [Some(-6.0), Some(-14.0), Some(-8.0), Some(-10.0)];
+        let tour = order_by_with_progress(&flat_cost, Some(&energies), &|| {});
+        assert_eq!(
+            tour[0], 1,
+            "lowest-energy track should open the set: {tour:?}"
+        );
     }
 }
 

@@ -124,8 +124,9 @@ pub(super) fn scheduled_pair_with_following(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let live_moves = core.settings.get().live_moves;
+    let recent_strategies = core.mix_preparation.recent_strategies();
     let key = format!(
-        "{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{}",
+        "{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{:?}:{}",
         entry.to_bits(),
         a.evidence_hash()?,
         b.evidence_hash()?,
@@ -141,6 +142,7 @@ pub(super) fn scheduled_pair_with_following(
         following_hash,
         stem_playback,
         live_moves,
+        recent_strategies,
         serde_json::to_string(&following_cues).map_err(|e| e.to_string())?,
     );
     if let Some(pair) = core.mix_preparation.scheduled(&key, earliest) {
@@ -168,6 +170,7 @@ pub(super) fn scheduled_pair_with_following(
             &following_cues,
             stem_playback,
             live_moves,
+            &recent_strategies,
         );
         let mut plans = core.mix_preparation.plans.lock().expect("plans");
         let mut order = core.mix_preparation.order.lock().expect("plan order");
@@ -202,6 +205,7 @@ pub(super) fn scheduled_pair_with_following(
         &following_cues,
         stem_playback,
         live_moves,
+        &recent_strategies,
     );
     if let Some(error) = &plan.failure_reason {
         return Err(error.clone());
@@ -226,6 +230,7 @@ fn choose_plan(
     following_cues: &[mixless_protocol::Cue],
     stem_playback: bool,
     live_moves: mixless_protocol::LiveMoves,
+    recent_strategies: &[mixless_protocol::StrategyId],
 ) -> mixless_protocol::MixPlan {
     let planner = mixless_mixplan::Planner::with_options(mixless_mixplan::PlannerOptions {
         harmonic_key_shift: true,
@@ -233,6 +238,7 @@ fn choose_plan(
         outgoing_entry_sec: entry,
         stem_playback,
         live_moves,
+        recent_strategies: recent_strategies.to_vec(),
         ..Default::default()
     });
     let mut best: Option<mixless_protocol::MixPlan> = None;

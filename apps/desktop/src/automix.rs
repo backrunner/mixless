@@ -227,6 +227,23 @@ pub fn run(
         else {
             return Ok(());
         };
+        let load_order_meta = |ids: &[TrackId]| {
+            let mut map = std::collections::HashMap::with_capacity(ids.len());
+            for &id in ids {
+                if let Ok(t) = core.library.get_track(id) {
+                    map.insert(
+                        id,
+                        order::TrackMeta {
+                            bpm: t.bpm,
+                            camelot: t.camelot,
+                            artist: t.artist,
+                        },
+                    );
+                }
+            }
+            map
+        };
+        order.set_metadata(load_order_meta(&tracks));
         while active() {
             let (current, intent) = core.mix_preparation.queue_input();
             if current.is_empty() && core.mix_preparation.has_selection() {
@@ -239,6 +256,7 @@ pub fn run(
             if !current.is_empty() && current != tracks {
                 tracks = current;
                 order.replace(tracks.clone());
+                order.set_metadata(load_order_meta(&tracks));
             }
             let incoming = if outgoing == DeckId::A {
                 DeckId::B
@@ -325,6 +343,8 @@ pub fn run(
                 }
             });
             let mut phase = String::new();
+            let mut armed_rate = core.engine.snapshot().deck(outgoing).rate;
+            let mut live_replan_at = std::time::Instant::now();
             loop {
                 if !active() {
                     release();
@@ -357,6 +377,7 @@ pub fn run(
                             plan = replacement;
                             start = plan.t_in_a;
                             next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
+                            armed_rate = core.engine.snapshot().deck(outgoing).rate;
                             publish_moves(&a.analysis, start);
                             let _ = tx.send(AutomixMsg::Plan(
                                 outgoing,
@@ -387,6 +408,60 @@ pub fn run(
                 }
                 let seconds = snapshot.deck(outgoing).frame as f32
                     / snapshot.deck(outgoing).src_sample_rate.max(1) as f32;
+                // Adapt the armed transition and smart-shuffle affinity if the
+                // user manually shifts the live deck's tempo while playing solo.
+                let live_deck = snapshot.deck(outgoing);
+                if snapshot.automix_progress == 0.
+                    && !snapshot.automix_paused
+                    && seconds < start - 4.0
+                    && (live_deck.rate - armed_rate).abs() >= 0.025
+                    && live_replan_at.elapsed() >= Duration::from_secs(1)
+                {
+                    armed_rate = live_deck.rate;
+                    live_replan_at = std::time::Instant::now();
+                    order.adapt_live_bpm(a.analysis.tempo.global_bpm * live_deck.rate);
+                    let following_id = order.preview(1, shuffled).first().copied();
+                    let earliest = seconds + 2.0 * live_deck.rate;
+                    let stems = core.engine.four_stems_ready(outgoing)
+                        && core.engine.four_stems_ready(incoming);
+                    if let Ok(repl) = pair::scheduled_pair(
+                        &core,
+                        &a,
+                        &b,
+                        earliest,
+                        played_from,
+                        offset(live_deck),
+                        PerformanceOffset::identity(),
+                        following_id,
+                        stems,
+                    ) {
+                        let repl_plan = repl.plan;
+                        let expected_pair = plan.summary.as_ref().map(|s| s.pair);
+                        if repl_plan.t_in_a > earliest
+                            && let Some(expected) = expected_pair
+                            && let Ok(prepared) =
+                                core.engine.prepare_plan_on((*repl_plan).clone(), outgoing)
+                            && core.engine.cancel_armed_plan(outgoing, expected, 2.0)
+                        {
+                            release();
+                            if let Ok(Some(committed)) =
+                                next::prepare_and_publish(&core, outgoing, &active, || {
+                                    Ok(Some((repl_plan.clone(), prepared.clone())))
+                                })
+                            {
+                                plan = committed;
+                                start = plan.t_in_a;
+                                next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
+                                publish_moves(&a.analysis, start);
+                                let _ = tx.send(AutomixMsg::Plan(
+                                    outgoing,
+                                    plan.clone(),
+                                    b.track.title.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let next_phase = if snapshot.automix_paused {
                     "Paused".into()
                 } else if seconds < start && snapshot.automix_progress == 0. {

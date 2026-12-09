@@ -8,6 +8,97 @@ pub fn short_handoff(ctx: &PlanContext<'_>, earliest: f32) -> MixPlan {
     plan
 }
 
+/// Musical Quick Mix Out: when the user wants to leave the current track early,
+/// snap to the nearest upcoming bar after `now_sec + 0.5` and build a clean
+/// 4-bar (or 2-bar) beat-matched blend when tempi align, falling back cleanly
+/// to a short phrase handoff instead of an abrupt mid-bar cut.
+pub fn quick_mix_out(
+    ctx: &PlanContext<'_>,
+    now_sec: f32,
+    options: &crate::PlannerOptions,
+) -> MixPlan {
+    let earliest = (now_sec + 0.5).max(0.0);
+    let (a, b) = (ctx.outgoing, ctx.incoming);
+    let (ga, gb) = (crate::grid::Grid(a), crate::grid::Grid(b));
+    let start_beat = ga.ceil_bar(earliest);
+    let start_sec = ga.sec(start_beat);
+    if start_sec < a.duration_sec - 1.0 && ga.meter() == gb.meter() {
+        for bars in [4u16, 2u16] {
+            let out_beat = start_beat + bars as f32 * ga.meter();
+            let out_sec = ga.sec(out_beat);
+            if out_sec > a.duration_sec - 0.1 {
+                continue;
+            }
+            let bpm_a = ga.bpm(start_beat) * ctx.offset_a.rate;
+            let in_beat = crate::phrasing::points(b, ctx.cues_in, false, 0.0)
+                .into_iter()
+                .find(|&beat| {
+                    let sec = gb.sec(beat);
+                    crate::drops::entry_allowed(b, sec) && crate::vocals::safe_entry(b, sec)
+                })
+                .unwrap_or(0.0);
+            let bpm_b = gb.bpm(in_beat) * ctx.offset_b.rate;
+            let ratio = bpm_a / bpm_b.max(20.0);
+            let factor = crate::grid::tempo_factor(ratio);
+            if (ratio * factor - 1.0).abs() > 0.08 {
+                continue;
+            }
+            let b_end_beat = in_beat + bars as f32 * ga.meter() * factor;
+            let b_end = gb.sec(b_end_beat);
+            if b_end > b.duration_sec - 0.5 {
+                continue;
+            }
+            // Anchor an explicit OUT cue right after `now_sec` so the smooth
+            // planner builds a beat-locked 4- or 2-bar blend starting on `start_sec`.
+            let quick_cues_out = [Cue {
+                index: 0,
+                frame: (out_sec * a.sample_rate as f32).round().max(0.0) as u64,
+                kind: CueKind::Out,
+                user_set: true,
+            }];
+            let quick_ctx = PlanContext {
+                cues_out: &quick_cues_out,
+                ..*ctx
+            };
+            let quick_opts = crate::PlannerOptions {
+                earliest_outgoing_sec: start_sec.max(0.0),
+                outgoing_entry_sec: 0.0,
+                strategy: None,
+                ..options.clone()
+            };
+            let plan = crate::Planner::with_options(quick_opts).plan_next(&quick_ctx);
+            if plan.failure_reason.is_none()
+                && plan.t_in_a >= earliest - 0.1
+                && plan.t_out_a <= out_sec + 0.5
+            {
+                return plan;
+            }
+        }
+    }
+    // Tempo-incompatible or gridless fallback: execute an immediate short phrase
+    // handoff finishing within ~4 seconds rather than waiting to the track's EOF.
+    let target_out = (earliest + 4.0 * ctx.offset_a.rate).min(a.duration_sec - 0.1);
+    let quick_cues_out = [Cue {
+        index: 0,
+        frame: (target_out * a.sample_rate as f32).round().max(0.0) as u64,
+        kind: CueKind::Out,
+        user_set: true,
+    }];
+    let mut plan = handoff(
+        &PlanContext {
+            cues_out: &quick_cues_out,
+            ..*ctx
+        },
+        earliest,
+        Some(target_out),
+    );
+    if plan.failure_reason.is_some() {
+        plan = handoff(ctx, earliest, None);
+    }
+    plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
+    plan
+}
+
 /// Search complete internal phrase releases before falling back to the file's
 /// ending. These are real handoffs, not permission to shorten an owed peak.
 pub(crate) fn phrase_handoff(
@@ -456,5 +547,27 @@ mod tests {
         }];
         ctx.cues_out = &cues;
         assert!(short_handoff(&ctx, 20.).failure_reason.is_some());
+    }
+
+    #[test]
+    fn quick_mix_out_exits_promptly_on_the_next_bars_instead_of_waiting_for_outro() {
+        let a = crate::tests::track(1, 124., "8A", SectionLabel::Verse, 64, 0.8, 0.2);
+        let b = crate::tests::track(2, 126., "8A", SectionLabel::Intro, 64, 0.8, 0.2);
+        let ctx = PlanContext {
+            outgoing: &a,
+            incoming: &b,
+            cues_out: &[],
+            cues_in: &[],
+            offset_a: Default::default(),
+            offset_b: Default::default(),
+        };
+        let plan = quick_mix_out(&ctx, 20.0, &crate::PlannerOptions::default());
+        assert!(plan.failure_reason.is_none(), "{:?}", plan.failure_reason);
+        assert!(
+            plan.t_in_a >= 20.0 && plan.t_out_a <= 36.0,
+            "quick mix out should complete near now_sec=20s, got {}..{}",
+            plan.t_in_a,
+            plan.t_out_a
+        );
     }
 }

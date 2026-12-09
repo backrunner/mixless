@@ -81,6 +81,19 @@ pub enum LiveMoves {
     Active,
 }
 
+/// Directional set-level energy progression for playlist ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SetArc {
+    /// Mild upward bias: gentle builds feel natural while abrupt energy drops cost more.
+    #[default]
+    Flow,
+    /// Stronger progression from warm-up opener toward peak tracks.
+    WarmupToPeak,
+    /// Controlled energy waves with soft peaks and resets.
+    Wave,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionMode {
     /// Reliable grids, bounded shared tempo migration, downbeat bass handoff.
