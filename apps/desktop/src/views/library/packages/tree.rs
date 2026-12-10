@@ -109,8 +109,8 @@ impl UiState {
                     "left" | "right" if branch.is_some() => {
                         s.package.expanded[branch.unwrap()] = ev.keystroke.key == "right";
                     }
-                    "up" => window.focus_prev(),
-                    "down" => window.focus_next(),
+                    "up" => window.focus_prev(cx),
+                    "down" => window.focus_next(cx),
                     _ => return,
                 }
                 cx.stop_propagation();

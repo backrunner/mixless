@@ -40,7 +40,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
-fn press(cx: &mut VisualTestContext, keys: &str) {
+fn press(cx: &mut VisualTestContext, keys: &'static str) {
     // GPUI's focused controls activate on key-up. Include both native events
     // to catch accidental double toggles from custom key-down handlers.
     for key in keys.split(' ') {
@@ -48,6 +48,7 @@ fn press(cx: &mut VisualTestContext, keys: &str) {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
         cx.simulate_event(gpui::KeyUpEvent { keystroke });

@@ -1,7 +1,7 @@
 //! Native rendering of production toolbar states, without starting playback.
 //! MIXLESS_DATA_DIR must be an isolated temporary directory, as in settings previews.
 use super::*;
-use gpui::{Application, Bounds, WindowBounds, WindowOptions, size};
+use gpui::{Bounds, WindowBounds, WindowOptions, size};
 use mixless_protocol::{MixPlanSummary, Polyline, TrackId};
 
 struct Preview(Vec<(&'static str, gpui::Entity<UiState>)>);
@@ -52,7 +52,7 @@ pub(crate) fn run() -> bool {
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(1440.)
         .max(1180.);
-    Application::new()
+    gpui_platform::application()
         .with_assets(crate::icons::Assets)
         .run(move |cx| {
             let core = crate::state::app_core();
@@ -64,13 +64,13 @@ pub(crate) fn run() -> bool {
                 async {}
             })
             .detach();
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
             })
             .detach();
-            cx.open_window(
+            let task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                         None,
@@ -83,7 +83,7 @@ pub(crate) fn run() -> bool {
                     }),
                     ..Default::default()
                 },
-                |_, cx| {
+                move |_, cx| {
                     cx.new(|cx| {
                         Preview(
                             [
@@ -156,9 +156,12 @@ pub(crate) fn run() -> bool {
                         )
                     })
                 },
-            )
-            .expect("open AutoMix preview");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                task.await.expect("open AutoMix preview");
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
     true
 }

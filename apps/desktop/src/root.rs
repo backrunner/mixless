@@ -23,10 +23,10 @@ impl Render for UiState {
         if window.focused(cx).is_none()
             || (!self.show_import_modal && self.url_focus.is_focused(window))
         {
-            self.keyboard_focus.focus(window);
+            self.keyboard_focus.focus(window, cx);
         }
         if self.package.export_open && !self.package.focus.contains_focused(window, cx) {
-            self.package.focus.focus(window);
+            self.package.focus.focus(window, cx);
         }
         if self.needs_continuous_repaint() {
             window.request_animation_frame();
@@ -169,14 +169,14 @@ impl Render for UiState {
                         match ev.keystroke.key.as_str() {
                             "escape" => {
                                 s.package.export_open = false;
-                                s.keyboard_focus.focus(window);
+                                s.keyboard_focus.focus(window, cx);
                                 cx.notify();
                             }
                             "tab" => {
                                 if ev.keystroke.modifiers.shift {
-                                    window.focus_prev();
+                                    window.focus_prev(cx);
                                 } else {
-                                    window.focus_next();
+                                    window.focus_next(cx);
                                 }
                             }
                             _ => {}

@@ -58,11 +58,12 @@ fn deck_navigation_uses_native_hit_targets_and_keeps_playback_state(cx: &mut Tes
         let before = core.engine.snapshot().decks[0].frame;
         for delta in [delta, point(-delta.x, -delta.y)] {
             cx.simulate_mouse_move(position, None, Default::default());
-            cx.simulate_event(gpui::ScrollWheelEvent {
+            cx.simulate_event(gpui::ScrollEvent {
                 position,
                 delta: gpui::ScrollDelta::Pixels(delta),
                 modifiers: Default::default(),
                 touch_phase: gpui::TouchPhase::Moved,
+                source: Default::default(),
             });
             cx.run_until_parked();
             core.engine.render_offline(256);

@@ -13,16 +13,23 @@ pub(crate) fn ellipsized_text(text: impl Into<SharedString>) -> impl IntoElement
             }
             let style = window.text_style();
             let font_size = style.font_size.to_pixels(window.rem_size());
-            let mut runs = vec![style.to_run(text.len())];
-            let display = cx
+            let runs = [style.to_run(text.len())];
+            let (display, runs) = cx
                 .text_system()
                 .line_wrapper(style.font(), font_size)
-                .truncate_line(text, bounds.size.width, "…", &mut runs);
+                .truncate_line(text, bounds.size.width, "…", &runs, gpui::TruncateFrom::End);
             let line = window
                 .text_system()
                 .shape_line(display, font_size, &runs, None);
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let _ = line.paint(bounds.origin, bounds.size.height, window, cx);
+                let _ = line.paint(
+                    bounds.origin,
+                    bounds.size.height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             });
         },
     )

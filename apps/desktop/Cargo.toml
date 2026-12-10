@@ -23,6 +23,7 @@ mixless-acquire = { path = "../../crates/mixless-acquire" }
 mixless-acquire-yt = { path = "../../crates/mixless-acquire-yt" }
 mixless-controllers = { workspace = true }
 gpui = { workspace = true }
+gpui_platform = { workspace = true }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rfd = { workspace = true }
 dirs = { workspace = true }
@@ -42,4 +43,5 @@ async-channel = "2"
 rusqlite = { workspace = true }
 mixless-midi = { workspace = true }
 gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
 wat = "1"

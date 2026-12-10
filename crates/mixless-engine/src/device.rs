@@ -586,20 +586,17 @@ fn build_stream(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     mut render: impl FnMut(&mut [f32], usize, std::time::Instant) + Send + 'static,
-    on_error: impl FnMut(cpal::StreamError) + Send + 'static,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream, DeviceError> {
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate;
     match format {
         cpal::SampleFormat::F32 => device.build_output_stream(
-            config,
+            *config,
             move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 let timestamp = info.timestamp();
                 let playback = std::time::Instant::now()
-                    + timestamp
-                        .playback
-                        .duration_since(&timestamp.callback)
-                        .unwrap_or_default();
+                    + timestamp.playback.duration_since(timestamp.callback);
                 render(data, channels, playback)
             },
             on_error,
@@ -608,14 +605,11 @@ fn build_stream(
         cpal::SampleFormat::I16 => {
             let mut scratch = vec![0.0; 2048 * channels];
             device.build_output_stream(
-                config,
+                *config,
                 move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
                     let timestamp = info.timestamp();
                     let playback = std::time::Instant::now()
-                        + timestamp
-                            .playback
-                            .duration_since(&timestamp.callback)
-                            .unwrap_or_default();
+                        + timestamp.playback.duration_since(timestamp.callback);
                     for (index, chunk) in data.chunks_mut(scratch.len()).enumerate() {
                         let offset = std::time::Duration::from_secs_f64(
                             (index * scratch.len() / channels) as f64 / sample_rate as f64,

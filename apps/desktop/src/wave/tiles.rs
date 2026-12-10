@@ -198,7 +198,7 @@ pub(super) fn paint(
                     size: size(length, bounds.size.height),
                 }
             };
-            let _ = window.paint_image(image_bounds, px(0.).into(), image, 0, false);
+            let _ = window.paint_image(image_bounds, image_bounds, px(0.).into(), image, 0, false);
         }
     });
 }

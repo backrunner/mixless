@@ -1159,7 +1159,7 @@ fn info(label: &str, value: String) -> gpui::Div {
 impl Render for Preferences {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.focused(cx).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         if self.window_observers.is_empty() {
             self.window_observers
@@ -1435,7 +1435,11 @@ pub fn open(core: Arc<AppCore>, cx: &mut App) {
         window_min_size: Some(size(px(720.), px(540.))),
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |_, cx| cx.new(|cx| Preferences::new(core, cx))) {
-        tracing::error!("open preferences: {error}");
-    }
+    let task = cx.open_window(options, |_, cx| cx.new(|cx| Preferences::new(core, cx)));
+    cx.spawn(async move |_| {
+        if let Err(error) = task.await {
+            tracing::error!("open preferences: {error}");
+        }
+    })
+    .detach();
 }

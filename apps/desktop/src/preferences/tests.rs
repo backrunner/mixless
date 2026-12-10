@@ -743,11 +743,12 @@ fn device_menu_prioritizes_midi_and_does_not_scroll_page_beneath(cx: &mut TestAp
     let page = cx.debug_bounds("mapping-list").unwrap();
     let menu = cx.debug_bounds("preference-options").unwrap();
     cx.simulate_mouse_move(menu.center(), None, Default::default());
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position: menu.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),
         modifiers: Default::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
     });
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("mapping-list").unwrap(), page);
@@ -819,11 +820,12 @@ fn controller_choices_use_canonical_names_natural_order_and_stable_ids(cx: &mut 
 
 fn scroll(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, delta: f32) {
     cx.simulate_mouse_move(position, None, Default::default());
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position,
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
         modifiers: Default::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
     });
     cx.run_until_parked();
 }
@@ -1272,6 +1274,12 @@ fn mapping_workspace_and_options_keep_detail_out_of_the_primary_flow(cx: &mut Te
     });
     cx.simulate_keystrokes("escape");
     click(cx, "tab-Audio I/O");
+    let content = cx.debug_bounds("settings-content").unwrap();
+    scroll(
+        cx,
+        gpui::point(content.right() - px(3.), content.center().y),
+        -5000.,
+    );
     click(cx, "audio-details");
     view.read_with(cx, |s, _| assert!(s.audio_details_open));
     click(cx, "audio-details");

@@ -528,7 +528,7 @@ impl UiState {
                     rows
                 },
             )
-            .track_scroll(self.track_scroll.clone())
+            .track_scroll(&self.track_scroll)
             .on_drop(move |drag: &TrackDrag, _, cx| {
                 // Rows consume their own drops; unused space below the rows
                 // appends to the list without requiring a tiny final target.

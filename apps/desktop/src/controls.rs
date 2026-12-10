@@ -135,10 +135,10 @@ fn arc(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32, width: f32) -> Pa
 
 // Reuse tessellated knob arcs while the decks animate. Only moving a knob
 // or resizing its bounds needs new geometry; paint color remains independent.
-fn knob_arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<gpui::Path<Pixels>> {
+fn knob_arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<gpui::Path> {
     type Key = [u32; 5];
     thread_local! {
-        static PATHS: std::cell::RefCell<(std::collections::HashMap<Key, gpui::Path<Pixels>>, std::collections::VecDeque<Key>)> = Default::default();
+        static PATHS: std::cell::RefCell<(std::collections::HashMap<Key, gpui::Path>, std::collections::VecDeque<Key>)> = Default::default();
     }
     let key = [cx, cy, r, from, to].map(f32::to_bits);
     PATHS.with(|paths| {

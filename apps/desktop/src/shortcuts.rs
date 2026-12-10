@@ -146,7 +146,7 @@ impl UiState {
                 self.package.menu = None;
                 self.playlist_menu = None;
                 self.confirm_remove_playlist = None;
-                self.keyboard_focus.focus(window);
+                self.keyboard_focus.focus(window, cx);
             }
             Shortcut::SwitchDeck => {
                 self.focus = if self.focus == DeckId::A {
@@ -209,8 +209,9 @@ mod tests {
 
     fn event(key: &str) -> KeyDownEvent {
         KeyDownEvent {
-            keystroke: Keystroke::parse(key).unwrap(),
+            keystroke: Keystroke::parse_with_os(key, gpui::OperatingSystem::Mac).unwrap(),
             is_held: false,
+            prefer_character_input: false,
         }
     }
 

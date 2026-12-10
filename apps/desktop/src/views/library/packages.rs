@@ -152,7 +152,7 @@ impl UiState {
                 .bg(gpui::rgba(0x000000b8))
                 .on_click(cx.listener(|s, _, window, cx| {
                     s.package.export_open = false;
-                    s.keyboard_focus.focus(window);
+                    s.keyboard_focus.focus(window, cx);
                     cx.notify();
                 }))
                 .child(panel)

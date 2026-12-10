@@ -233,7 +233,14 @@ fn paint_jog(window: &mut Window, bounds: Bounds<Pixels>, spec: &JogSpec) {
             origin: point(px(cx - hub), px(cy - hub)),
             size: gpui::size(px(hub * 2.), px(hub * 2.)),
         };
-        let _ = window.paint_image(image_bounds, px(hub).into(), image.clone(), 0, false);
+        let _ = window.paint_image(
+            image_bounds,
+            image_bounds,
+            px(hub).into(),
+            image.clone(),
+            0,
+            false,
+        );
     } else {
         disc(
             window,

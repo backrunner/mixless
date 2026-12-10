@@ -109,7 +109,7 @@ pub fn backup(path: &Path, destination: &Path) -> Result<Option<Snapshot>, Libra
     let source = std::fs::canonicalize(path)?;
     let connection = read(path)?;
     let revision = data_version(&connection)?;
-    connection.backup(MAIN_DB, destination, None)?;
+    connection.backup(MAIN_DB, destination, None::<fn(rusqlite::backup::Progress)>)?;
     Ok(Some(Snapshot {
         connection,
         revision,

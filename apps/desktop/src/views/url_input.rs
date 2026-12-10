@@ -41,7 +41,7 @@ impl UiState {
                 MouseButton::Left,
                 cx.listener(move |s, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    s.url_focus.focus(window);
+                    s.url_focus.focus(window, cx);
                     let index = hit_layout
                         .borrow()
                         .as_ref()
@@ -111,7 +111,14 @@ impl UiState {
                                     theme::with_alpha(theme::ACCENT, 0.3),
                                 );
                             }
-                            let _ = line.paint(origin, px(16.), window, cx);
+                            let _ = line.paint(
+                                origin,
+                                px(16.),
+                                gpui::TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                             if focused {
                                 crate::controls::quad_fill(
                                     window,

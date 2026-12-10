@@ -35,7 +35,7 @@ impl UiState {
             self.order_button_mode()
         };
         self.order_menu.highlighted = MODES.iter().position(|m| *m == selected).unwrap_or(0);
-        self.keyboard_focus.focus(window);
+        self.keyboard_focus.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
     }

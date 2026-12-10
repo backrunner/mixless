@@ -131,7 +131,7 @@ impl Preferences {
             })
             .on_click(cx.listener(move |s, _, window, cx| {
                 if enabled {
-                    s.toggle_selector(selector, window);
+                    s.toggle_selector(selector, window, cx);
                     cx.notify();
                 }
             }))
@@ -201,7 +201,12 @@ impl Preferences {
         }
     }
 
-    pub(super) fn toggle_selector(&mut self, selector: Selector, window: &mut Window) {
+    pub(super) fn toggle_selector(
+        &mut self,
+        selector: Selector,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if self.selector == Some(selector) {
             self.selector = None;
             return;
@@ -225,7 +230,7 @@ impl Preferences {
         self.select_ui
             .scroll
             .scroll_to_item(self.select_ui.highlighted);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
     }
 
     pub(super) fn select_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
@@ -359,7 +364,7 @@ impl Preferences {
                 .shadow_md()
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .id("preference-option-list")
@@ -451,7 +456,7 @@ impl Preferences {
                         .find(|(_, anchor)| anchor.visible.contains(&ev.position))
                         .map(|(k, _)| *k);
                     if let Some(next) = hit {
-                        s.toggle_selector(next, window);
+                        s.toggle_selector(next, window, cx);
                     } else {
                         s.selector = None;
                     }
@@ -467,7 +472,7 @@ impl Preferences {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|s, _, _, cx| {
+            .on_scroll(cx.listener(|s, _, _, cx| {
                 s.selector = None;
                 cx.stop_propagation();
                 cx.notify();

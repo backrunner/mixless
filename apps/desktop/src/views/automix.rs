@@ -205,7 +205,7 @@ impl UiState {
                 .gap(px(6.))
                 .min_w_0()
                 .max_w(px(if compact { 190. } else { 280. }))
-                .flex_shrink()
+                .flex_shrink_1()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(10.))

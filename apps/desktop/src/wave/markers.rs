@@ -76,7 +76,7 @@ pub(super) fn flags(
         len += 1;
     }
     ordered[..len].sort_by(|a, b| a.0.total_cmp(&b.0));
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         for &(p, index) in &ordered[..len] {
             if !(0.0..=span).contains(&p) {
                 continue;

@@ -287,7 +287,7 @@ impl UiState {
                             s.brand_menu.open = false;
                             s.audio.open = false;
                             s.package.menu = Some(ev.position);
-                            s.keyboard_focus.focus(window);
+                            s.keyboard_focus.focus(window, cx);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -381,7 +381,7 @@ fn group_header(
         .hover(|s| s.bg(theme::PANEL_RAISED).text_color(theme::TEXT))
         .track_focus(&focus)
         .on_click(move |_, window, cx| {
-            focus.focus(window);
+            focus.focus(window, cx);
             cx.stop_propagation();
             state.update(cx, |s, cx| s.toggle_source_group(group, cx));
         })

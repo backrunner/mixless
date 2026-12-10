@@ -30,7 +30,7 @@ impl UiState {
             target: self.deck_unload_target(deck),
             position,
         });
-        self.keyboard_focus.focus(window);
+        self.keyboard_focus.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
     }

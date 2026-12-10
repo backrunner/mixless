@@ -58,7 +58,9 @@ pub enum LibraryError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("audio metadata: {0}")]
-    Metadata(#[from] lofty::error::LoftyError),
+    MetadataParse(#[from] lofty::error::FileParseError),
+    #[error("audio metadata: {0}")]
+    MetadataEncode(#[from] lofty::error::FileEncodingError),
     #[error("sql: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("not found")]

@@ -11,12 +11,12 @@ impl UiState {
     ) {
         let selection = &mut self.url_selection;
         match ks.key.as_str() {
-            "escape" | "tab" => self.keyboard_focus.focus(window),
+            "escape" | "tab" => self.keyboard_focus.focus(window, cx),
             "enter" => {
                 if !self.url.trim().is_empty() {
                     self.import_spotify(self.url.trim().to_string());
                 }
-                self.keyboard_focus.focus(window);
+                self.keyboard_focus.focus(window, cx);
             }
             "left" | "right" | "home" | "end" => {
                 let right = matches!(ks.key.as_str(), "right" | "end");
