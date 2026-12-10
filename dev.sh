@@ -47,7 +47,18 @@ command -v cargo >/dev/null 2>&1 || fail "找不到 Cargo，请先通过 https:/
 command -v rustc >/dev/null 2>&1 || fail "找不到 rustc，请安装或更新 Rust 工具链。"
 
 has_metal() {
-    [ -d "$1" ] && DEVELOPER_DIR="$1" /usr/bin/xcrun --find metal >/dev/null 2>&1
+    [ -d "$1" ] || return 1
+    if DEVELOPER_DIR="$1" /usr/bin/xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+        return 0
+    fi
+    # An Xcode or MetalToolchain update can leave a stale xcrun_db entry that
+    # points `xcrun -sdk macosx metal` at the empty shim while the toolchain is installed.
+    if DEVELOPER_DIR="$1" /usr/bin/xcrun --find metal >/dev/null 2>&1; then
+        /usr/bin/xcrun -k >/dev/null 2>&1 || true
+        DEVELOPER_DIR="$1" /usr/bin/xcrun -sdk macosx metal --version >/dev/null 2>&1
+        return $?
+    fi
+    return 1
 }
 
 if [ -n "${DEVELOPER_DIR:-}" ]; then
