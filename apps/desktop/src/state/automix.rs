@@ -403,22 +403,6 @@ impl UiState {
                 self.automix_rx = Some(rx);
             }
         }
-        // The channel reports worker lifecycle, not playback identity. Read
-        // the committed plan belonging to this exact engine snapshot.
-        let current = self
-            .snapshot
-            .automix_on
-            .then(|| self.core.engine.automix_plan(self.snapshot.automix_plan_id))
-            .flatten();
-        if self
-            .automix_plan
-            .as_ref()
-            .map(|(d, p)| (*d, Arc::as_ptr(p)))
-            != current.as_ref().map(|(d, p)| (*d, Arc::as_ptr(p)))
-        {
-            self.automix_plan = current;
-            changed = true;
-        }
         if self.automix_waiting {
             if let Some(error) =
                 crate::analysis::preparation_error(&self.core, &self.automix_tracks)
@@ -447,6 +431,27 @@ impl UiState {
             changed = true;
         }
         changed
+    }
+
+    pub(super) fn sync_automix_plan(&mut self) -> bool {
+        // The channel reports worker lifecycle, not playback identity. Read
+        // the committed plan belonging to this exact engine snapshot.
+        let current = self
+            .snapshot
+            .automix_on
+            .then(|| self.core.engine.automix_plan(self.snapshot.automix_plan_id))
+            .flatten();
+        if self
+            .automix_plan
+            .as_ref()
+            .map(|(d, p)| (*d, Arc::as_ptr(p)))
+            != current.as_ref().map(|(d, p)| (*d, Arc::as_ptr(p)))
+        {
+            self.automix_plan = current;
+            true
+        } else {
+            false
+        }
     }
 
     fn update_preparation_progress(&mut self) -> bool {

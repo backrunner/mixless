@@ -39,7 +39,7 @@ fn technique(strategy: S) -> &'static str {
 
 /// One-line transition summary plus the detail rows behind it.
 #[derive(Clone, PartialEq)]
-struct Transition {
+pub(crate) struct Transition {
     out: DeckId,
     incoming: DeckId,
     name: &'static str,
@@ -178,7 +178,7 @@ impl UiState {
         (self.automix_active && self.deck(deck).track_id == Some(id)).then_some(window)
     }
 
-    fn transition(&self) -> Option<Transition> {
+    pub(crate) fn transition(&self) -> Option<Transition> {
         if !self.automix_active || !self.snapshot.automix_on {
             return None;
         }

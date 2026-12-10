@@ -59,7 +59,7 @@ pub fn jog(spec: JogSpec, cx: &mut Context<UiState>) -> impl IntoElement {
     });
 
     div()
-        .id(ElementId::Name(SharedString::from(format!("jog-{deck:?}"))))
+        .id(("jog", deck.index()))
         .debug_selector(move || format!("jog-{deck:?}"))
         .cursor(gpui::CursorStyle::OpenHand)
         .flex()
@@ -187,12 +187,11 @@ fn paint_jog(window: &mut Window, bounds: Bounds<Pixels>, spec: &JogSpec) {
         theme::with_alpha(color, 0.12).into(),
     );
     if progress > 0. {
-        paint_arc(
+        paint_progress_arc(
             window,
             cx,
             cy,
             r * 0.95,
-            0.,
             progress * 360.,
             2.2,
             theme::with_alpha(color, if spec.playing { 1. } else { 0.65 }),
@@ -320,41 +319,68 @@ fn paint_jog(window: &mut Window, bounds: Bounds<Pixels>, spec: &JogSpec) {
     }
 }
 
-fn paint_ticks(window: &mut Window, cx: f32, cy: f32, r: f32) {
-    // Batch all tick strokes in two paths, instead of one draw per tick.
-    for major in [false, true] {
-        let mut ticks = PathBuilder::stroke(px(if major { 1.2 } else { 0.8 }));
-        for i in 0..60 {
-            if (i % 5 == 0) != major {
-                continue;
+fn cached_ticks(cx: f32, cy: f32, r: f32) -> Option<[gpui::Path; 2]> {
+    type Key = [u32; 3];
+    thread_local! {
+        static TICKS: std::cell::RefCell<(
+            std::collections::HashMap<Key, [gpui::Path; 2]>,
+            std::collections::VecDeque<Key>,
+        )> = Default::default();
+    }
+    let key = [cx, cy, r].map(f32::to_bits);
+    TICKS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(paths) = cache.0.get(&key) {
+            return Some(paths.clone());
+        }
+        let mut built = Vec::with_capacity(2);
+        for major in [false, true] {
+            let mut ticks = PathBuilder::stroke(px(if major { 1.2 } else { 0.8 }));
+            for i in 0..60 {
+                if (i % 5 == 0) != major {
+                    continue;
+                }
+                let a = (i as f32 * 6.).to_radians();
+                let inner = if major { 0.825 } else { 0.85 };
+                ticks.move_to(point(
+                    px(cx + r * inner * a.sin()),
+                    px(cy - r * inner * a.cos()),
+                ));
+                ticks.line_to(point(
+                    px(cx + r * 0.88 * a.sin()),
+                    px(cy - r * 0.88 * a.cos()),
+                ));
             }
-            let a = (i as f32 * 6.).to_radians();
-            let inner = if major { 0.825 } else { 0.85 };
-            ticks.move_to(point(
-                px(cx + r * inner * a.sin()),
-                px(cy - r * inner * a.cos()),
-            ));
-            ticks.line_to(point(
-                px(cx + r * 0.88 * a.sin()),
-                px(cy - r * 0.88 * a.cos()),
-            ));
+            built.push(ticks.build().ok()?);
         }
-        if let Ok(path) = ticks.build() {
-            window.paint_path(path, if major { rgb(0x858e9b) } else { rgb(0x4b5461) });
+        let pair: [gpui::Path; 2] = built.try_into().ok()?;
+        if cache.0.len() >= 16 {
+            if let Some(old) = cache.1.pop_front() {
+                cache.0.remove(&old);
+            }
         }
+        cache.1.push_back(key);
+        cache.0.insert(key, pair.clone());
+        Some(pair)
+    })
+}
+
+fn paint_ticks(window: &mut Window, cx: f32, cy: f32, r: f32) {
+    // Batch and cache the static 60-tick rings so playback only replays paths.
+    if let Some([minor, major]) = cached_ticks(cx, cy, r) {
+        window.paint_path(minor, rgb(0x4b5461));
+        window.paint_path(major, rgb(0x858e9b));
     }
 }
 
-fn paint_arc(
-    window: &mut Window,
+fn build_arc_path(
     cx: f32,
     cy: f32,
     r: f32,
     start: f32,
     end: f32,
     width: f32,
-    color: gpui::Hsla,
-) {
+) -> Option<gpui::Path> {
     // Tighter curvature than the shared knob helper: the larger progress ring
     // must look circular even when a maximized window makes the platter large.
     let steps = ((end - start).abs() / 3.).ceil().max(1.) as usize;
@@ -368,7 +394,63 @@ fn paint_arc(
             path.line_to(p);
         }
     }
-    if let Ok(path) = path.build() {
+    path.build().ok()
+}
+
+fn paint_progress_arc(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    end: f32,
+    width: f32,
+    color: gpui::Hsla,
+) {
+    // Quantize the outer track progress ring to 0.25° (~0.4 px on a 200 px
+    // platter) so consecutive 120 Hz frames reuse the cached arc path.
+    type Key = [u32; 5];
+    thread_local! {
+        static ARCS: std::cell::RefCell<(
+            std::collections::HashMap<Key, gpui::Path>,
+            std::collections::VecDeque<Key>,
+        )> = Default::default();
+    }
+    let end_q = (end * 4.0).round() * 0.25;
+    if end_q <= 0.0 {
+        return;
+    }
+    let key = [cx, cy, r, end_q, width].map(f32::to_bits);
+    let path = ARCS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(path) = cache.0.get(&key) {
+            return Some(path.clone());
+        }
+        let path = build_arc_path(cx, cy, r, 0., end_q, width)?;
+        if cache.0.len() >= 256 {
+            if let Some(old) = cache.1.pop_front() {
+                cache.0.remove(&old);
+            }
+        }
+        cache.1.push_back(key);
+        cache.0.insert(key, path.clone());
+        Some(path)
+    });
+    if let Some(path) = path {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_arc(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start: f32,
+    end: f32,
+    width: f32,
+    color: gpui::Hsla,
+) {
+    if let Some(path) = build_arc_path(cx, cy, r, start, end, width) {
         window.paint_path(path, color);
     }
 }

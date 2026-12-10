@@ -15,6 +15,51 @@ pub struct Preview {
     cues: Vec<Cue>,
     duration: f32,
     sample_rate: u32,
+    image: Mutex<Option<((u32, u32), Arc<gpui::RenderImage>)>>,
+}
+
+impl Preview {
+    fn render_image(&self, width: f32, height: f32, scale: f32) -> Option<Arc<gpui::RenderImage>> {
+        let w = (width * scale).round().clamp(1., 4096.) as u32;
+        let h = (height * scale).round().clamp(1., 256.) as u32;
+        let mut slot = self.image.lock().unwrap();
+        if let Some(((cw, ch), img)) = slot.as_ref()
+            && *cw == w
+            && *ch == h
+        {
+            return Some(img.clone());
+        }
+        let bg = theme::PANEL_INSET;
+        let background = [
+            (bg.b * 255.) as u8,
+            (bg.g * 255.) as u8,
+            (bg.r * 255.) as u8,
+            255,
+        ];
+        let mut pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(background));
+        let center = h as f32 * 0.5;
+        let half = (height * 0.5 - 4.).max(1.) * scale;
+        let columns = self.wave.len() as f64;
+        let cpp = (columns / w as f64) as f32;
+        for x in 0..w {
+            let column = sampling::sample(&self.wave, (x as f64 + 0.5) / w as f64 * columns, cpp);
+            let top = center - column.pos * half;
+            let bottom = center + column.neg * half;
+            for y in top.floor().max(0.) as u32..bottom.ceil().min(h as f32) as u32 {
+                let coverage = ((y as f32 + 1.).min(bottom) - (y as f32).max(top)).clamp(0., 1.);
+                let color = [column.color.b, column.color.g, column.color.r];
+                let mut p = background;
+                for c in 0..3 {
+                    p[c] = (background[c] as f32 * (1. - coverage) + color[c] * 255. * coverage)
+                        .round() as u8;
+                }
+                pixels.put_pixel(x, y, image::Rgba(p));
+            }
+        }
+        let image = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        *slot = Some(((w, h), image.clone()));
+        Some(image)
+    }
 }
 #[derive(Clone)]
 struct Key {
@@ -105,6 +150,7 @@ impl PreviewStore {
                             duration: wave.duration_sec,
                             sample_rate,
                             cues,
+                            image: Mutex::new(None),
                         }))
                     })();
                     if replies.send((key, result)).is_err() {
@@ -207,18 +253,10 @@ fn render(
                     return;
                 }
                 let width = pf(bounds.size.width);
-                let frames = p.wave.len() as f64;
-                raster::paint_sampled(
-                    window,
-                    bounds,
-                    false,
-                    frames,
-                    0.,
-                    frames,
-                    frames / width as f64,
-                    0.,
-                    |x, cpp| sampling::sample(&p.wave, x, cpp),
-                );
+                let height = pf(bounds.size.height);
+                if let Some(image) = p.render_image(width, height, window.scale_factor()) {
+                    let _ = window.paint_image(bounds, bounds, px(0.).into(), image, 0, false);
+                }
                 markers::flags(
                     window,
                     bounds,

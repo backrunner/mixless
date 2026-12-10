@@ -26,8 +26,9 @@ impl UiState {
                 (DeckId::A, true) | (DeckId::B, false) => "▶",
                 (DeckId::A, false) | (DeckId::B, true) => "◀",
             };
+            let dir_idx = if dir > 0 { 1usize } else { 0usize };
             let el = gpui::div()
-                .id(SharedString::from(format!("fx-{dir}-{:?}-{slot}", deck)))
+                .id(("fx-arrow", (deck.index() * 8 + slot) * 2 + dir_idx))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -49,7 +50,7 @@ impl UiState {
         let kind_btn = {
             let state = cx.entity();
             let el = gpui::div()
-                .id(SharedString::from(format!("fx-kind-{:?}-{slot}", deck)))
+                .id(("fx-kind", deck.index() * 8 + slot))
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -90,7 +91,7 @@ impl UiState {
                 cx.notify();
             });
             gpui::div()
-                .id(SharedString::from(format!("fx-hold-{:?}-{slot}", deck)))
+                .id(("fx-hold", deck.index() * 8 + slot))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -248,6 +249,7 @@ impl UiState {
             .id("fxbar")
             .flex()
             .flex_none()
+            .w_full()
             .items_center()
             .h(px(68.))
             .gap_2()
@@ -275,7 +277,7 @@ impl UiState {
 
 fn div_fx_edit(deck: DeckId, slot: usize, cx: &mut gpui::Context<UiState>) -> gpui::AnyElement {
     gpui::div()
-        .id(SharedString::from(format!("fx-edit-{deck:?}-{slot}")))
+        .id(("fx-edit", deck.index() * 8 + slot))
         .text_size(px(9.))
         .text_color(theme::MUTED)
         .cursor_pointer()

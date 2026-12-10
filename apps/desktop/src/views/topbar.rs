@@ -59,8 +59,22 @@ fn led_chip(label: &str, on: bool, color: Rgba) -> gpui::Div {
         )
 }
 
+fn topbar_gap(width: f32) -> f32 {
+    if width < 1280. {
+        2.
+    } else if width < 1400. {
+        6.
+    } else {
+        8.
+    }
+}
+
 impl UiState {
-    pub fn render_topbar(&self, width: f32, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_topbar_main(
+        &self,
+        width: f32,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
         // Keep the free titlebar area draggable and the AutoMix controls together.
         let drag_space = || {
             gpui::div()
@@ -185,27 +199,13 @@ impl UiState {
             })
         };
 
-        let master = self.render_master_controls(cx);
-
         gpui::div()
-            .id("topbar")
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .items_center()
-            .gap(px(if width < 1280. {
-                2.
-            } else if width < 1400. {
-                6.
-            } else {
-                8.
-            }))
-            .h(px(44.))
-            .pl(px(90.))
-            .pr(px(12.))
-            .rounded(px(8.))
-            .bg(theme::PANEL)
-            .border_1()
-            .border_color(theme::LINE)
+            .gap(px(topbar_gap(width)))
             .child(
                 gpui::div()
                     .flex()
@@ -314,8 +314,47 @@ impl UiState {
             .child(fx_btn)
             .child(divider())
             .child(self.render_record_button(cx))
+            .into_any_element()
+    }
+
+    fn topbar_shell(
+        &self,
+        width: f32,
+        main: gpui::AnyElement,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
+        let master = self.render_master_controls(cx);
+        gpui::div()
+            .id("topbar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(topbar_gap(width)))
+            .h(px(44.))
+            .pl(px(90.))
+            .pr(px(12.))
+            .rounded(px(8.))
+            .bg(theme::PANEL)
+            .border_1()
+            .border_color(theme::LINE)
+            .child(main)
             .child(self.render_master_meter(cx))
             .child(master)
             .into_any_element()
+    }
+
+    pub fn render_topbar(&self, width: f32, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
+        let main = self.render_topbar_main(width, cx);
+        self.topbar_shell(width, main, cx)
+    }
+
+    pub(crate) fn render_topbar_cached(
+        &mut self,
+        width: f32,
+        scale: f32,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::AnyElement {
+        let main = self.render_topbar_main_cached(width, scale, cx);
+        self.topbar_shell(width, main, cx)
     }
 }

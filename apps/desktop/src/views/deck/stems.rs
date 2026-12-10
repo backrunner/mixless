@@ -3,7 +3,7 @@ use crate::{
     state::{KnobCtl, UiState},
     theme,
 };
-use gpui::{MouseButton, SharedString, prelude::*, px};
+use gpui::{MouseButton, prelude::*, px};
 use mixless_protocol::{Command, DeckId, DeckSnapshot, StemKind};
 
 impl UiState {
@@ -32,7 +32,7 @@ impl UiState {
             let value = d.stem_gain[stem.index()];
             let state = cx.entity();
             let toggle = gpui::div()
-                .id(SharedString::from(format!("stem-{deck:?}-{stem:?}")))
+                .id(("stem", deck.index() * 4 + stem.index()))
                 .debug_selector(move || format!("stem-toggle-{deck:?}-{stem:?}"))
                 .w_full()
                 .text_size(px(8.))

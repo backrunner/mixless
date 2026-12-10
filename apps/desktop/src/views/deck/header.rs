@@ -1,6 +1,6 @@
 //! Track identity, remaining time, sounding BPM and key.
 
-use gpui::{IntoElement, SharedString, prelude::*, px};
+use gpui::{IntoElement, prelude::*, px};
 use mixless_protocol::{DeckId, DeckSnapshot};
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 use super::deck_label;
 
 impl UiState {
-    pub(super) fn render_deck_header(
+    pub(crate) fn render_deck_header(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
@@ -20,9 +20,7 @@ impl UiState {
     ) -> gpui::AnyElement {
         let dc = theme::deck_color(deck);
         let loading = self.deck_loading[deck.index()].as_ref();
-        let track = d
-            .track_id
-            .and_then(|id| self.tracks.iter().find(|t| t.id == id));
+        let track = self.deck_track(deck);
         let key = track
             .and_then(|t| t.camelot.as_deref().or(t.key.as_deref()))
             .map(|key| sounding_key(key, d));
@@ -45,7 +43,7 @@ impl UiState {
 
         let focus_btn = {
             let el = gpui::div()
-                .id(SharedString::from(format!("deck-tag-{:?}", deck)))
+                .id(("deck-tag", deck.index()))
                 .flex_none()
                 .size(px(26.))
                 .rounded(px(6.))
@@ -132,6 +130,7 @@ impl UiState {
         }
 
         gpui::div()
+            .size_full()
             .flex()
             .items_center()
             .gap_2()

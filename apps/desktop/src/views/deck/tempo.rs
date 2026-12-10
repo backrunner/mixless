@@ -1,6 +1,6 @@
 //! Sync, key lock, pitch offset and the tempo fader.
 
-use gpui::{IntoElement, SharedString, prelude::*, px};
+use gpui::{IntoElement, prelude::*, px};
 use mixless_protocol::{DeckId, DeckSnapshot};
 
 use crate::{state::UiState, theme};
@@ -11,7 +11,7 @@ use crate::{
 };
 
 impl UiState {
-    pub(super) fn render_deck_tempo(
+    pub(crate) fn render_deck_tempo(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
@@ -21,7 +21,7 @@ impl UiState {
         let flip = deck == DeckId::B;
         let sync_btn = {
             let el = gpui::div()
-                .id(SharedString::from(format!("sync-{:?}", deck)))
+                .id(("sync", deck.index()))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -72,7 +72,7 @@ impl UiState {
         };
 
         let shift_btn = gpui::div()
-            .id(SharedString::from(format!("shift-{deck:?}")))
+            .id(("shift", deck.index()))
             .flex()
             .items_center()
             .justify_center()
@@ -114,7 +114,7 @@ impl UiState {
             .child({
                 let keylock = d.keylock;
                 gpui::div()
-                    .id(SharedString::from(format!("keylock-{deck:?}")))
+                    .id(("keylock", deck.index()))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -219,6 +219,7 @@ impl UiState {
                 .min_h_0(),
             );
         gpui::div()
+            .size_full()
             .flex()
             .flex_none()
             .min_h_0()

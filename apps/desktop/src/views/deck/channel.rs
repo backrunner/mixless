@@ -11,7 +11,7 @@ use crate::{
 };
 
 impl UiState {
-    pub(super) fn render_deck_channel(
+    pub(crate) fn render_deck_channel(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
@@ -20,6 +20,7 @@ impl UiState {
     ) -> gpui::AnyElement {
         let diameter = if compact_height { 24.0 } else { 28.0 };
         gpui::div()
+            .size_full()
             .flex()
             .flex_none()
             .flex_col()

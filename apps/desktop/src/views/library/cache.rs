@@ -20,7 +20,16 @@ impl UiState {
         {
             return queue.as_ref().clone();
         }
-        let mut counts = std::collections::HashMap::new();
+        if self.playlist_sel.is_none() {
+            return tracks
+                .iter()
+                .map(|t| crate::automix::QueueEntry {
+                    track: t.id,
+                    occurrence: 0,
+                })
+                .collect();
+        }
+        let mut counts = std::collections::HashMap::with_capacity(tracks.len());
         tracks
             .iter()
             .map(|t| {
@@ -69,6 +78,9 @@ impl UiState {
         }
     }
     pub(crate) fn library_render_key(&self, viewport_width: f32, scale: f32) -> LibraryKey {
+        // Overview markers only invalidate the cached table after moving a
+        // logical pixel across the actual waveform column width (not full viewport).
+        let preview_span = (viewport_width - 880.).max(280.);
         (
             // BEST can replace the displayed order without changing the source
             // playlist, including while both decks are paused.
@@ -78,10 +90,8 @@ impl UiState {
             (self.track_sel, self.track_sel_entry),
             self.focus,
             self.snapshot.decks.each_ref().map(|d| d.track_id),
-            // Overview markers only invalidate the cached table after moving a
-            // pixel. Deck waveforms still animate at display refresh rate.
             crate::wave::preview::positions(&self.snapshot.decks, self.presentation_frames)
-                .map(|p| p.map(|p| (p * viewport_width.max(1.)).round() as u32)),
+                .map(|p| p.map(|p| (p * preview_span).round() as u32)),
             (
                 self.analysis_revision,
                 self.mix_preview_visible(),

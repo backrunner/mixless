@@ -10,7 +10,7 @@ mod tempo;
 mod time;
 mod wave;
 
-use gpui::{IntoElement, MouseButton, SharedString, prelude::*, px};
+use gpui::{IntoElement, MouseButton, prelude::*, px};
 use mixless_protocol::DeckId;
 
 pub use menu::DeckMenu;
@@ -22,14 +22,6 @@ use crate::{
     views::library::TrackDrag,
 };
 
-fn fmt_time(frames: u64, sr: u32) -> String {
-    if sr == 0 {
-        return "0:00".into();
-    }
-    let sec = frames / sr as u64;
-    format!("{}:{:02}", sec / 60, sec % 60)
-}
-
 pub fn deck_label(deck: DeckId) -> &'static str {
     match deck {
         DeckId::A => "A",
@@ -38,12 +30,15 @@ pub fn deck_label(deck: DeckId) -> &'static str {
 }
 
 impl UiState {
-    pub fn render_deck(
-        &self,
+    pub(crate) fn render_deck_cached(
+        &mut self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
         min_width: f32,
         compact_height: bool,
+        viewport_width: f32,
+        viewport_height: f32,
+        scale: f32,
     ) -> gpui::AnyElement {
         let d = self.deck(deck).clone();
         let dc = theme::deck_color(deck);
@@ -51,9 +46,17 @@ impl UiState {
         let focused = self.focus == deck;
         let inner_gap = if compact_height { 4.0 } else { 8.0 };
         let panel_padding = if compact_height { 8.0 } else { 12.0 };
-        let header = self.render_deck_header(cx, deck, &d);
-        let tempo_stack = self.render_deck_tempo(cx, deck, &d);
-        let channel = self.render_deck_channel(cx, deck, &d, compact_height);
+        let header = self.render_deck_header_cached(deck, viewport_width, scale, cx);
+        let tempo_stack =
+            self.render_deck_tempo_cached(deck, viewport_width, viewport_height, scale, cx);
+        let channel = self.render_deck_channel_cached(
+            deck,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+            cx,
+        );
 
         /* center: the jog fills all remaining deck space ----------------------- */
 
@@ -101,10 +104,11 @@ impl UiState {
             .child(center_col)
             .child(channel);
 
-        let perform = self.render_deck_performance(cx, deck, &d, inner_gap);
+        let perform =
+            self.render_deck_perform_cached(deck, compact_height, viewport_width, scale, cx);
 
         gpui::div()
-            .id(SharedString::from(format!("deck-{:?}", deck)))
+            .id(("deck", deck.index()))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, ev: &gpui::MouseDownEvent, window, cx| {

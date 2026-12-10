@@ -7,23 +7,17 @@ use super::deck_label;
 use crate::{state::UiState, theme};
 
 impl UiState {
-    pub fn render_wave_strip(
+    pub(crate) fn render_wave_info(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
-        height: f32,
     ) -> gpui::AnyElement {
-        let mut d = self.deck(deck).clone();
-        d.frame = self.presentation_frames[deck.index()].round() as u64;
-        let wave = self.wave_cache[deck.index()].clone();
-        let track = d
-            .track_id
-            .and_then(|id| self.tracks.iter().find(|t| t.id == id));
+        let d = self.deck(deck);
+        let track = self.deck_track(deck);
         let key = track
             .and_then(|t| t.camelot.as_deref().or(t.key.as_deref()))
-            .map(|key| super::header::sounding_key(key, &d))
+            .map(|key| super::header::sounding_key(key, d))
             .unwrap_or_default();
-        let device_sr = self.snapshot.sample_rate;
         let dc = theme::deck_color(deck);
         let loaded = d.frames > 0;
         let initial = (d.title.as_deref().unwrap_or("♪"))
@@ -33,7 +27,8 @@ impl UiState {
             .map(|c| c.to_uppercase().next().unwrap_or('♪'))
             .unwrap_or('♪');
 
-        let info = gpui::div()
+        gpui::div()
+            .size_full()
             .flex()
             .items_center()
             .gap_2()
@@ -120,10 +115,27 @@ impl UiState {
                             .child(key),
                     )
                     .child(self.deck_time(deck, "strip", cx)),
-            );
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_wave_strip_cached(
+        &mut self,
+        cx: &mut gpui::Context<Self>,
+        deck: DeckId,
+        height: f32,
+        compact_height: bool,
+        scale: f32,
+    ) -> gpui::AnyElement {
+        let info = self.render_wave_info_cached(deck, compact_height, scale, cx);
+        let mut d = self.deck(deck).clone();
+        d.frame = self.presentation_frames[deck.index()].round() as u64;
+        let wave = self.wave_cache[deck.index()].clone();
+        let device_sr = self.snapshot.sample_rate;
+        let dc = theme::deck_color(deck);
 
         gpui::div()
-            .id(SharedString::from(format!("wave-strip-menu-{deck:?}")))
+            .id(("wave-strip-menu", deck.index()))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, ev: &gpui::MouseDownEvent, window, cx| {
@@ -137,7 +149,11 @@ impl UiState {
             .child(info)
             .child(
                 crate::wave::wave_lane(
-                    SharedString::from(format!("wave-strip-{:?}", deck)),
+                    SharedString::new_static(if deck == DeckId::A {
+                        "wave-strip-A"
+                    } else {
+                        "wave-strip-B"
+                    }),
                     false,
                     deck,
                     d,
@@ -166,7 +182,7 @@ impl UiState {
         let loaded = d.frames > 0;
 
         gpui::div()
-            .id(SharedString::from(format!("vertical-wave-menu-{deck:?}")))
+            .id(("vertical-wave-menu", deck.index()))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, ev: &gpui::MouseDownEvent, window, cx| {
@@ -188,7 +204,11 @@ impl UiState {
             )
             .child(
                 crate::wave::wave_lane(
-                    SharedString::from(format!("vwave-{:?}", deck)),
+                    SharedString::new_static(if deck == DeckId::A {
+                        "vwave-A"
+                    } else {
+                        "vwave-B"
+                    }),
                     true,
                     deck,
                     d,

@@ -97,17 +97,53 @@ impl Render for UiState {
         let library_height = 160.0;
         let main_min_height = if compact_height { 300.0 } else { 340.0 };
 
-        let topbar = self.render_topbar(window.viewport_size().width.into(), cx);
+        let scale = window.scale_factor();
+        let topbar = self.render_topbar_cached(viewport_width, scale, cx);
 
-        let deck_a = self.render_deck(cx, DeckId::A, deck_min_width, compact_height);
+        let deck_a = self.render_deck_cached(
+            cx,
+            DeckId::A,
+            deck_min_width,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+        );
         let vwave_a = center.then(|| self.render_vertical_wave(cx, DeckId::A));
-        let mixer = self.render_mixer(cx, mixer_width, compact_height);
+        let mixer = self.render_mixer_cached(
+            cx,
+            mixer_width,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+        );
         let vwave_b = center.then(|| self.render_vertical_wave(cx, DeckId::B));
-        let deck_b = self.render_deck(cx, DeckId::B, deck_min_width, compact_height);
+        let deck_b = self.render_deck_cached(
+            cx,
+            DeckId::B,
+            deck_min_width,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+        );
 
         let waves = (!center).then(|| {
-            let a = self.render_wave_strip(cx, DeckId::A, wave_strip_height);
-            let b = self.render_wave_strip(cx, DeckId::B, wave_strip_height);
+            let a = self.render_wave_strip_cached(
+                cx,
+                DeckId::A,
+                wave_strip_height,
+                compact_height,
+                scale,
+            );
+            let b = self.render_wave_strip_cached(
+                cx,
+                DeckId::B,
+                wave_strip_height,
+                compact_height,
+                scale,
+            );
             gpui::div()
                 .flex()
                 .flex_col()
@@ -121,7 +157,7 @@ impl Render for UiState {
                 .child(b)
         });
 
-        let library_key = self.library_render_key(viewport_width, window.scale_factor());
+        let library_key = self.library_render_key(viewport_width, scale);
         if self.library_key.as_ref() != Some(&library_key) {
             self.library_key = Some(library_key);
             self.library_view.update(cx, |_, cx| cx.notify());
@@ -134,7 +170,9 @@ impl Render for UiState {
                 .style()
                 .clone(),
         );
-        let fxbar = self.show_fx.then(|| self.render_fxbar(cx, mixer_width));
+        let fxbar = self
+            .show_fx
+            .then(|| self.render_fxbar_cached(viewport_width, scale, cx));
         let (popups, closing_popup) = self.render_popups(window, cx);
         let error = self.error.clone();
         let update_notice = self.update_notice.clone();

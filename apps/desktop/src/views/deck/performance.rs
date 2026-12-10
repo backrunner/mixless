@@ -1,6 +1,6 @@
 //! Playback, hot-cue pads and loop controls in the deck performance row.
 
-use gpui::{IntoElement, SharedString, prelude::*, px};
+use gpui::{IntoElement, prelude::*, px};
 use mixless_protocol::{CueKind, DeckId, DeckSnapshot};
 
 use crate::{
@@ -16,7 +16,7 @@ const PERFORM_HEIGHT: f32 = 64.0;
 const TRANSPORT_ICON: f32 = 21.0 * 0.85 * 0.85;
 
 impl UiState {
-    pub(super) fn render_deck_performance(
+    pub(crate) fn render_deck_performance(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
@@ -28,7 +28,7 @@ impl UiState {
         let play_btn = {
             let pending = self.pending_play[deck.index()];
             let el = gpui::div()
-                .id(SharedString::from(format!("play-{:?}", deck)))
+                .id(("play", deck.index()))
                 .flex()
                 .flex_1()
                 .items_center()
@@ -73,7 +73,7 @@ impl UiState {
         };
         let cue_btn = {
             let el = gpui::div()
-                .id(SharedString::from(format!("cue-{:?}", deck)))
+                .id(("cue", deck.index()))
                 .flex()
                 .flex_1()
                 .items_center()
@@ -135,7 +135,7 @@ impl UiState {
                 let selected = d.cue_kinds[index] == kind;
                 cue_use = cue_use.child(
                     gpui::div()
-                        .id(SharedString::from(format!("cue-use-{deck:?}-{label}")))
+                        .id((label, deck.index()))
                         .flex()
                         .flex_1()
                         .items_center()
@@ -195,7 +195,7 @@ impl UiState {
                 let color = theme::cue_color(i);
                 let pad = {
                     let el = gpui::div()
-                        .id(SharedString::from(format!("pad-{:?}-{i}", deck)))
+                        .id(("pad", deck.index() * 8 + i))
                         .flex()
                         .flex_1()
                         .items_center()
@@ -269,8 +269,9 @@ impl UiState {
             .child(build_pad_row(1));
 
         let loop_step = |dir: i32| {
+            let dir_idx = if dir > 0 { 1usize } else { 0usize };
             let el = gpui::div()
-                .id(SharedString::from(format!("loop-{dir}-{:?}", deck)))
+                .id(("loop-step", deck.index() * 2 + dir_idx))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -304,7 +305,7 @@ impl UiState {
         };
         let loop_toggle = {
             let el = gpui::div()
-                .id(SharedString::from(format!("loop-size-{:?}", deck)))
+                .id(("loop-size", deck.index()))
                 .flex()
                 .flex_1()
                 .items_center()
@@ -359,6 +360,7 @@ impl UiState {
             .child(caption("BEATS"));
 
         gpui::div()
+            .w_full()
             .flex()
             .flex_none()
             .gap(px(inner_gap))

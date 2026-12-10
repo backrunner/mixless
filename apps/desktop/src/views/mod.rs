@@ -3,6 +3,7 @@ mod audio;
 mod automix;
 #[cfg(debug_assertions)]
 pub(crate) use automix::preview::run as preview_automix;
+pub(crate) mod cached;
 pub mod deck;
 mod ellipsized_text;
 pub mod library;

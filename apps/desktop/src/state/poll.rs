@@ -112,8 +112,10 @@ impl UiState {
         changed |= snapshot != self.snapshot;
         self.fx = std::array::from_fn(|index| snapshot.decks[index].fx);
         self.snapshot = snapshot;
+        changed |= self.sync_automix_plan();
         self.master_mixer.sample(self.snapshot.master_meters);
         self.presentation_frames = self.core.engine.presentation_frames(&self.snapshot);
+        self.refresh_deck_tracks();
 
         for index in 0..2 {
             if let Some(rx) = self.deck_load_rx[index].take() {
