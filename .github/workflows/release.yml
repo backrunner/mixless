@@ -438,3 +438,76 @@ jobs:
               prerelease: process.env.CHANNEL !== 'stable',
               make_latest: process.env.CHANNEL === 'stable' ? 'true' : 'false',
             });
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs:
+      - resolve-release
+      - publish-release
+    if: needs.resolve-release.outputs.channel == 'stable'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mixless-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate Casks/mixless.rb
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG_SHA="$(sha256sum "release-artifacts/Mixless-macOS-${VERSION}.dmg" | awk '{print $1}')"
+          mkdir -p Casks
+          cat <<EOF > Casks/mixless.rb
+          cask "mixless" do
+            version "${VERSION}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/backrunner/mixless/releases/download/v#{version}/Mixless-macOS-#{version}.dmg"
+            name "Mixless"
+            desc "Native DJ workspace with dual decks, AutoMix, and local AI stems"
+            homepage "https://github.com/backrunner/mixless"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on macos: :monterey
+
+            app "Mixless.app"
+          end
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-cask
+          path: Casks/mixless.rb
+      - name: Push Casks/mixless.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Casks/mixless.rb."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Casks
+          cp Casks/mixless.rb tap-repo/Casks/mixless.rb
+          cd tap-repo
+          if git diff --quiet -- Casks/mixless.rb && [ -z "$(git ls-files --others --exclude-standard Casks/mixless.rb)" ]; then
+            echo "Homebrew cask in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Casks/mixless.rb
+          git commit -m "chore(mixless): update cask to v${VERSION}"
+          git push origin HEAD
