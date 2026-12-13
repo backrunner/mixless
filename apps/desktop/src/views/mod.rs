@@ -29,6 +29,7 @@ impl gpui::Render for TextTip {
             .py_1()
             .rounded(px(4.))
             .bg(theme::PANEL_RAISED)
+            .font_family(theme::FONT_UI)
             .text_size(px(11.))
             .text_color(theme::TEXT)
             .whitespace_normal()

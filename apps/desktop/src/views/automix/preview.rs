@@ -16,6 +16,8 @@ impl gpui::Render for Preview {
         div()
             .size_full()
             .bg(theme::BG)
+            .font_family(theme::FONT_UI)
+            .text_color(theme::TEXT)
             .flex()
             .flex_col()
             .children(self.0.iter().map(|(name, state)| {

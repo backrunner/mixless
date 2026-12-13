@@ -4,13 +4,18 @@ use gpui::{IntoElement, MouseButton, SharedString, prelude::*, px};
 use mixless_protocol::DeckId;
 
 use super::deck_label;
-use crate::{state::UiState, theme};
+use crate::{
+    state::UiState,
+    theme,
+    views::{TextTip, ellipsized_text},
+};
 
 impl UiState {
     pub(crate) fn render_wave_info(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
+        compact_height: bool,
     ) -> gpui::AnyElement {
         let d = self.deck(deck);
         let track = self.deck_track(deck);
@@ -20,6 +25,10 @@ impl UiState {
             .unwrap_or_default();
         let dc = theme::deck_color(deck);
         let loaded = d.frames > 0;
+        let title = d.title.clone().unwrap_or_default();
+        let artist = d.artist.clone().unwrap_or_default();
+        let title_tip = title.clone();
+        let artist_tip = artist.clone();
         let initial = (d.title.as_deref().unwrap_or("♪"))
             .trim()
             .chars()
@@ -34,6 +43,7 @@ impl UiState {
             .gap_2()
             .w(px(240.))
             .flex_none()
+            .overflow_hidden()
             .child({
                 let tile = gpui::div()
                     .flex_none()
@@ -72,18 +82,38 @@ impl UiState {
                     .gap(px(1.))
                     .child(
                         gpui::div()
+                            .id(("wave-title", deck.index()))
+                            .debug_selector(move || format!("wave-title-{deck:?}"))
+                            .when(!title_tip.is_empty(), |el| {
+                                el.tooltip(move |_, cx| {
+                                    cx.new(|_| TextTip(title_tip.clone())).into()
+                                })
+                            })
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::TEXT)
-                            .overflow_hidden()
-                            .child(d.title.clone().unwrap_or_default()),
+                            .child(ellipsized_text(title).w_full().h(px(if compact_height {
+                                16.
+                            } else {
+                                18.
+                            }))),
                     )
                     .child(
                         gpui::div()
+                            .id(("wave-artist", deck.index()))
+                            .debug_selector(move || format!("wave-artist-{deck:?}"))
+                            .when(!artist_tip.is_empty(), |el| {
+                                el.tooltip(move |_, cx| {
+                                    cx.new(|_| TextTip(artist_tip.clone())).into()
+                                })
+                            })
                             .text_size(px(10.))
                             .text_color(theme::MUTED)
-                            .overflow_hidden()
-                            .child(d.artist.clone().unwrap_or_default()),
+                            .child(ellipsized_text(artist).w_full().h(px(if compact_height {
+                                14.
+                            } else {
+                                15.
+                            }))),
                     ),
             )
             .child(
@@ -92,12 +122,15 @@ impl UiState {
                     .flex_none()
                     .flex_col()
                     .items_end()
-                    .gap(px(1.))
+                    .justify_center()
+                    .gap(px(if compact_height { 0. } else { 1. }))
                     .text_size(px(10.))
+                    .line_height(px(if compact_height { 13. } else { 14. }))
                     .text_color(theme::MUTED)
                     .child(
                         gpui::div()
                             .text_size(px(12.))
+                            .line_height(px(if compact_height { 15. } else { 16. }))
                             .text_color(theme::TEXT)
                             .child(
                                 track

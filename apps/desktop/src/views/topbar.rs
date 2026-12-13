@@ -13,6 +13,12 @@ mod order_menu;
 pub(crate) use menu::BrandMenu;
 pub(crate) use order_menu::OrderMenu;
 
+// GPUI's TestWindow does not implement start_window_move.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WINDOW_MOVE_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn divider() -> gpui::Div {
     gpui::div()
         .flex_none()
@@ -25,6 +31,7 @@ fn divider() -> gpui::Div {
 /// LED status chip: small pill with a dot that lights up when active.
 fn led_chip(label: &str, on: bool, color: Rgba) -> gpui::Div {
     gpui::div()
+        .block_mouse_except_scroll()
         .flex()
         .flex_none()
         .items_center()
@@ -75,20 +82,11 @@ impl UiState {
         width: f32,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
-        // Keep the free titlebar area draggable and the AutoMix controls together.
-        let drag_space = || {
-            gpui::div()
-                .flex_1()
-                .h_full()
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                    crate::branding::drag_main_window();
-                })
-        };
         let wave_top = {
             let on = self.wave_layout == WaveLayout::Top;
             let el = gpui::div()
                 .id("wave-top")
+                .debug_selector(|| "wave-top".into())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -120,6 +118,7 @@ impl UiState {
             let on = self.wave_layout == WaveLayout::Center;
             let el = gpui::div()
                 .id("wave-center")
+                .debug_selector(|| "wave-center".into())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -151,6 +150,7 @@ impl UiState {
             })
         };
         let layout_group = gpui::div()
+            .block_mouse_except_scroll()
             .flex()
             .flex_none()
             .rounded(px(5.))
@@ -165,6 +165,8 @@ impl UiState {
             let on = self.show_fx;
             let el = gpui::div()
                 .id("fx-toggle")
+                .debug_selector(|| "fx-toggle".into())
+                .block_mouse_except_scroll()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -203,6 +205,7 @@ impl UiState {
             .flex()
             .flex_1()
             .min_w_0()
+            .w_full()
             .h_full()
             .items_center()
             .gap(px(topbar_gap(width)))
@@ -226,11 +229,7 @@ impl UiState {
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(|s, _, window, cx| s.open_brand_menu(window, cx)),
-                    )
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        crate::branding::drag_main_window();
-                    }),
+                    ),
             )
             .child(divider())
             .child(
@@ -241,30 +240,23 @@ impl UiState {
                     .gap_2()
                     .max_w(px(if width < 1400. { 120. } else { 260. }))
                     .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(px(10.))
                     .text_color(theme::MUTED)
-                    .child(self.snapshot.device_name.clone())
+                    .child(
+                        gpui::div()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.snapshot.device_name.clone()),
+                    )
                     .when(width >= 1500., |el| {
-                        el.child(format!(
+                        el.child(gpui::div().flex_none().child(format!(
                             "{} Hz / {}",
                             self.snapshot.sample_rate, self.snapshot.block_frames
-                        ))
-                    })
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        crate::branding::drag_main_window();
+                        )))
                     }),
             )
-            .child(
-                gpui::div()
-                    .id("title-drag-space")
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .min_w_0()
-                    .h_full()
-                    .child(drag_space()),
-            )
+            .child(gpui::div().flex_1().min_w_0())
             .child(
                 led_chip("QUANTIZE", self.snapshot.quantize, theme::LED_GREEN)
                     .id("quantize-toggle")
@@ -326,6 +318,15 @@ impl UiState {
         let master = self.render_master_controls(cx);
         gpui::div()
             .id("topbar")
+            // Let gaps and read-only labels drag the window. Clickable controls
+            // must block the press here, before GPUI fires on_click on release.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
+                cx.stop_propagation();
+                #[cfg(not(test))]
+                _window.start_window_move();
+                #[cfg(test)]
+                WINDOW_MOVE_REQUESTED.set(true);
+            })
             .flex()
             .flex_none()
             .items_center()

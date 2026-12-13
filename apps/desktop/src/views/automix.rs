@@ -5,6 +5,8 @@ use mixless_protocol::{DeckId, EngineSnapshot, MixPlan, StrategyId as S};
 
 use super::TextTip;
 mod loading;
+#[cfg(test)]
+pub(crate) use loading::take_last_painted_phase;
 mod tooltip;
 use tooltip::AutomixTip;
 #[cfg(debug_assertions)]

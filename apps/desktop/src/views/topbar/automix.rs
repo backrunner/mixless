@@ -8,6 +8,7 @@ fn button(id: &'static str, active: bool, enabled: bool) -> Stateful<gpui::Div> 
     div()
         .id(id)
         .debug_selector(move || id.into())
+        .block_mouse_except_scroll()
         .flex()
         .flex_none()
         .items_center()

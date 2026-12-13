@@ -230,6 +230,93 @@ fn open_tooltip_follows_countdown_and_pause_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn cached_topbar_only_drags_from_non_controls(cx: &mut TestAppContext) {
+    use crate::views::topbar::WINDOW_MOVE_REQUESTED;
+    use gpui::{MouseButton, point};
+
+    struct Header(gpui::Entity<UiState>);
+    impl gpui::Render for Header {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.0.update(cx, |s, cx| {
+                s.render_topbar_cached(
+                    window.viewport_size().width.into(),
+                    window.scale_factor(),
+                    cx,
+                )
+            })
+        }
+    }
+    let (_temp, core, _) = crate::automix::tests::fixture();
+    let state = cx.new(|cx| {
+        let mut s = UiState::new(core, cx);
+        s.automix_active = true;
+        s.automix_plan = Some((DeckId::B, plan().into()));
+        live(&mut s.snapshot, DeckId::B);
+        s
+    });
+    let (header, cx) = cx.add_window_view(|_, _| Header(state.clone()));
+    for width in [1180., 1440.] {
+        cx.simulate_resize(size(px(width), px(760.)));
+        for manual in [false, true] {
+            state.update(cx, |s, _| s.snapshot.automix_modified = manual);
+            header.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let quantize = cx.debug_bounds("quantize-toggle").unwrap();
+            let auto = cx.debug_bounds("automix-toggle").unwrap();
+            let transition = cx.debug_bounds("automix-transition").unwrap();
+            let check = |cx: &mut gpui::VisualTestContext, position, expected| {
+                WINDOW_MOVE_REQUESTED.set(false);
+                cx.simulate_mouse_down(position, MouseButton::Left, Default::default());
+                assert_eq!(
+                    WINDOW_MOVE_REQUESTED.take(),
+                    expected,
+                    "{position:?} at {width}, manual={manual}"
+                );
+                // Release away from all controls to avoid triggering their click actions.
+                cx.simulate_mouse_up(
+                    point(px(10.), px(100.)),
+                    MouseButton::Left,
+                    Default::default(),
+                );
+            };
+            check(
+                cx,
+                point(quantize.center().x, quantize.top() - px(3.)),
+                true,
+            );
+            check(
+                cx,
+                point((quantize.right() + auto.left()) / 2., auto.center().y),
+                true,
+            );
+            check(cx, point(auto.right() + px(3.), auto.center().y), true);
+            check(cx, transition.center(), !manual);
+            for id in [
+                "quantize-toggle",
+                "automix-toggle",
+                "automix-order",
+                "automix-pause",
+                "automix-skip",
+                "wave-top",
+                "wave-center",
+                "fx-toggle",
+                "record-master",
+                "master-output-meter",
+                "knob-MasterGain-",
+                "knob-Master-",
+            ] {
+                let position = cx.debug_bounds(id).unwrap().center();
+                check(cx, position, false);
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn transition_stays_next_to_auto_at_supported_window_widths(cx: &mut TestAppContext) {
     struct Header(gpui::Entity<UiState>);
     impl gpui::Render for Header {

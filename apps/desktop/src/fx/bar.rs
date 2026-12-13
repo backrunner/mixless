@@ -74,8 +74,9 @@ impl UiState {
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(if active { dc } else { theme::MUTED })
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .hover(|s| s.bg(theme::PANEL_RAISED))
-                .child(kind.clone());
+                .child(gpui::div().min_w_0().truncate().child(kind.clone()));
             el.on_click(move |_ev, _window, cx| {
                 state.update(cx, |s, cx| {
                     s.toggle_fx(deck, slot);

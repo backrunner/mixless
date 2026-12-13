@@ -30,7 +30,6 @@ struct CachedSlot<K> {
     name: &'static str,
     view: Entity<PanelView>,
     key: Option<K>,
-    generation: usize,
 }
 
 impl<K: PartialEq> CachedSlot<K> {
@@ -48,31 +47,27 @@ impl<K: PartialEq> CachedSlot<K> {
             name,
             view,
             key: None,
-            generation: 0,
         }
     }
 
-    fn render_cached(
-        &mut self,
-        key: Option<K>,
-        style: StyleRefinement,
-        _cx: &mut gpui::Context<UiState>,
-    ) -> AnyElement {
-        let dirty = match (&self.key, &key) {
-            (Some(prev), Some(next)) => prev != next,
-            _ => true,
-        };
+    fn render_cached(&mut self, key: K, style: StyleRefinement) -> AnyElement {
+        let dirty = self.key.as_ref() != Some(&key);
         if dirty {
-            self.key = key;
-            self.generation = self.generation.wrapping_add(1);
+            self.key = Some(key);
         }
-        // Advancing the wrapper's element id invalidates the cached subtree on
-        // this exact frame instead of scheduling a 1-frame-late follow-up draw.
-        let mut wrapper = div().id((self.name, self.generation));
+        // Keep the wrapper's ElementId constant across frames so descendant
+        // element state (with_animation start times, hover state and tooltips)
+        // survives invalidations; rendering uncached on dirty frames draws the
+        // new state immediately and evicts the prior ViewElementState.
+        let mut wrapper = div().id(self.name);
         *wrapper.style() = style;
-        wrapper
-            .child(self.view.clone().cached(div().size_full().style().clone()))
-            .into_any_element()
+        if dirty {
+            wrapper.child(self.view.clone()).into_any_element()
+        } else {
+            wrapper
+                .child(self.view.clone().cached(div().size_full().style().clone()))
+                .into_any_element()
+        }
     }
 }
 
@@ -95,6 +90,7 @@ struct TopbarMainKey {
     wave_layout: WaveLayout,
     show_fx: bool,
     automix_active: bool,
+    automix_loading: bool,
     automix_on: bool,
     automix_paused: bool,
     automix_modified: bool,
@@ -311,8 +307,8 @@ impl PanelViews {
                 (DeckId::B, "cached-wave-info-b"),
             ]
             .map(|(deck, name)| {
-                CachedSlot::new(name, owner.clone(), cx, move |state, _, cx| {
-                    state.render_wave_info(cx, deck)
+                CachedSlot::new(name, owner.clone(), cx, move |state, window, cx| {
+                    state.render_wave_info(cx, deck, compact_height_for(window))
                 })
             }),
             mixer_top: [
@@ -354,7 +350,7 @@ impl UiState {
         &mut self,
         viewport_width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let key = FxBarKey {
             slots: std::array::from_fn(|d| {
@@ -368,45 +364,42 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w_full().h(px(68.)).style().clone();
-        self.panels.fxbar.render_cached(Some(key), style, cx)
+        self.panels.fxbar.render_cached(key, style)
     }
 
     pub(crate) fn render_topbar_main_cached(
         &mut self,
         width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
-        let key = if self.automix_loading {
-            None
-        } else {
-            Some(TopbarMainKey {
-                width: width.to_bits(),
-                scale: scale.to_bits(),
-                device_name: self.snapshot.device_name.clone(),
-                sample_rate: self.snapshot.sample_rate,
-                block_frames: self.snapshot.block_frames,
-                quantize: self.snapshot.quantize,
-                wave_layout: self.wave_layout,
-                show_fx: self.show_fx,
-                automix_active: self.automix_active,
-                automix_on: self.snapshot.automix_on,
-                automix_paused: self.snapshot.automix_paused,
-                automix_modified: self.snapshot.automix_modified,
-                automix_status: self.automix_status.clone(),
-                automix_prep_pct: self
-                    .automix_preparation_progress
-                    .map(|p| (p * 100.0).floor() as i32),
-                order_mode: self.order_button_mode(),
-                order_status: self.order_status_text(),
-                transition: self.transition(),
-                recording_pending: self.audio.pending,
-                recording_active: self.audio.recording.active,
-                recording_sec: self.audio.recording.seconds as u64,
-            })
+        let key = TopbarMainKey {
+            width: width.to_bits(),
+            scale: scale.to_bits(),
+            device_name: self.snapshot.device_name.clone(),
+            sample_rate: self.snapshot.sample_rate,
+            block_frames: self.snapshot.block_frames,
+            quantize: self.snapshot.quantize,
+            wave_layout: self.wave_layout,
+            show_fx: self.show_fx,
+            automix_active: self.automix_active,
+            automix_loading: self.automix_loading,
+            automix_on: self.snapshot.automix_on,
+            automix_paused: self.snapshot.automix_paused,
+            automix_modified: self.snapshot.automix_modified,
+            automix_status: self.automix_status.clone(),
+            automix_prep_pct: self
+                .automix_preparation_progress
+                .map(|p| (p * 100.0).floor() as i32),
+            order_mode: self.order_button_mode(),
+            order_status: self.order_status_text(),
+            transition: self.transition(),
+            recording_pending: self.audio.pending,
+            recording_active: self.audio.recording.active,
+            recording_sec: self.audio.recording.seconds as u64,
         };
         let style = div().flex_1().min_w_0().h_full().style().clone();
-        self.panels.topbar_main.render_cached(key, style, cx)
+        self.panels.topbar_main.render_cached(key, style)
     }
 
     pub(crate) fn render_deck_header_cached(
@@ -414,7 +407,7 @@ impl UiState {
         deck: DeckId,
         viewport_width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -448,7 +441,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w_full().h(px(38.)).style().clone();
-        self.panels.deck_header[i].render_cached(Some(key), style, cx)
+        self.panels.deck_header[i].render_cached(key, style)
     }
 
     pub(crate) fn render_deck_tempo_cached(
@@ -457,7 +450,7 @@ impl UiState {
         viewport_width: f32,
         viewport_height: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -492,7 +485,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w(px(128.)).h_full().style().clone();
-        self.panels.deck_tempo[i].render_cached(Some(key), style, cx)
+        self.panels.deck_tempo[i].render_cached(key, style)
     }
 
     pub(crate) fn render_deck_channel_cached(
@@ -502,7 +495,7 @@ impl UiState {
         viewport_width: f32,
         viewport_height: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -516,7 +509,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w(px(50.)).h_full().style().clone();
-        self.panels.deck_channel[i].render_cached(Some(key), style, cx)
+        self.panels.deck_channel[i].render_cached(key, style)
     }
 
     pub(crate) fn render_deck_perform_cached(
@@ -525,7 +518,7 @@ impl UiState {
         compact_height: bool,
         viewport_width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -547,7 +540,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w_full().h(px(64.)).style().clone();
-        self.panels.deck_perform[i].render_cached(Some(key), style, cx)
+        self.panels.deck_perform[i].render_cached(key, style)
     }
 
     pub(crate) fn render_wave_info_cached(
@@ -555,7 +548,7 @@ impl UiState {
         deck: DeckId,
         compact_height: bool,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -590,7 +583,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w(px(240.)).h_full().style().clone();
-        self.panels.wave_info[i].render_cached(Some(key), style, cx)
+        self.panels.wave_info[i].render_cached(key, style)
     }
 
     pub(crate) fn render_mixer_top_cached(
@@ -599,7 +592,7 @@ impl UiState {
         compact_height: bool,
         viewport_width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -611,9 +604,9 @@ impl UiState {
             width: viewport_width.to_bits(),
             scale: scale.to_bits(),
         };
-        let h = if compact_height { 46.0 } else { 50.0 };
+        let h = if compact_height { 47.0 } else { 49.0 };
         let style = div().flex_none().w_full().h(px(h)).style().clone();
-        self.panels.mixer_top[i].render_cached(Some(key), style, cx)
+        self.panels.mixer_top[i].render_cached(key, style)
     }
 
     pub(crate) fn render_mixer_eq_cached(
@@ -623,7 +616,7 @@ impl UiState {
         viewport_width: f32,
         viewport_height: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -636,7 +629,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w(px(56.)).h_full().style().clone();
-        self.panels.mixer_eq[i].render_cached(Some(key), style, cx)
+        self.panels.mixer_eq[i].render_cached(key, style)
     }
 
     pub(crate) fn render_mixer_fader_cached(
@@ -645,7 +638,7 @@ impl UiState {
         viewport_width: f32,
         viewport_height: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let i = deck.index();
         let d = &self.snapshot.decks[i];
@@ -656,14 +649,14 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w(px(34.)).h_full().style().clone();
-        self.panels.mixer_fader[i].render_cached(Some(key), style, cx)
+        self.panels.mixer_fader[i].render_cached(key, style)
     }
 
     pub(crate) fn render_mixer_xfader_cached(
         &mut self,
         viewport_width: f32,
         scale: f32,
-        cx: &mut gpui::Context<Self>,
+        _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let key = MixerXfaderKey {
             xfader_bits: self.snapshot.xfader.to_bits(),
@@ -671,7 +664,7 @@ impl UiState {
             scale: scale.to_bits(),
         };
         let style = div().flex_none().w_full().h(px(38.)).style().clone();
-        self.panels.mixer_xfader.render_cached(Some(key), style, cx)
+        self.panels.mixer_xfader.render_cached(key, style)
     }
 }
 
@@ -765,5 +758,205 @@ mod tests {
                 prev_fx_on
             );
         });
+    }
+
+    #[test]
+    fn gpui_platform_enables_font_kit_text_system() {
+        // In GPUI 0.3, `gpui`'s `font-kit` feature is a no-op; `gpui_platform`
+        // falls back to `NoopTextSystem` (rendering all text invisible) unless
+        // `features = ["font-kit"]` is enabled directly on `gpui_platform`.
+        let manifest = include_str!("../../../../Cargo.toml");
+        let gpui_platform_line = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("gpui_platform"))
+            .expect("workspace gpui_platform dependency");
+        assert!(
+            gpui_platform_line.contains("\"font-kit\""),
+            "gpui_platform must enable font-kit: {gpui_platform_line}"
+        );
+    }
+
+    #[gpui::test]
+    fn cached_topbar_and_mixer_preserve_layout_across_window_sizes(cx: &mut TestAppContext) {
+        let (_dir, core, _) = crate::automix::tests::fixture();
+        let (_view, vcx) = cx.add_window_view(|_, cx| crate::state::UiState::new(core, cx));
+
+        for (w, h, min_drag_gap) in [(1440.0, 900.0, 250.0), (1180.0, 760.0, 120.0)] {
+            vcx.simulate_resize(size(px(w), px(h)));
+            vcx.run_until_parked();
+
+            let brand = vcx
+                .debug_bounds("brand-window-drag")
+                .expect("brand drag bounds");
+            let quantize = vcx
+                .debug_bounds("quantize-toggle")
+                .expect("quantize toggle bounds");
+            assert!(
+                f32::from(quantize.left() - brand.right()) >= min_drag_gap,
+                "cached topbar collapsed drag space at {w}x{h}: brand={brand:?}, quantize={quantize:?}"
+            );
+
+            let trim = vcx
+                .debug_bounds("knob-Trim(A)-TRIM")
+                .expect("mixer trim knob");
+            let hi = vcx
+                .debug_bounds("knob-Eq(A, High)-HI")
+                .expect("mixer HI knob");
+            let mid = vcx
+                .debug_bounds("knob-Eq(A, Mid)-MID")
+                .expect("mixer MID knob");
+            let low = vcx
+                .debug_bounds("knob-Eq(A, Low)-LOW")
+                .expect("mixer LOW knob");
+            assert!(
+                hi.top() >= trim.bottom(),
+                "mixer HI knob overlapped TRIM row at {w}x{h}: trim={trim:?}, hi={hi:?}"
+            );
+            let upper_gap = f32::from(mid.center().y - hi.center().y);
+            let lower_gap = f32::from(low.center().y - mid.center().y);
+            assert!(
+                (upper_gap - lower_gap).abs() <= 1.5,
+                "mixer EQ spacing uneven at {w}x{h}: upper={upper_gap}, lower={lower_gap}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn wave_strip_metadata_and_device_labels_stay_within_strip_bounds(cx: &mut TestAppContext) {
+        let (_dir, core, ids) = crate::automix::tests::fixture();
+        let _ = core
+            .library
+            .set_analysis_meta(ids[0], Some(128.0), Some("10B"), Some("10B"));
+        let _ = core
+            .library
+            .set_analysis_meta(ids[1], Some(126.0), Some("8A"), Some("8A"));
+        let tr_a = core.library.get_track(ids[0]).unwrap();
+        let tr_b = core.library.get_track(ids[1]).unwrap();
+        core.engine
+            .load_file(
+                DeckId::A,
+                tr_a.id,
+                std::path::Path::new(&tr_a.path),
+                "Ultra Long Progressive Melodic Dubstep Title That Must Not Wrap Across Wave Strips"
+                    .into(),
+                "Bumpÿ, E.F LINK & Collaborators With A Very Long Artist Credit".into(),
+            )
+            .unwrap();
+        core.engine
+            .load_file(
+                DeckId::B,
+                tr_b.id,
+                std::path::Path::new(&tr_b.path),
+                "夜空のシンセサイザー (Extended Club Mix)".into(),
+                "星野 & Last Checkpoint".into(),
+            )
+            .unwrap();
+
+        let (view, vcx) = cx.add_window_view(|_, cx| crate::state::UiState::new(core, cx));
+        for (w, h, strip_h) in [(1440.0, 900.0, 60.0), (1180.0, 760.0, 48.0)] {
+            vcx.simulate_resize(size(px(w), px(h)));
+            view.update(vcx, |s, cx| {
+                s.poll();
+                s.snapshot.device_name =
+                    "External Multi-Channel USB Audio Interface (48 kHz)".into();
+                s.fx[0][2].kind = mixless_protocol::FxKind::MobiusTriangle;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+
+            let title_a = vcx.debug_bounds("wave-title-A").expect("wave-title-A");
+            let artist_a = vcx.debug_bounds("wave-artist-A").expect("wave-artist-A");
+            let title_b = vcx.debug_bounds("wave-title-B").expect("wave-title-B");
+            let time_a = vcx.debug_bounds("strip-time-A").expect("strip-time-A");
+            let time_b = vcx.debug_bounds("strip-time-B").expect("strip-time-B");
+
+            assert!(
+                f32::from(artist_a.bottom() - title_a.top()) <= strip_h,
+                "Deck A wave metadata exceeded {strip_h}px strip at {w}x{h}: title={title_a:?}, artist={artist_a:?}"
+            );
+            assert!(
+                artist_a.bottom() < title_b.top(),
+                "Deck A wave metadata overlapped Deck B at {w}x{h}: artist_a={artist_a:?}, title_b={title_b:?}"
+            );
+            assert!(
+                f32::from(time_b.top() - time_a.bottom()) >= 20.0,
+                "wave strip right-hand stats crowded across strips at {w}x{h}: time_a={time_a:?}, time_b={time_b:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn automix_loading_spinner_advances_across_cached_and_invalidated_topbar_frames(
+        cx: &mut TestAppContext,
+    ) {
+        if crate::motion::reduce_motion() {
+            return;
+        }
+        let (_dir, core, _) = crate::automix::tests::fixture();
+        let _ = crate::views::automix::take_last_painted_phase();
+
+        let (view, vcx) = cx.add_window_view(|_, cx| crate::state::UiState::new(core, cx));
+        vcx.simulate_resize(size(px(1440.), px(900.)));
+        view.update(vcx, |s, cx| {
+            s.automix_active = true;
+            s.automix_loading = true;
+            s.automix_status = "Loading without u, i...".into();
+            s.automix_preparation_progress = Some(0.07);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let phase_0 = crate::views::automix::take_last_painted_phase()
+            .expect("initial loading spinner paint");
+        assert!(
+            phase_0.abs() < 0.01,
+            "expected initial phase ~0, got {phase_0}"
+        );
+
+        // Next display frame (with no TopbarMainKey change and no playing deck)
+        // must re-render PanelView and advance the spinner rotation.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        let callbacks = vcx.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(callbacks > 0, "spinner must schedule a next-frame callback");
+        vcx.run_until_parked();
+        let phase_1 =
+            crate::views::automix::take_last_painted_phase().expect("second loading spinner paint");
+        assert!(
+            (phase_1 - 0.25).abs() < 0.05,
+            "expected phase ~0.25 on cached follow-up frame, got {phase_1}"
+        );
+
+        // Another display frame while topbar state stays unchanged (exercising
+        // the cached ViewElementState invalidation path via PanelView dirtying).
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        let callbacks = vcx.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(
+            callbacks > 0,
+            "cached frame must keep scheduling spinner frames"
+        );
+        vcx.run_until_parked();
+        let phase_2 =
+            crate::views::automix::take_last_painted_phase().expect("third loading spinner paint");
+        assert!(
+            (phase_2 - 0.50).abs() < 0.05,
+            "expected phase ~0.50 on cached view frame, got {phase_2}"
+        );
+
+        // Changing TopbarMainKey (progress ticking from 7% to 8%) must NOT
+        // reset the animation start time back to 0.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        view.update(vcx, |s, cx| {
+            s.automix_preparation_progress = Some(0.08);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let phase_3 = crate::views::automix::take_last_painted_phase()
+            .expect("spinner paint after TopbarMainKey invalidation");
+        assert!(
+            (phase_3 - 0.75).abs() < 0.05,
+            "TopbarMainKey update reset spinner phase: expected ~0.75, got {phase_3}"
+        );
     }
 }

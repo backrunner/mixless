@@ -145,9 +145,8 @@ fn open_workspace(data_session: downgrade::Session, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(16.), px(24.))),
         }),
-        // Disable AppKit's implicit titlebar mover at construction time.
-        // The explicitly empty header area still calls performWindowDrag.
-        is_movable: false,
+        // Let the top bar distinguish window drags from knob gestures.
+        app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(1180.), px(760.))),
         window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
@@ -197,7 +196,6 @@ fn open_workspace(data_session: downgrade::Session, cx: &mut App) {
                         }
                     })
                     .detach();
-                    branding::configure_main_window();
                     state.refresh_playlists();
                     state.poll();
                     cx.notify();

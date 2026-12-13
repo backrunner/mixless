@@ -41,7 +41,7 @@ mixless-midi = { path = "crates/mixless-midi" }
 mixless-controllers = { path = "crates/mixless-controllers" }
 mixless-spotify = { path = "crates/mixless-spotify" }
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 rfd = "0.18"
 dirs = "7"
 serde = { version = "1", features = ["derive"] }

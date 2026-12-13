@@ -76,14 +76,16 @@ pub(super) fn flags(
         len += 1;
     }
     ordered[..len].sort_by(|a, b| a.0.total_cmp(&b.0));
-    window.paint_layer(|window| {
-        for &(p, index) in &ordered[..len] {
-            if !(0.0..=span).contains(&p) {
-                continue;
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        window.paint_layer(|window| {
+            for &(p, index) in &ordered[..len] {
+                if !(0.0..=span).contains(&p) {
+                    continue;
+                }
+                let tier = if p < ends[0] { 1 } else { 0 };
+                ends[tier] = p + 14.;
+                flag(window, bounds, vertical, p, index, tier);
             }
-            let tier = if p < ends[0] { 1 } else { 0 };
-            ends[tier] = p + 14.;
-            flag(window, bounds, vertical, p, index, tier);
-        }
+        });
     });
 }

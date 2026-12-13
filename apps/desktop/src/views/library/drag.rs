@@ -22,6 +22,7 @@ impl gpui::Render for TrackDrag {
             .bg(theme::PANEL_RAISED)
             .border_1()
             .border_color(theme::LINE)
+            .font_family(theme::FONT_UI)
             .text_color(theme::TEXT)
             .text_size(px(11.))
             .child(gpui::div().truncate().child(self.title.clone()))
