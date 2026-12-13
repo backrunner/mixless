@@ -300,20 +300,42 @@ pub struct MixPlan {
     /// rung out; without it the send keeps the user's effect.
     #[serde(default)]
     pub send_fx: Option<SendFx>,
-    /// Optional independent send effect for the incoming deck (e.g. ambient
-    /// wash-in while outgoing deck rings out on send 0).
-    #[serde(default)]
-    pub send_fx_b: Option<SendFx>,
     /// A beat-repeat effect on the outgoing deck from `on_bar` until the end
     /// of the plan, e.g. a roll that tightens into the incoming drop.
     #[serde(default)]
     pub insert_a: Option<InsertFx>,
+    /// A loop of a single incoming drum hit during the final master bar.
+    /// Only the drum stem is sampled. Neither transport is looped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drum_build: Option<DrumBuild>,
     /// The incoming deck plays with key lock off, so its speed change is its
     /// transposition and nothing is time-stretched. `lanes.pitch_b` then holds
     /// only an explicit tuning; `incoming_pitch_at` gives the sounding pitch
     /// and `incoming_offset_end` already includes it.
     #[serde(default)]
     pub incoming_varispeed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DrumBuild {
+    /// Start of the detected attack frame in incoming source seconds.
+    pub hit_sec: f32,
+    /// Add two quarter-note pickups in an empty middle half of the preceding bar.
+    #[serde(default)]
+    pub pickup: bool,
+}
+
+impl DrumBuild {
+    pub fn lead_bars(self) -> f32 {
+        if self.pickup {
+            1.75
+        } else {
+            1.
+        }
+    }
+
+    /// Include the onset search interval and a short drum decay.
+    pub const CAPTURE_SEC: f32 = 0.18;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -344,17 +366,9 @@ pub struct SendFx {
     pub decay_seconds: f32,
     /// Seconds the tail keeps ringing after the plan ends.
     pub tail_seconds: f32,
-    /// Optional per-stem send bitmask (bit 0=Vocals, 1=Drums, 2=Instruments, 3=Bass).
-    /// Zero or 0b1111 sends the full post-EQ deck signal.
-    #[serde(default)]
-    pub stem_mask: u8,
 }
 
 impl SendFx {
-    pub const ALL_STEMS: u8 = 0;
-    pub const VOCALS_ONLY: u8 = 0b0001;
-    pub const TONAL_STEMS: u8 = 0b0101; // Vocals + Instruments (drums & bass stay dry)
-
     pub fn valid(&self) -> bool {
         let tail = (self.kind.is_delay()
             && !matches!(self.kind, FxKind::EchoOut | FxKind::ReverseDelay))
@@ -366,7 +380,6 @@ impl SendFx {
             && (0.0..=0.88).contains(&self.feedback)
             && (0.1..=20.0).contains(&self.decay_seconds)
             && (0.0..=30.0).contains(&self.tail_seconds)
-            && self.stem_mask <= 0b1111
     }
 }
 

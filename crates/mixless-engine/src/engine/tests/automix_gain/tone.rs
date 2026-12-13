@@ -292,7 +292,12 @@ fn automix_tone_master_edit_preserves_release_over_a_moving_eq_lane() {
     engine.render_offline(4 * SR as usize);
     let before = engine.rt.lock().unwrap().decks[1].automix_eq[0].current();
     assert!(before > 1.01);
-    engine.dispatch(Command::SetMasterGain { db: -1. }).unwrap();
+    engine
+        .dispatch(Command::SetDeckLimiterGain {
+            deck: DeckId::B,
+            db: -1.,
+        })
+        .unwrap();
     engine.render_offline(SR as usize / 100);
     let during = engine.rt.lock().unwrap().decks[1].automix_eq[0].current();
     assert!(during > 1. && during < before);

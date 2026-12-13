@@ -75,9 +75,23 @@ struct Guard<'a> {
     revision: u64,
     began: std::time::Instant,
 }
+// A device has a live deadline. Offline renders use a caller-driven
+// transport and should not change their mix with host scheduling.
+fn has_render_time(offline: bool, elapsed: f32, reserve: f32) -> bool {
+    offline || elapsed + reserve < 10.
+}
+
 impl Guard<'_> {
+    fn has_time_for(&self, reserve: f32) -> bool {
+        has_render_time(
+            self.shared.offline,
+            self.began.elapsed().as_secs_f32(),
+            reserve,
+        )
+    }
+
     fn valid(&self) -> bool {
-        self.current() && self.began.elapsed().as_secs_f32() < 10.
+        self.current() && self.has_time_for(0.)
     }
     fn current(&self) -> bool {
         let now = self.slot.playhead_frames();
@@ -201,7 +215,8 @@ pub(super) fn compile(
             {
                 0.
             } else {
-                routing[d] * point.decks[d].fader as f32 / 1000.
+                let eff_cross = (routing[d] * point.decks[d].post_gain as f32 / 1000.).min(1.0);
+                eff_cross * point.decks[d].fader as f32 / 1000.
             }
         });
         let gain = fit::point(&base[i], &reference[i], routing, manual);

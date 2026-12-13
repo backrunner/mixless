@@ -58,18 +58,9 @@ unsafe impl Send for MusicStretch {}
 
 impl MusicStretch {
     pub fn new(sample_rate: f32) -> Self {
-        Self::with_block_seconds(sample_rate, 0.064)
-    }
-
-    /// Shorter 32 ms analysis window preserves kick/snare attack sharpness when
-    /// stretching an isolated drum stem independently at zero pitch shift.
-    pub fn new_transient(sample_rate: f32) -> Self {
-        Self::with_block_seconds(sample_rate, 0.032)
-    }
-
-    fn with_block_seconds(sample_rate: f32, block_seconds: f32) -> Self {
+        // 64 ms analysis / 8 ms hop balances pitch resolution and control latency.
         // Split computation spreads spectral work over successive process calls.
-        let block = ((sample_rate * block_seconds / 64.0).round() as usize).max(8) * 64;
+        let block = ((sample_rate * 0.064 / 64.0).round() as usize).max(8) * 64;
         let interval = block / 8;
         let handle = NonNull::new(unsafe { mixless_stretch_create(block as i32, interval as i32) })
             .expect("allocate music stretcher");

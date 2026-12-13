@@ -793,8 +793,6 @@ pub(super) fn carry(plan: &mut MixPlan, shape: &crate::ride::Shape, bpm: f32) {
     lanes.filter_a.hp_hz = line(hp, 20.);
     lanes.filter_a.lp_hz = line(lp, 20000.);
     lanes.fx_send_a = line(send, 0.);
-    let mut fx = fx;
-    fx.stem_mask = mixless_protocol::SendFx::VOCALS_ONLY;
     plan.send_fx = Some(fx);
     plan.requires_stems = true;
     plan.stem_mix = Some(result);

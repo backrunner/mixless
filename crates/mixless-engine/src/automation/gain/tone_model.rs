@@ -23,8 +23,10 @@ pub(super) fn solve(
     let mut derivative = [[[0.; 4]; 8]; 2];
     let (a, b) = xfader_gains(original.xf as f32 / 500. - 1., XfCurve::EqualPower, false);
     let route = [
-        a * original.decks[0].fader as f32 / 1000.,
-        b * original.decks[1].fader as f32 / 1000.,
+        (a * original.decks[0].post_gain as f32 / 1000.).min(1.0)
+            * (original.decks[0].fader as f32 / 1000.),
+        (b * original.decks[1].post_gain as f32 / 1000.).min(1.0)
+            * (original.decks[1].fader as f32 / 1000.),
     ];
     let strongest = route[0].max(route[1]).max(0.01);
     for d in 0..2 {

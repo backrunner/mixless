@@ -91,7 +91,6 @@ impl Engine {
         for gain in &slot.stem_stretch_gain {
             gain.store(1000, Ordering::Relaxed);
         }
-        slot.drum_stretch_gain.store(1000, Ordering::Relaxed);
         slot.stem_stretch_active.store(false, Ordering::Release);
     }
 }

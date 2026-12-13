@@ -1,5 +1,14 @@
 use super::*;
 use meter::{Metric, Reading};
+
+#[test]
+fn only_live_preparation_has_a_wall_clock_deadline() {
+    assert!(has_render_time(false, 7., 2.));
+    assert!(!has_render_time(false, 8., 2.));
+    assert!(!has_render_time(false, 10., 0.));
+    assert!(has_render_time(true, 12., 2.));
+}
+
 fn metric(p: f64) -> Metric {
     Metric {
         power: [p; 4],

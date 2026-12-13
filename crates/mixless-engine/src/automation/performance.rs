@@ -78,6 +78,10 @@ impl PerfShared {
         }
     }
 
+    pub(super) fn clear_taken_over(&self, deck_idx: usize) {
+        self.taken_over[deck_idx].store(0, Ordering::Release);
+    }
+
     pub(super) fn record_user_command(&self, cmd: &Command) {
         let (deck, mask) = match *cmd {
             Command::SetChannelFilter { deck, .. } | Command::SetFilter { deck, .. } => {

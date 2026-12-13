@@ -251,8 +251,8 @@ pub(super) fn rescue(ctx: &PlanContext<'_>, options: &PlannerOptions) -> Option<
                     failure_reason: None,
                     requires_stems: false,
                     send_fx: None,
-                    send_fx_b: None,
                     insert_a: None,
+                    drum_build: None,
                     incoming_varispeed: false,
                 };
                 if stem_pair {

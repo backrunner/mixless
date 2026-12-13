@@ -139,48 +139,6 @@ impl<'a> StemSource<'a> {
             coefficients,
         }
     }
-
-    /// Pitched stems only (vocals + instruments + bass), excluding drums.
-    pub fn pitched_only(original: &'a AudioBuffer, stems: &'a StemBuffer, gains: [f32; 4]) -> Self {
-        Self::new(original, Some(stems), [gains[0], 0.0, gains[2], gains[3]])
-    }
-
-    /// Masked subset of stems for per-stem FX sends (bit 0=V, 1=D, 2=I, 3=B).
-    pub fn masked(
-        original: &'a AudioBuffer,
-        stems: &'a StemBuffer,
-        gains: [f32; 4],
-        mask: u8,
-    ) -> Self {
-        let masked = std::array::from_fn(|i| if mask & (1 << i) != 0 { gains[i] } else { 0.0 });
-        Self::new(original, Some(stems), masked)
-    }
-}
-
-/// Isolated drum stem source for zero-pitch transient stretching.
-pub(crate) struct DrumOnlySource<'a> {
-    stems: &'a StemBuffer,
-    gain: f32,
-}
-
-impl<'a> DrumOnlySource<'a> {
-    pub fn new(stems: &'a StemBuffer, gain: f32) -> Self {
-        Self { stems, gain }
-    }
-}
-
-impl SampleSource for DrumOnlySource<'_> {
-    #[inline]
-    fn frames(&self) -> u64 {
-        self.stems.frames
-    }
-    #[inline]
-    fn sample(&self, i: usize) -> [f32; 2] {
-        [
-            self.stems.drums[i * 2] * self.gain,
-            self.stems.drums[i * 2 + 1] * self.gain,
-        ]
-    }
 }
 impl SampleSource for StemSource<'_> {
     #[inline]

@@ -2,6 +2,8 @@
 //! samples and atomics; replaced buffers are reclaimed by the host.
 use super::*;
 use mixless_protocol::{LaneId, MixPlan, MixPlanSummary, Polyline};
+#[path = "automation/drum_build.rs"]
+mod drum_build;
 #[path = "automation/gain.rs"]
 mod gain;
 #[path = "automation/performance.rs"]
@@ -32,13 +34,13 @@ pub(super) struct AutomationShared {
     pub(super) progress: AtomicU32,
     pub(super) plan_id: AtomicU64,
     pub(super) cancelled: AtomicU32,
+    pub(super) rejoin: AtomicU32,
     /// A solo pitch move depends on its masking controls and source clock.
     recovery_dependencies: AtomicU32,
     recovery_pitch: AtomicU32,
     /// With key lock off, a solo tempo glide is also a pitch move.
     recovery_rate: AtomicU32,
     pub(super) gain_cancelled: AtomicBool,
-    pub(super) dual_sends: AtomicBool,
     gain_revision: AtomicU64,
     skip: AtomicBool,
     perf: performance::PerfShared,
@@ -51,6 +53,11 @@ impl AutomationShared {
 
     pub(super) fn eq_taken_over(&self, index: usize) -> bool {
         self.cancelled.load(Ordering::Acquire) & bit(index, 1) != 0
+    }
+
+    pub(super) fn rate_automated(&self, index: usize) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && self.cancelled.load(Ordering::Acquire) & bit(index, 4) == 0
     }
 
     fn cancel_lanes(&self, mut mask: u32) {
@@ -83,7 +90,51 @@ pub(super) struct AutomationRt {
     send_restore: Option<SendRestore>,
     /// The outgoing deck's insert, held while a planned roll plays.
     insert_restore: Option<(usize, super::fx::SavedFx)>,
+    rejoin: RejoinRt,
     perf: performance::PerfRt,
+}
+#[derive(Clone, Copy, Default)]
+struct DeckRejoin {
+    gain: u32,
+    fader: u32,
+    post_gain: u32,
+    eq: [u32; 3],
+    filter: u32,
+    send: u32,
+    rate: u32,
+    pitch: u32,
+    stems: [u32; 4],
+}
+#[derive(Clone, Copy, Default)]
+struct RejoinRt {
+    mask: u32,
+    remaining: usize,
+    total: usize,
+    xf: u32,
+    decks: [DeckRejoin; 2],
+}
+fn lerp_u32(from: u32, to: u32, alpha: f32) -> u32 {
+    (from as f32 + (to as f32 - from as f32) * alpha)
+        .round()
+        .max(0.0) as u32
+}
+impl RejoinRt {
+    fn step_alpha(&self) -> f32 {
+        if self.remaining <= STEP || self.total == 0 {
+            1.0
+        } else {
+            let done = self.total.saturating_sub(self.remaining) + STEP;
+            let t = (done as f32 / self.total as f32).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+    }
+
+    fn advance(&mut self) {
+        self.remaining = self.remaining.saturating_sub(STEP);
+        if self.remaining == 0 {
+            self.mask = 0;
+        }
+    }
 }
 /// The user's sends, held while a planned tail effect rings out.
 struct SendRestore {
@@ -102,15 +153,17 @@ struct DeckPoint {
     // Original EQ and stem envelopes remain available for cancellation.
     tone_compensation: [i32; 7],
     fader: u32,
+    post_gain: u32,
     eq: [u32; 3],
     filter: u32,
     send: u32,
     rate: u32,
+    display_rate: u32,
+    display_bpm_milli: u32,
     pitch: u32,
     loop_on: bool,
     scratch_touch: bool,
     scratch_target: u64,
-    expected_source_sec: f32,
 }
 #[derive(Clone, Copy)]
 struct Point {
@@ -133,6 +186,7 @@ struct DensePlan {
     overlap_frames: usize,
     handoff_frame: Option<usize>,
     insert_frame: Option<usize>,
+    drum_build: Option<drum_build::Build>,
     total_frames: usize,
     sample_rate: u32,
     points: Vec<Point>,
@@ -255,6 +309,11 @@ impl DensePlan {
             return Err(invalid());
         }
         let last_bar = plan.clock.nodes.last().ok_or_else(invalid)?.0;
+        let overlap_bar = plan.overlap_end_bar();
+        if overlap_bar > last_bar + 0.001 {
+            return Err(invalid());
+        }
+        let overlap_sec = plan.clock.sample(overlap_bar);
         if plan.stages.iter().any(|s| {
             !s.start_bar.is_finite()
                 || !s.end_bar.is_finite()
@@ -312,9 +371,7 @@ impl DensePlan {
                 return Err(invalid());
             }
         }
-        if plan.send_fx.is_some_and(|fx| !fx.valid())
-            || plan.send_fx_b.is_some_and(|fx| !fx.valid())
-        {
+        if plan.send_fx.is_some_and(|fx| !fx.valid()) {
             return Err(invalid());
         }
         if plan
@@ -411,8 +468,14 @@ impl DensePlan {
                 "automix plan requires stem playback on both decks",
             ));
         }
+        let outgoing_grid = a.beat_grid.lock().ok().and_then(|g| g.clone());
+        let incoming_grid = b.beat_grid.lock().ok().and_then(|g| g.clone());
+        let outgoing_fallback_bpm = a.bpm_milli.load(Ordering::Relaxed) as f32 / 100.0;
+        let incoming_fallback_bpm = b.bpm_milli.load(Ordering::Relaxed) as f32 / 100.0;
         for j in 0..=total_frames.div_ceil(STEP) {
             let u = bar_at(&plan.clock, (j * STEP).min(total_frames) as f32 / sr as f32);
+            let xf_val = lanes.xfader.sample(u);
+            let (xf_a, xf_b) = xfader_gains(xf_val, XfCurve::EqualPower, false);
             let mut decks = std::array::from_fn(|index| {
                 let (gain, eq, filter, send, rate, pitch, loop_op) = if index == 0 {
                     (
@@ -457,7 +520,21 @@ impl DensePlan {
                     } else {
                         0.
                     };
-                let attenuation = if modern { (level - trim).min(0.) } else { 0. };
+                let delta = level - trim;
+                let attenuation = if modern { delta.min(0.) } else { 0. };
+                let xf_gain = if index == 0 { xf_a } else { xf_b };
+                // Cancel equal-power crossfader dip post-limiter instead of driving
+                // pre-limiter TRIM into the channel limiter during centered overlaps.
+                let max_post_comp_db = if modern && xf_gain > 0.05 {
+                    (-20.0 * xf_gain.log10()).clamp(0.0, 6.0)
+                } else {
+                    0.0
+                };
+                let post_comp_db = if modern {
+                    delta.clamp(0.0, max_post_comp_db)
+                } else {
+                    0.0
+                };
                 let base_fader = if index == 0 { fader_a } else { fader_b };
                 DeckPoint {
                     stems: plan
@@ -468,10 +545,11 @@ impl DensePlan {
                             let lines = if index == 0 { &s.outgoing } else { &s.incoming };
                             std::array::from_fn(|i| (lines[i].sample(u) * 1000.).round() as u32)
                         }),
-                    gain: db(level - attenuation),
+                    gain: db(level - attenuation - post_comp_db),
                     compensation: 0,
                     tone_compensation: [0; 7],
                     fader: (base_fader * db_to_lin(attenuation) * 1000.).round() as u32,
+                    post_gain: (db_to_lin(post_comp_db) * 1000.).round() as u32,
                     eq: [
                         db(eq.low.sample(u)),
                         db(eq.mid.sample(u)),
@@ -480,6 +558,8 @@ impl DensePlan {
                     filter: ((amount + 1.0) * 500.0).round() as u32,
                     send: (send.sample(u) * 1000.0).round() as u32,
                     rate: (rate.sample(u) * 1_000_000.0).round() as u32,
+                    display_rate: (rate.sample(u) * 1_000_000.0).round() as u32,
+                    display_bpm_milli: 0,
                     pitch: ((pitch.sample(u) + 24.0) * 100.0).round() as u32,
                     loop_on: loop_op.as_ref().is_some_and(|op| {
                         // Release in the control block containing the final
@@ -531,43 +611,74 @@ impl DensePlan {
                             0
                         }
                     },
-                    expected_source_sec: f32::NAN,
                 }
             });
-            let overlap = plan.clock.sample(summary.length_bars as f32) as f64;
+            let overlap = overlap_sec as f64;
             let sec = (j * STEP).min(total_frames) as f64 / sr as f64;
             if sec >= plan.clock.sample(plan.incoming_start_bar) as f64
                 && sec < overlap
                 && !plan.incoming_source.nodes.is_empty()
             {
                 let next_sec = ((j * STEP + STEP) as f64 / sr as f64).min(overlap);
-                let src_now = source_at_seconds(&plan, &plan.incoming_source, sec);
-                let rate = (source_at_seconds(&plan, &plan.incoming_source, next_sec) - src_now)
+                let rate = (source_at_seconds(&plan, &plan.incoming_source, next_sec)
+                    - source_at_seconds(&plan, &plan.incoming_source, sec))
                     / (next_sec - sec);
                 if !rate.is_finite() || !(0.4999..=2.0001).contains(&rate) {
                     return Err(invalid());
                 }
                 decks[1].rate = (rate.clamp(0.5, 2.0) * 1_000_000.0).round() as u32;
-                if !decks[1].loop_on && !decks[1].scratch_touch && lanes.loop_b.is_none() {
-                    decks[1].expected_source_sec = src_now as f32;
-                }
             }
             if sec < overlap && !plan.outgoing_source.nodes.is_empty() {
                 let next_sec = ((j * STEP + STEP) as f64 / sr as f64).min(overlap);
-                let src_now = source_at_seconds(&plan, &plan.outgoing_source, sec);
-                let rate = (source_at_seconds(&plan, &plan.outgoing_source, next_sec) - src_now)
+                let rate = (source_at_seconds(&plan, &plan.outgoing_source, next_sec)
+                    - source_at_seconds(&plan, &plan.outgoing_source, sec))
                     / (next_sec - sec);
                 if !rate.is_finite() || !(0.4999..=2.0001).contains(&rate) {
                     return Err(invalid());
                 }
                 decks[0].rate = (rate.clamp(0.5, 2.0) * 1_000_000.0).round() as u32;
-                if !decks[0].loop_on && !decks[0].scratch_touch && lanes.loop_a.is_none() {
-                    decks[0].expected_source_sec = src_now as f32;
+            }
+            let master_bpm = if !plan.master_bpm.nodes.is_empty() {
+                plan.master_bpm.sample(u)
+            } else {
+                0.0
+            };
+            if sec < overlap && master_bpm.is_finite() && master_bpm > 0.0 {
+                let a_sec = if !plan.outgoing_source.nodes.is_empty() {
+                    source_at_seconds(&plan, &plan.outgoing_source, sec)
+                } else {
+                    plan.t_in_a as f64
+                };
+                let a_nat = outgoing_grid
+                    .as_ref()
+                    .map(|g| g.display_bpm(a_sec))
+                    .unwrap_or(outgoing_fallback_bpm);
+                let a_nom = a_nat * (decks[0].display_rate as f32 / 1_000_000.0);
+                if a_nom <= 0.0 || (a_nom / master_bpm - 1.0).abs() < 0.015 {
+                    decks[0].display_bpm_milli = (master_bpm * 1000.0).round() as u32;
+                }
+                let b_sec = if !plan.incoming_source.nodes.is_empty() {
+                    source_at_seconds(&plan, &plan.incoming_source, sec)
+                } else {
+                    plan.t_in_b as f64
+                };
+                let b_nat = incoming_grid
+                    .as_ref()
+                    .map(|g| g.display_bpm(b_sec))
+                    .unwrap_or(incoming_fallback_bpm);
+                let b_nom = b_nat * (decks[1].display_rate as f32 / 1_000_000.0);
+                if b_nom > 0.0 {
+                    if let Some(factor) = [1.0f32, 0.5, 2.0]
+                        .into_iter()
+                        .find(|&f| (b_nom / (master_bpm * f) - 1.0).abs() < 0.015)
+                    {
+                        decks[1].display_bpm_milli = (master_bpm * factor * 1000.0).round() as u32;
+                    }
                 }
             }
             points.push(Point {
                 tempo: plan.master_bpm.sample(u),
-                xf: ((lanes.xfader.sample(u) + 1.0) * 500.0).round() as u32,
+                xf: ((xf_val + 1.0) * 500.0).round() as u32,
                 decks,
             });
         }
@@ -590,11 +701,11 @@ impl DensePlan {
                 * b.src_sr.load(Ordering::Relaxed) as f64
                 * 65536.0)
                 .round() as u64,
-            overlap_frames: (plan.clock.sample(summary.length_bars as f32) * sr as f32).round()
-                as usize,
+            overlap_frames: (overlap_sec * sr as f32).round() as usize,
             handoff_frame: plan
                 .handoff_bar
                 .map(|bar| (plan.clock.sample(bar) * sr as f32).round() as usize),
+            drum_build: drum_build::Build::prepare(&plan, b, sr)?,
             insert_frame: plan
                 .insert_a
                 .map(|fx| (plan.clock.sample(fx.on_bar) * sr as f32).round() as usize),
@@ -746,6 +857,32 @@ impl Engine {
             .control
             .lock()
             .expect("publish automation");
+        self.commit_plan_locked(prepared)
+    }
+
+    /// Replace a pending transition on the same decks without disarming it
+    /// first. A slow preparation, skip or changed plan leaves playback alone.
+    pub fn replace_armed_plan(
+        &self,
+        expected_id: u64,
+        prepared: PreparedMix,
+        lead_seconds: f32,
+    ) -> Result<bool, EngineError> {
+        let auto = &self.shared.automation;
+        let _control = auto.control.lock().expect("replace armed plan");
+        let dense = &prepared.0;
+        let pair = dense.plan.summary.as_ref().unwrap().pair;
+        if auto.plan_id.load(Ordering::Acquire) != expected_id
+            || !self.can_replace_armed(dense.outgoing, pair, lead_seconds, dense.start_frame)
+        {
+            return Ok(false);
+        }
+        self.commit_plan_locked(prepared)?;
+        Ok(true)
+    }
+
+    // The caller holds the same control gate as the audio callback.
+    fn commit_plan_locked(&self, prepared: PreparedMix) -> Result<(), EngineError> {
         let dense = prepared.0;
         let pair = dense.plan.summary.as_ref().unwrap().pair;
         let a = &self.shared.decks[dense.outgoing];
@@ -758,6 +895,10 @@ impl Engine {
         if a.track_id.load(Ordering::Relaxed) != pair.0 .0 as u64
             || b.track_id.load(Ordering::Relaxed) != pair.1 .0 as u64
             || b.playing.load(Ordering::Relaxed)
+            || dense
+                .drum_build
+                .as_ref()
+                .is_some_and(|roll| !roll.matches(b))
             || dense.sample_rate != self.shared.sample_rate.load(Ordering::Relaxed)
         {
             return Err(EngineError::Protocol("automix decks changed"));
@@ -779,12 +920,20 @@ impl Engine {
             b.reverse.store(false, Ordering::Relaxed);
             self.shared.configure_loop(1 - dense.outgoing, 4., false);
         }
+        a.automix_display_rate_micro.store(0, Ordering::Relaxed);
+        a.automix_display_bpm_milli.store(0, Ordering::Relaxed);
         b.rate_micro.store(staged.rate, Ordering::Relaxed);
+        b.automix_display_rate_micro
+            .store(staged.display_rate, Ordering::Relaxed);
+        b.automix_display_bpm_milli
+            .store(staged.display_bpm_milli, Ordering::Relaxed);
         b.pitch_centi.store(staged.pitch, Ordering::Relaxed);
         b.keylock
             .store(!dense.plan.incoming_varispeed, Ordering::Relaxed);
         b.gain_milli.store(staged.gain, Ordering::Relaxed);
         b.fader.store(staged.fader, Ordering::Relaxed);
+        b.automix_post_milli
+            .store(staged.post_gain, Ordering::Relaxed);
         b.filter_milli.store(staged.filter, Ordering::Relaxed);
         b.send_milli.store(0, Ordering::Relaxed);
         for band in 0..3 {
@@ -798,7 +947,7 @@ impl Engine {
             b.stem_gain[3].store(stems[3], Ordering::Relaxed);
         }
         let shared = &self.shared.automation;
-        let overlap_bar = dense.plan.summary.as_ref().unwrap().length_bars as f32;
+        let overlap_bar = dense.plan.overlap_end_bar();
         let pitch = &dense.plan.lanes.pitch_b;
         let recovers = pitch.nodes.iter().any(|&(u, value)| {
             u > overlap_bar && (value - pitch.sample(overlap_bar)).abs() > 0.005
@@ -847,6 +996,7 @@ impl Engine {
             retired.push(old);
         }
         shared.cancelled.store(0, Ordering::Release);
+        shared.rejoin.store(0, Ordering::Release);
         shared.gain_cancelled.store(!gain_valid, Ordering::Release);
         for slot in [a, b] {
             slot.automix_gain_centi.store(0, Ordering::Relaxed);
@@ -901,17 +1051,33 @@ impl Engine {
         pair: (mixless_protocol::TrackId, mixless_protocol::TrackId),
         lead_seconds: f32,
     ) -> bool {
+        let auto = &self.shared.automation;
+        let _control = auto.control.lock().expect("replace armed plan");
+        if !self.can_replace_armed(outgoing.index(), pair, lead_seconds, f64::INFINITY) {
+            return false;
+        }
+        auto.suppress_resume.store(true, Ordering::Release);
+        auto.enabled.store(false, Ordering::Release);
+        true
+    }
+
+    fn can_replace_armed(
+        &self,
+        outgoing: usize,
+        pair: (mixless_protocol::TrackId, mixless_protocol::TrackId),
+        lead_seconds: f32,
+        new_start_frame: f64,
+    ) -> bool {
         if !lead_seconds.is_finite() || lead_seconds < 0. {
             return false;
         }
         let auto = &self.shared.automation;
-        let _control = auto.control.lock().expect("replace armed plan");
         let published = auto.published.lock().expect("replace armed plan");
         let Some(plan) = published.as_ref() else {
             return false;
         };
-        let a = &self.shared.decks[outgoing.index()];
-        let b = &self.shared.decks[1 - outgoing.index()];
+        let a = &self.shared.decks[outgoing];
+        let b = &self.shared.decks[1 - outgoing];
         let margin = lead_seconds as f64
             * a.src_sr.load(Ordering::Relaxed) as f64
             * a.rate_micro.load(Ordering::Relaxed) as f64
@@ -920,20 +1086,19 @@ impl Engine {
             || auto.paused.load(Ordering::Acquire)
             || auto.skip.load(Ordering::Acquire)
             || f32::from_bits(auto.progress.load(Ordering::Acquire)) > 0.
-            || plan.outgoing != outgoing.index()
+            || plan.outgoing != outgoing
             || plan.plan.summary.as_ref().map(|s| s.pair) != Some(pair)
             || a.track_id.load(Ordering::Acquire) != pair.0 .0 as u64
             || b.track_id.load(Ordering::Acquire) != pair.1 .0 as u64
             || !a.playing.load(Ordering::Acquire)
             || b.playing.load(Ordering::Acquire)
-            || a.playhead_frames() + margin >= plan.start_frame
+            || a.playhead_frames() + margin >= plan.start_frame.min(new_start_frame)
         {
             return false;
         }
-        auto.suppress_resume.store(true, Ordering::Release);
-        auto.enabled.store(false, Ordering::Release);
         true
     }
+
     pub fn takeover_lane(&self, lane: LaneId) {
         let _control = self
             .shared
@@ -1039,9 +1204,6 @@ impl Engine {
                 | Command::SetFx { .. }
                 | Command::SetFxBypass { .. }
                 | Command::SetFxSend { .. }
-                | Command::SetMaster { .. }
-                | Command::SetMasterGain { .. }
-                | Command::SetMasterChain { .. }
                 | Command::StopAutomix
         ) {
             // Loading the exact PCM used by prepare_replacement stops the
@@ -1071,7 +1233,12 @@ impl Engine {
                 bit(deck.index(), 2)
             }
             Command::SetFxSend { deck, .. } => bit(deck.index(), 3),
-            Command::SetRate { deck, .. } | Command::Sync { deck, .. } => bit(deck.index(), 4),
+            Command::SetRate { deck, .. } | Command::Sync { deck, .. } => {
+                let s = &self.shared.decks[deck.index()];
+                s.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                s.automix_display_bpm_milli.store(0, Ordering::Relaxed);
+                bit(deck.index(), 4)
+            }
             Command::SetPitchSemitones { deck, .. } | Command::SetKeyLock { deck, .. } => {
                 bit(deck.index(), 5)
             }
@@ -1085,6 +1252,21 @@ impl Engine {
             }
             Command::ResumeAutomix => {
                 auto.paused.store(false, Ordering::Release);
+                0
+            }
+            Command::RestoreAutomix => {
+                if auto.enabled.load(Ordering::Acquire) {
+                    let restored = auto.cancelled.swap(0, Ordering::AcqRel);
+                    if restored != 0 {
+                        self.shared.clear_sync();
+                        if let Ok(published) = auto.published.lock() {
+                            if let Some(plan) = published.as_ref() {
+                                auto.perf.clear_taken_over(plan.outgoing);
+                            }
+                        }
+                        auto.rejoin.fetch_or(restored, Ordering::AcqRel);
+                    }
+                }
                 0
             }
             Command::SkipAutomix => {
@@ -1106,13 +1288,19 @@ impl Engine {
             | Command::SetBrake { on: true, .. } => {
                 auto.enabled.store(false, Ordering::Release);
                 auto.paused.store(false, Ordering::Release);
-                for slot in &self.shared.decks {
+                auto.rejoin.store(0, Ordering::Release);
+                for (i, slot) in self.shared.decks.iter().enumerate() {
+                    if auto.cancelled.load(Ordering::Acquire) & bit(i, 4) == 0 {
+                        let nominal = slot.automix_display_rate_micro.load(Ordering::Relaxed);
+                        if nominal > 0 {
+                            slot.rate_micro.store(nominal, Ordering::Relaxed);
+                        }
+                    }
+                    slot.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                    slot.automix_display_bpm_milli.store(0, Ordering::Relaxed);
                     slot.automix_cue.store(0, Ordering::Relaxed);
                     slot.stem_stretch_active.store(false, Ordering::Release);
-                    slot.drum_pitch_preserve.store(false, Ordering::Release);
-                    slot.send_stem_mask.store(0, Ordering::Relaxed);
                 }
-                auto.dual_sends.store(false, Ordering::Release);
                 0
             }
             _ => 0,
@@ -1121,12 +1309,7 @@ impl Engine {
     }
 }
 impl Shared {
-    fn automation_tick(
-        &self,
-        rt: &mut AutomationRt,
-        stretch_latency: [usize; 2],
-        drum_stretch_latency: [usize; 2],
-    ) -> bool {
+    fn automation_tick(&self, rt: &mut AutomationRt, stretch_latency: [usize; 2]) -> bool {
         let auto = &self.automation;
         let Ok(_control) = auto.control.try_lock() else {
             return false;
@@ -1134,10 +1317,9 @@ impl Shared {
         if !auto.enabled.load(Ordering::Acquire) {
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
-                deck.drum_pitch_preserve.store(false, Ordering::Release);
-                deck.send_stem_mask.store(0, Ordering::Relaxed);
+                deck.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                deck.automix_display_bpm_milli.store(0, Ordering::Relaxed);
             }
-            auto.dual_sends.store(false, Ordering::Release);
             if rt.paused {
                 if let Some(plan) = rt
                     .plan
@@ -1157,6 +1339,7 @@ impl Shared {
             }
             rt.clock_deck = None;
             rt.tempo = None;
+            rt.rejoin = RejoinRt::default();
             return false;
         }
         if let Ok(published) = auto.published.try_lock() {
@@ -1169,6 +1352,7 @@ impl Shared {
                     rt.start_overshoot_sec = 0.0;
                     rt.paused = false;
                     rt.clock_deck = None;
+                    rt.rejoin = RejoinRt::default();
                 }
             }
         }
@@ -1184,10 +1368,10 @@ impl Shared {
         {
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
-                deck.drum_pitch_preserve.store(false, Ordering::Release);
-                deck.send_stem_mask.store(0, Ordering::Relaxed);
+                deck.automix_post_milli.store(1000, Ordering::Relaxed);
+                deck.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                deck.automix_display_bpm_milli.store(0, Ordering::Relaxed);
             }
-            auto.dual_sends.store(false, Ordering::Release);
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1205,7 +1389,30 @@ impl Shared {
             }
             rt.paused = false;
         }
+        let cancelled = auto.cancelled.load(Ordering::Acquire);
+        rt.rejoin.mask &= !cancelled;
+        let new_rejoin = auto.rejoin.swap(0, Ordering::AcqRel);
+        if new_rejoin != 0 {
+            self.begin_rejoin(&mut rt.rejoin, plan, new_rejoin, cancelled, paused);
+        }
         if paused {
+            if rt.rejoin.mask != 0 {
+                if !rt.started {
+                    self.step_prestart_rejoin(&mut rt.rejoin, plan, 1.0);
+                } else {
+                    let idx = (rt.elapsed / STEP).min(plan.points.len() - 1);
+                    self.apply_plan_point(
+                        plan,
+                        idx,
+                        rt.elapsed,
+                        stretch_latency,
+                        cancelled,
+                        &rt.rejoin,
+                        Some(1.0),
+                    );
+                }
+                rt.rejoin = RejoinRt::default();
+            }
             return false;
         }
         let skip = auto.skip.swap(false, Ordering::AcqRel);
@@ -1217,6 +1424,11 @@ impl Shared {
             }
             if !skip && !natural_end && a.playhead_frames() + 0.5 < plan.start_frame {
                 self.tick_performance(&mut rt.perf, plan.outgoing);
+                if rt.rejoin.mask != 0 {
+                    let alpha = rt.rejoin.step_alpha();
+                    self.step_prestart_rejoin(&mut rt.rejoin, plan, alpha);
+                    rt.rejoin.advance();
+                }
                 return false;
             }
             self.handoff_performance(&mut rt.perf, plan.outgoing);
@@ -1234,38 +1446,15 @@ impl Shared {
             if let Some(restore) = rt.send_restore.take() {
                 self.restore_sends(&restore);
             }
-            a.send_stem_mask.store(
-                plan.plan.send_fx.map_or(0, |fx| fx.stem_mask),
-                Ordering::Relaxed,
-            );
-            b.send_stem_mask.store(
-                plan.plan.send_fx_b.map_or(0, |fx| fx.stem_mask),
-                Ordering::Relaxed,
-            );
-            if plan.plan.send_fx.is_some() || plan.plan.send_fx_b.is_some() {
+            if let Some(fx) = &plan.plan.send_fx {
                 let saved = [self.sends[0].save(), self.sends[1].save()];
-                let mut tail_sec = 0.0f32;
-                let mut kind_a = self.sends[0].kind.load(Ordering::Acquire);
-                if let Some(fx) = &plan.plan.send_fx {
-                    self.sends[0].apply_send(fx);
-                    tail_sec = tail_sec.max(fx.tail_seconds);
-                    kind_a = fx.kind as u32;
-                } else {
-                    self.sends[0].bypass.store(true, Ordering::Release);
-                }
-                if let Some(fx_b) = &plan.plan.send_fx_b {
-                    self.sends[1].apply_send(fx_b);
-                    tail_sec = tail_sec.max(fx_b.tail_seconds);
-                    auto.dual_sends.store(true, Ordering::Release);
-                } else {
-                    // Only the planned tail may colour the transition.
-                    self.sends[1].bypass.store(true, Ordering::Release);
-                    auto.dual_sends.store(false, Ordering::Release);
-                }
+                self.sends[0].apply_send(fx);
+                // Only the planned tail may colour the transition.
+                self.sends[1].bypass.store(true, Ordering::Release);
                 rt.send_restore = Some(SendRestore {
                     saved,
-                    kind: kind_a,
-                    tail_frames: (tail_sec * plan.sample_rate as f32) as usize,
+                    kind: fx.kind as u32,
+                    tail_frames: (fx.tail_seconds * plan.sample_rate as f32) as usize,
                     remaining: None,
                 });
             } else if plan
@@ -1285,9 +1474,13 @@ impl Shared {
             self.xf_curve.store(1, Ordering::Relaxed);
             self.xf_reverse.store(false, Ordering::Relaxed);
 
-            a.keylock.store(true, Ordering::Relaxed);
-            b.keylock
-                .store(!plan.plan.incoming_varispeed, Ordering::Relaxed);
+            if cancelled & bit(plan.outgoing, 5) == 0 {
+                a.keylock.store(true, Ordering::Relaxed);
+            }
+            if cancelled & bit(1 - plan.outgoing, 5) == 0 {
+                b.keylock
+                    .store(!plan.plan.incoming_varispeed, Ordering::Relaxed);
+            }
             for slot in [a, b] {
                 slot.reverse.store(false, Ordering::Relaxed);
             }
@@ -1358,153 +1551,28 @@ impl Shared {
         let point = plan.points[idx];
         rt.tempo = (point.tempo > 0.).then_some(point.tempo);
         let cancelled = auto.cancelled.load(Ordering::Acquire);
-        if cancelled & XF == 0 {
-            self.xfader.store(
-                if plan.outgoing == 0 {
-                    point.xf
-                } else {
-                    1000 - point.xf
-                },
-                Ordering::Relaxed,
-            );
-        }
-        for (relative, p) in point.decks.into_iter().enumerate() {
-            let index = if relative == 0 {
-                plan.outgoing
+        rt.rejoin.mask &= !cancelled;
+        let rejoin_alpha = (rt.rejoin.mask != 0).then(|| {
+            if rt.elapsed >= plan.total_frames {
+                1.0
             } else {
-                1 - plan.outgoing
-            };
-            let s = &self.decks[index];
-            s.automix_gain_centi.store(
-                if auto.gain_cancelled.load(Ordering::Acquire) {
-                    0
-                } else {
-                    p.compensation
-                },
-                Ordering::Relaxed,
-            );
-            for (i, value) in s.automix_tone_centi.iter().enumerate() {
-                value.store(
-                    if auto.gain_cancelled.load(Ordering::Acquire) {
-                        0
-                    } else {
-                        p.tone_compensation[i]
-                    },
-                    Ordering::Relaxed,
-                );
+                rt.rejoin.step_alpha()
             }
-            if let Some(stems) = p.stems {
-                let adv_idx = ((rt.elapsed + stretch_latency[index]).min(plan.total_frames) / STEP)
-                    .min(plan.points.len() - 1);
-                let adv_stems = plan.points[adv_idx].decks[relative].stems.unwrap_or(stems);
-                let drum_adv_idx =
-                    ((rt.elapsed + drum_stretch_latency[index]).min(plan.total_frames) / STEP)
-                        .min(plan.points.len() - 1);
-                let adv_drum = plan.points[drum_adv_idx].decks[relative]
-                    .stems
-                    .unwrap_or(stems)[1];
-                let mut any_stem_auto = false;
-                for i in 0..4 {
-                    if cancelled & bit(index, 7 + i) == 0 {
-                        s.stem_gain[i].store(stems[i], Ordering::Relaxed);
-                        s.stem_stretch_gain[i].store(adv_stems[i], Ordering::Relaxed);
-                        if i == 1 {
-                            s.drum_stretch_gain.store(adv_drum, Ordering::Relaxed);
-                        }
-                        any_stem_auto = true;
-                    } else {
-                        let manual = s.stem_gain[i].load(Ordering::Relaxed);
-                        s.stem_stretch_gain[i].store(manual, Ordering::Relaxed);
-                        if i == 1 {
-                            s.drum_stretch_gain.store(manual, Ordering::Relaxed);
-                        }
-                    }
-                }
-                s.stem_stretch_active
-                    .store(any_stem_auto, Ordering::Release);
+        });
+        self.apply_plan_point(
+            plan,
+            idx,
+            rt.elapsed,
+            stretch_latency,
+            cancelled,
+            &rt.rejoin,
+            rejoin_alpha,
+        );
+        if rt.rejoin.mask != 0 {
+            if rt.elapsed >= plan.total_frames {
+                rt.rejoin = RejoinRt::default();
             } else {
-                s.stem_stretch_active.store(false, Ordering::Release);
-            }
-            if cancelled & bit(index, 0) == 0 {
-                s.gain_milli.store(p.gain, Ordering::Relaxed);
-                s.fader.store(p.fader, Ordering::Relaxed);
-            }
-            if cancelled & bit(index, 1) == 0 {
-                for band in 0..3 {
-                    s.eq_db[band].store(p.eq[band], Ordering::Relaxed);
-                    s.eq_kill[band].store(false, Ordering::Relaxed);
-                }
-            }
-            if cancelled & bit(index, 2) == 0 {
-                s.filter_milli.store(p.filter, Ordering::Relaxed);
-            }
-            if cancelled & bit(index, 3) == 0 {
-                s.send_milli.store(p.send, Ordering::Relaxed);
-            }
-            if cancelled & bit(index, 4) == 0 {
-                // Closed-loop micro-PLL during synchronized overlaps keeps both
-                // decks phase-locked across stretcher/resampler boundaries without
-                // disturbing final settled rate or unlocked pitch fidelity.
-                let mut rate_micro = p.rate;
-                if !skip
-                    && rt.elapsed + STEP < plan.overlap_frames
-                    && p.expected_source_sec.is_finite()
-                    && !p.loop_on
-                    && !p.scratch_touch
-                    && s.playing.load(Ordering::Relaxed)
-                    && !s.seek_pending.load(Ordering::Acquire)
-                {
-                    let src_sr = s.src_sr.load(Ordering::Relaxed).max(1) as f64;
-                    let actual_sec = s.playhead_frames() / src_sr;
-                    let expected_sec = p.expected_source_sec as f64
-                        + rt.start_overshoot_sec * (p.rate as f64 / 1_000_000.0);
-                    let err = expected_sec - actual_sec;
-                    if err.abs() > 0.00015 && err.abs() < 0.05 {
-                        let max_bend = if relative == 1 && plan.plan.incoming_varispeed {
-                            0.003
-                        } else {
-                            0.008
-                        };
-                        let corr = (1.0 + err * 4.0).clamp(1.0 - max_bend, 1.0 + max_bend);
-                        rate_micro =
-                            (p.rate as f64 * corr).round().clamp(500_000.0, 2_000_000.0) as u32;
-                    }
-                }
-                s.rate_micro.store(rate_micro, Ordering::Relaxed);
-            }
-            if cancelled & bit(index, 5) == 0 {
-                s.pitch_centi.store(p.pitch, Ordering::Relaxed);
-                // Preserve drum pitch at 0 semitones during transposed AutoMix
-                // playback whenever aligned stems are attached.
-                let pitch_active =
-                    p.pitch != 2400 && !(relative == 1 && plan.plan.incoming_varispeed);
-                s.drum_pitch_preserve
-                    .store(pitch_active && s.stems_ready(), Ordering::Release);
-            }
-            if cancelled & bit(index, 6) == 0 {
-                let op = if relative == 0 {
-                    &plan.plan.lanes.loop_a
-                } else {
-                    &plan.plan.lanes.loop_b
-                };
-                if let Some(op) = op {
-                    s.loop_start
-                        .store(op.start_src_frame * 65536, Ordering::Relaxed);
-                    s.loop_length_frames
-                        .store(op.length_src_frames, Ordering::Relaxed);
-                    s.loop_sixteenths
-                        .store(op.length_bars as u32 * 64, Ordering::Relaxed);
-                }
-                s.loop_on.store(p.loop_on, Ordering::Relaxed);
-            }
-            if p.scratch_touch {
-                s.jog_target
-                    .store(p.scratch_target * 65536, Ordering::Release);
-                s.jog_touch.store(true, Ordering::Release);
-            } else if (relative == 0 && plan.plan.lanes.scratch_a.is_some())
-                || (relative == 1 && plan.plan.lanes.scratch_b.is_some())
-            {
-                s.jog_touch.store(false, Ordering::Release);
+                rt.rejoin.advance();
             }
         }
         rt.clock_deck = Some(
@@ -1539,16 +1607,17 @@ impl Shared {
             // hand the deck back with key lock on. Off that speed it stays
             // unlocked, so the pitch the listener hears does not jump.
             if plan.plan.incoming_varispeed
+                && cancelled & bit(1 - plan.outgoing, 5) == 0
                 && b.rate_micro.load(Ordering::Relaxed).abs_diff(1_000_000) <= 100
             {
                 b.keylock.store(true, Ordering::Relaxed);
             }
             for deck in &self.decks {
                 deck.stem_stretch_active.store(false, Ordering::Release);
-                deck.drum_pitch_preserve.store(false, Ordering::Release);
-                deck.send_stem_mask.store(0, Ordering::Relaxed);
+                deck.automix_post_milli.store(1000, Ordering::Relaxed);
+                deck.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                deck.automix_display_bpm_milli.store(0, Ordering::Relaxed);
             }
-            auto.dual_sends.store(false, Ordering::Release);
             auto.enabled.store(false, Ordering::Release);
             return false;
         }
@@ -1557,6 +1626,332 @@ impl Shared {
             a.playing.load(Ordering::Relaxed)
         } else {
             b.playing.load(Ordering::Relaxed)
+        }
+    }
+    fn begin_rejoin(
+        &self,
+        rejoin: &mut RejoinRt,
+        plan: &DensePlan,
+        new_mask: u32,
+        cancelled: u32,
+        instant: bool,
+    ) {
+        let combined = (rejoin.mask | new_mask) & !cancelled;
+        if combined == 0 {
+            *rejoin = RejoinRt::default();
+            return;
+        }
+        if combined & XF != 0 {
+            let raw = self.xfader.load(Ordering::Relaxed);
+            rejoin.xf = if self.xf_reverse.load(Ordering::Relaxed) {
+                1000u32.saturating_sub(raw)
+            } else {
+                raw
+            };
+            self.xf_reverse.store(false, Ordering::Relaxed);
+            self.xf_curve.store(1, Ordering::Relaxed);
+        }
+        for index in 0..2 {
+            let s = &self.decks[index];
+            let d = &mut rejoin.decks[index];
+            d.gain = s.gain_milli.load(Ordering::Relaxed);
+            d.fader = s.fader.load(Ordering::Relaxed);
+            d.post_gain = s.automix_post_milli.load(Ordering::Relaxed);
+            for band in 0..3 {
+                if combined & bit(index, 1) != 0 && s.eq_kill[band].load(Ordering::Relaxed) {
+                    d.eq[band] = 0;
+                    s.eq_kill[band].store(false, Ordering::Relaxed);
+                } else {
+                    d.eq[band] = s.eq_db[band].load(Ordering::Relaxed);
+                }
+            }
+            d.filter = s.filter_milli.load(Ordering::Relaxed);
+            d.send = s.send_milli.load(Ordering::Relaxed);
+            d.rate = s.rate_micro.load(Ordering::Relaxed);
+            d.pitch = s.pitch_centi.load(Ordering::Relaxed);
+            if combined & bit(index, 5) != 0 {
+                let locked = if index == plan.outgoing {
+                    true
+                } else {
+                    !plan.plan.incoming_varispeed
+                };
+                if s.keylock.load(Ordering::Relaxed) != locked {
+                    // Convert the manual control to the new mode's coordinate
+                    // system before interpolating. The rate is still live on
+                    // this sample, so flipping the lock alone would step pitch.
+                    let speed_cents =
+                        100. * mixless_protocol::varispeed_semitones(d.rate as f32 / 1_000_000.);
+                    let correction = if locked { speed_cents } else { -speed_cents };
+                    d.pitch = (d.pitch as f32 + correction).round().clamp(0., 4800.) as u32;
+                    s.pitch_centi.store(d.pitch, Ordering::Relaxed);
+                    s.keylock.store(locked, Ordering::Relaxed);
+                }
+            }
+            for stem in 0..4 {
+                d.stems[stem] = s.stem_gain[stem].load(Ordering::Relaxed);
+            }
+        }
+        let total = ((0.25 * plan.sample_rate as f32) as usize / STEP).max(1) * STEP;
+        rejoin.mask = combined;
+        rejoin.total = total;
+        rejoin.remaining = if instant { 0 } else { total };
+    }
+    fn step_prestart_rejoin(&self, rejoin: &mut RejoinRt, plan: &DensePlan, alpha: f32) {
+        let out = plan.outgoing;
+        let incoming = 1 - out;
+        let b = &self.decks[incoming];
+        let staged = plan.points[0].decks[1];
+        if rejoin.mask & bit(incoming, 0) != 0 {
+            b.gain_milli.store(staged.gain, Ordering::Relaxed);
+            b.fader.store(staged.fader, Ordering::Relaxed);
+            b.automix_post_milli
+                .store(staged.post_gain, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(incoming, 1) != 0 {
+            for band in 0..3 {
+                b.eq_db[band].store(staged.eq[band], Ordering::Relaxed);
+                b.eq_kill[band].store(false, Ordering::Relaxed);
+            }
+        }
+        if rejoin.mask & bit(incoming, 2) != 0 {
+            b.filter_milli.store(staged.filter, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(incoming, 3) != 0 {
+            b.send_milli.store(0, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(incoming, 4) != 0 {
+            b.rate_micro.store(staged.rate, Ordering::Relaxed);
+            b.automix_display_rate_micro
+                .store(staged.display_rate, Ordering::Relaxed);
+            b.automix_display_bpm_milli
+                .store(staged.display_bpm_milli, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(incoming, 5) != 0 {
+            b.pitch_centi.store(staged.pitch, Ordering::Relaxed);
+            b.keylock
+                .store(!plan.plan.incoming_varispeed, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(incoming, 6) != 0 {
+            b.loop_on.store(false, Ordering::Relaxed);
+        }
+        for i in 0..4 {
+            if rejoin.mask & bit(incoming, 7 + i) != 0 {
+                let target = staged.stems.map_or(1000, |s| s[i]);
+                b.stem_gain[i].store(target, Ordering::Relaxed);
+                b.stem_stretch_gain[i].store(target, Ordering::Relaxed);
+            }
+        }
+        for lane in 0..11 {
+            rejoin.mask &= !bit(incoming, lane);
+        }
+        if rejoin.mask & XF != 0 {
+            let target = if out == 0 { 0 } else { 1000 };
+            self.xfader
+                .store(lerp_u32(rejoin.xf, target, alpha), Ordering::Relaxed);
+        }
+        let a = &self.decks[out];
+        let p0 = plan.points[0].decks[0];
+        let from = &rejoin.decks[out];
+        if rejoin.mask & bit(out, 0) != 0 {
+            let target_fader = if p0.fader > 0 { p0.fader } else { 1000 };
+            a.gain_milli
+                .store(lerp_u32(from.gain, p0.gain, alpha), Ordering::Relaxed);
+            a.fader
+                .store(lerp_u32(from.fader, target_fader, alpha), Ordering::Relaxed);
+            a.automix_post_milli
+                .store(lerp_u32(from.post_gain, 1000, alpha), Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(out, 1) != 0 {
+            for band in 0..3 {
+                a.eq_db[band].store(lerp_u32(from.eq[band], 9600, alpha), Ordering::Relaxed);
+                a.eq_kill[band].store(false, Ordering::Relaxed);
+            }
+        }
+        if rejoin.mask & bit(out, 2) != 0 {
+            a.filter_milli
+                .store(lerp_u32(from.filter, 500, alpha), Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(out, 3) != 0 {
+            a.send_milli
+                .store(lerp_u32(from.send, 0, alpha), Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(out, 4) != 0 {
+            a.rate_micro
+                .store(lerp_u32(from.rate, p0.rate, alpha), Ordering::Relaxed);
+            a.automix_display_rate_micro.store(0, Ordering::Relaxed);
+            a.automix_display_bpm_milli.store(0, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(out, 5) != 0 {
+            a.pitch_centi
+                .store(lerp_u32(from.pitch, p0.pitch, alpha), Ordering::Relaxed);
+            a.keylock.store(true, Ordering::Relaxed);
+        }
+        if rejoin.mask & bit(out, 6) != 0 {
+            a.loop_on.store(false, Ordering::Relaxed);
+        }
+        for i in 0..4 {
+            if rejoin.mask & bit(out, 7 + i) != 0 {
+                let value = lerp_u32(from.stems[i], 1000, alpha);
+                a.stem_gain[i].store(value, Ordering::Relaxed);
+                a.stem_stretch_gain[i].store(value, Ordering::Relaxed);
+            }
+        }
+        if rejoin.mask == 0 {
+            rejoin.remaining = 0;
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn apply_plan_point(
+        &self,
+        plan: &DensePlan,
+        idx: usize,
+        elapsed: usize,
+        stretch_latency: [usize; 2],
+        cancelled: u32,
+        rejoin: &RejoinRt,
+        rejoin_alpha: Option<f32>,
+    ) {
+        let auto = &self.automation;
+        let point = plan.points[idx];
+        let blend = |bit_mask: u32, from: u32, target: u32| match rejoin_alpha {
+            Some(alpha) if rejoin.mask & bit_mask != 0 => lerp_u32(from, target, alpha),
+            _ => target,
+        };
+        if cancelled & XF == 0 {
+            let target = if plan.outgoing == 0 {
+                point.xf
+            } else {
+                1000 - point.xf
+            };
+            self.xfader
+                .store(blend(XF, rejoin.xf, target), Ordering::Relaxed);
+        }
+        for (relative, p) in point.decks.into_iter().enumerate() {
+            let index = if relative == 0 {
+                plan.outgoing
+            } else {
+                1 - plan.outgoing
+            };
+            let s = &self.decks[index];
+            let from = &rejoin.decks[index];
+            s.automix_gain_centi.store(
+                if auto.gain_cancelled.load(Ordering::Acquire) {
+                    0
+                } else {
+                    p.compensation
+                },
+                Ordering::Relaxed,
+            );
+            for (i, value) in s.automix_tone_centi.iter().enumerate() {
+                value.store(
+                    if auto.gain_cancelled.load(Ordering::Acquire) {
+                        0
+                    } else {
+                        p.tone_compensation[i]
+                    },
+                    Ordering::Relaxed,
+                );
+            }
+            if let Some(stems) = p.stems {
+                let adv_idx = ((elapsed + stretch_latency[index]).min(plan.total_frames) / STEP)
+                    .min(plan.points.len() - 1);
+                let adv_stems = plan.points[adv_idx].decks[relative].stems.unwrap_or(stems);
+                let mut any_stem_auto = false;
+                for i in 0..4 {
+                    let m = bit(index, 7 + i);
+                    if cancelled & m == 0 {
+                        s.stem_gain[i].store(blend(m, from.stems[i], stems[i]), Ordering::Relaxed);
+                        s.stem_stretch_gain[i]
+                            .store(blend(m, from.stems[i], adv_stems[i]), Ordering::Relaxed);
+                        any_stem_auto = true;
+                    } else {
+                        let manual = s.stem_gain[i].load(Ordering::Relaxed);
+                        s.stem_stretch_gain[i].store(manual, Ordering::Relaxed);
+                    }
+                }
+                s.stem_stretch_active
+                    .store(any_stem_auto, Ordering::Release);
+            } else {
+                s.stem_stretch_active.store(false, Ordering::Release);
+                if rejoin_alpha.is_some() {
+                    for i in 0..4 {
+                        let m = bit(index, 7 + i);
+                        if cancelled & m == 0 && rejoin.mask & m != 0 {
+                            let value = blend(m, from.stems[i], 1000);
+                            s.stem_gain[i].store(value, Ordering::Relaxed);
+                            s.stem_stretch_gain[i].store(value, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            let m0 = bit(index, 0);
+            if cancelled & m0 == 0 {
+                s.gain_milli
+                    .store(blend(m0, from.gain, p.gain), Ordering::Relaxed);
+                s.fader
+                    .store(blend(m0, from.fader, p.fader), Ordering::Relaxed);
+                s.automix_post_milli
+                    .store(blend(m0, from.post_gain, p.post_gain), Ordering::Relaxed);
+            }
+            let m1 = bit(index, 1);
+            if cancelled & m1 == 0 {
+                for band in 0..3 {
+                    s.eq_db[band].store(blend(m1, from.eq[band], p.eq[band]), Ordering::Relaxed);
+                    s.eq_kill[band].store(false, Ordering::Relaxed);
+                }
+            }
+            let m2 = bit(index, 2);
+            if cancelled & m2 == 0 {
+                s.filter_milli
+                    .store(blend(m2, from.filter, p.filter), Ordering::Relaxed);
+            }
+            let m3 = bit(index, 3);
+            if cancelled & m3 == 0 {
+                s.send_milli
+                    .store(blend(m3, from.send, p.send), Ordering::Relaxed);
+            }
+            let m4 = bit(index, 4);
+            if cancelled & m4 == 0 {
+                s.rate_micro
+                    .store(blend(m4, from.rate, p.rate), Ordering::Relaxed);
+                s.automix_display_rate_micro
+                    .store(blend(m4, from.rate, p.display_rate), Ordering::Relaxed);
+                s.automix_display_bpm_milli
+                    .store(p.display_bpm_milli, Ordering::Relaxed);
+            } else {
+                s.automix_display_rate_micro.store(0, Ordering::Relaxed);
+                s.automix_display_bpm_milli.store(0, Ordering::Relaxed);
+            }
+            let m5 = bit(index, 5);
+            if cancelled & m5 == 0 {
+                s.pitch_centi
+                    .store(blend(m5, from.pitch, p.pitch), Ordering::Relaxed);
+            }
+            if cancelled & bit(index, 6) == 0 {
+                let op = if relative == 0 {
+                    &plan.plan.lanes.loop_a
+                } else {
+                    &plan.plan.lanes.loop_b
+                };
+                if let Some(op) = op {
+                    s.loop_start
+                        .store(op.start_src_frame * 65536, Ordering::Relaxed);
+                    s.loop_length_frames
+                        .store(op.length_src_frames, Ordering::Relaxed);
+                    s.loop_sixteenths
+                        .store(op.length_bars as u32 * 64, Ordering::Relaxed);
+                }
+                s.loop_on.store(p.loop_on, Ordering::Relaxed);
+            }
+            if p.scratch_touch {
+                s.jog_target
+                    .store(p.scratch_target * 65536, Ordering::Release);
+                s.jog_touch.store(true, Ordering::Release);
+            } else if (relative == 0 && plan.plan.lanes.scratch_a.is_some())
+                || (relative == 1 && plan.plan.lanes.scratch_b.is_some())
+            {
+                s.jog_touch.store(false, Ordering::Release);
+            }
         }
     }
     /// Hand the sends back once a planned tail has rung out. A send whose
@@ -1617,13 +2012,8 @@ impl Shared {
             rt.decks[0].music.total_latency(),
             rt.decks[1].music.total_latency(),
         ];
-        let drum_stretch_latency = [
-            rt.decks[0].drum_music.total_latency(),
-            rt.decks[1].drum_music.total_latency(),
-        ];
         for (i, chunk) in out.chunks_mut(STEP * channels).enumerate() {
-            let advance =
-                self.automation_tick(&mut rt.automation, stretch_latency, drum_stretch_latency);
+            let advance = self.automation_tick(&mut rt.automation, stretch_latency);
             let capture = if OBSERVE {
                 &mut observed[i * STEP..i * STEP + chunk.len() / channels]
             } else {
@@ -1844,7 +2234,6 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 2.,
             tail_seconds: 1.,
-            stem_mask: 0,
         });
         assert!(engine.load_plan(invalid).is_err());
         plan.send_fx = Some(mixless_protocol::SendFx {
@@ -1853,7 +2242,6 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 3.,
             tail_seconds: 1.,
-            stem_mask: 0,
         });
         engine.load_plan(plan).unwrap();
         let mut applied = false;
@@ -1886,7 +2274,6 @@ mod tests {
             feedback: 0.4,
             decay_seconds: 2.,
             tail_seconds: 0.1,
-            stem_mask: 0,
         });
         plan.insert_a = Some(mixless_protocol::InsertFx {
             kind: mixless_protocol::FxKind::LoopRoll,
@@ -2445,6 +2832,8 @@ mod tests {
                     hat_salience: 0.5,
                     vocal_presence: 0.1,
                     vocal_confidence: None,
+                    acoustic_live: 0.,
+                    ambient_sustained: 0.,
                     energy_slope: 0.,
                     section: mixless_protocol::SectionLabel::Unknown,
                 }];
@@ -2569,6 +2958,8 @@ mod tests {
                         hat_salience: 0.,
                         vocal_presence: 0.,
                         vocal_confidence: None,
+                        acoustic_live: 0.,
+                        ambient_sustained: 0.,
                         energy_slope: 0.,
                         section: SectionLabel::Intro,
                     })
@@ -3142,7 +3533,7 @@ mod tests {
     }
 
     #[test]
-    fn automix_transposition_preserves_drum_pitch_and_per_stem_send_isolates_vocals() {
+    fn centered_overlap_cancels_crossfader_loss_post_limiter_without_driving_trim() {
         let engine = super::super::tests::test_engine(48000);
         let frames = 48000usize * 6;
         let mut vocals = Vec::with_capacity(frames * 2);
@@ -3151,13 +3542,9 @@ mod tests {
         let mut mix = Vec::with_capacity(frames * 2);
         for i in 0..frames {
             let t = i as f32 / 48000.0;
-            let v = if i < 48000 * 2 {
-                0.15 * (std::f32::consts::TAU * 660.0 * t).sin()
-            } else {
-                0.0
-            };
-            let d = 0.2 * (std::f32::consts::TAU * 100.0 * t).sin();
-            let b = 0.1 * (std::f32::consts::TAU * 55.0 * t).sin();
+            let v = 0.25 * (std::f32::consts::TAU * 440.0 * t).sin();
+            let d = 0.30 * (std::f32::consts::TAU * 100.0 * t).sin();
+            let b = 0.25 * (std::f32::consts::TAU * 55.0 * t).sin();
             vocals.extend([v, v]);
             drums.extend([d, d]);
             bass.extend([b, b]);
@@ -3199,6 +3586,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        let xf_center_comp_db = -20.0 * std::f32::consts::FRAC_1_SQRT_2.log10();
         let mut plan = MixPlan {
             summary: Some(MixPlanSummary {
                 pair: (TrackId(1), TrackId(2)),
@@ -3234,12 +3622,21 @@ mod tests {
                 feedback: 0.4,
                 decay_seconds: 2.0,
                 tail_seconds: 2.0,
-                stem_mask: mixless_protocol::SendFx::VOCALS_ONLY,
             }),
             lanes: mixless_protocol::AutomationLanes {
-                xfader: Polyline::constant(0.0),
-                gain_a: Polyline::constant(0.0),
-                gain_b: Polyline::constant(0.0),
+                xfader: Polyline {
+                    nodes: vec![(0.0, 0.0), (1.5, 0.0), (2.0, 1.0)],
+                },
+                gain_a: Polyline {
+                    nodes: vec![
+                        (0.0, xf_center_comp_db),
+                        (1.5, xf_center_comp_db),
+                        (2.0, -96.0),
+                    ],
+                },
+                gain_b: Polyline {
+                    nodes: vec![(0.0, -96.0), (1.5, xf_center_comp_db), (2.0, 0.0)],
+                },
                 eq_a: mixless_protocol::EqLane {
                     low: Polyline::constant(0.0),
                     mid: Polyline::constant(0.0),
@@ -3258,7 +3655,7 @@ mod tests {
                     lp_hz: Polyline::constant(20000.0),
                     hp_hz: Polyline::constant(20.0),
                 },
-                fx_send_a: Polyline::constant(0.4),
+                fx_send_a: Polyline::constant(0.25),
                 fx_send_b: Polyline::constant(0.0),
                 rate_a: Polyline::constant(1.0),
                 rate_b: Polyline::constant(1.0),
@@ -3278,7 +3675,6 @@ mod tests {
             .dispatch(Command::PlayPause { deck: DeckId::A })
             .unwrap();
         engine.load_plan_on(plan, DeckId::A).unwrap();
-        // Verify zero allocations in the callback with drum split + per-stem send + overlap ducker.
         let mut rt = engine.rt.lock().unwrap();
         let mut out = [0.0f32; 512];
         for _ in 0..8 {
@@ -3289,17 +3685,479 @@ mod tests {
                 engine.shared.process_block(&mut rt, &mut out, 2);
             }
         });
-        assert_eq!(allocs, [0; 3], "zero allocations with Step 4 DSP active");
+        drop(rt);
+        assert_eq!(allocs, [0; 3], "zero callback allocations during overlap");
+        let snap = engine.snapshot();
         assert!(
-            rt.decks[1].drum_pitch_split,
-            "incoming transposed deck preserves drum pitch"
+            snap.deck(DeckId::A).gain_db.abs() < 0.05,
+            "pre-limiter TRIM must remain at 0 dB instead of +3 dB: {}",
+            snap.deck(DeckId::A).gain_db
         );
         assert!(
-            engine.shared.decks[0]
-                .send_stem_mask
-                .load(Ordering::Relaxed)
-                == mixless_protocol::SendFx::VOCALS_ONLY
+            (engine.shared.decks[0]
+                .automix_post_milli
+                .load(Ordering::Relaxed) as f32
+                / 1000.0
+                - std::f32::consts::SQRT_2)
+                .abs()
+                < 0.01,
+            "post-limiter crossfader compensation cancels -3 dB equal-power dip"
         );
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn automix_overlap_keeps_sounding_bpm_stable_without_hundredths_jitter() {
+        let engine = Engine::new(EngineConfig {
+            offline: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let sr = 48_000u32;
+        let bpm = 226.75f32;
+        let period = 60.0 / bpm as f64;
+        for i in 0..2 {
+            let slot = &engine.shared.decks[i];
+            let frames = sr as usize * 90;
+            *slot.buffer.lock().unwrap() = Some(Arc::new(crate::decode::AudioBuffer {
+                loudness: Default::default(),
+                samples: vec![0.1; frames * 2],
+                frames: frames as u64,
+                sample_rate: sr,
+            }));
+            slot.frames.store(frames as u64, Ordering::Relaxed);
+            slot.src_sr.store(sr, Ordering::Relaxed);
+            slot.track_id.store(i as u64 + 1, Ordering::Relaxed);
+            // Realistic refined beat grid with ±2 ms per-beat timing variation
+            // around a constant 226.75 BPM segment.
+            let beats: Vec<f32> = (0..320)
+                .map(|k| {
+                    let jitter = ((k % 5) as f64 - 2.0) * 0.0008;
+                    (k as f64 * period + jitter).max(0.0) as f32
+                })
+                .collect();
+            let tempo = TempoMap {
+                global_bpm: bpm,
+                meter_num: 4,
+                meter_den: 4,
+                downbeats: beats.iter().step_by(4).copied().collect(),
+                beats,
+                segments: vec![mixless_protocol::TempoSegment {
+                    start_beat: 0.0,
+                    end_beat: 320.0,
+                    bpm,
+                    confidence: 1.0,
+                }],
+                ..Default::default()
+            };
+            engine
+                .set_beat_grid(DeckId::from_index(i).unwrap(), TrackId(i as i64 + 1), tempo)
+                .unwrap();
+            engine.set_bpm(DeckId::from_index(i).unwrap(), bpm);
+        }
+        // Build a 64-nodes/bar dense smooth overlap around 61 seconds (1:01),
+        // matching timing.rs where f32 source timestamps otherwise cause
+        // hundredths-place BPM flutter.
+        let start_a = 61.0f64;
+        let start_b = 12.0f64;
+        let bars = 4usize;
+        let bar_sec = 4.0 * period;
+        let mut clock = Polyline::default();
+        let mut source_a = Polyline::default();
+        let mut source_b = Polyline::default();
+        for j in 0..=bars * 64 {
+            let u = j as f32 / 64.0;
+            let t = u as f64 * bar_sec;
+            let micro = ((j % 7) as f64 - 3.0) * 0.00002;
+            clock.nodes.push((u, t as f32));
+            source_a.nodes.push((u, (start_a + t + micro) as f32));
+            source_b.nodes.push((u, (start_b + t - micro) as f32));
+        }
+        let mut lanes = mixless_protocol::AutomationLanes {
+            xfader: Polyline {
+                nodes: vec![(0.0, -1.0), (bars as f32, 1.0)],
+            },
+            gain_a: Polyline::constant(0.0),
+            gain_b: Polyline::constant(0.0),
+            rate_a: Polyline::constant(1.0),
+            rate_b: Polyline::constant(1.0),
+            pitch_a: Polyline::constant(0.0),
+            pitch_b: Polyline::constant(0.0),
+            ..Default::default()
+        };
+        lanes.eq_a = mixless_protocol::EqLane {
+            low: Polyline::constant(0.0),
+            mid: Polyline::constant(0.0),
+            high: Polyline::constant(0.0),
+        };
+        lanes.eq_b = lanes.eq_a.clone();
+        lanes.filter_a = mixless_protocol::FilterLane {
+            lp_hz: Polyline::constant(20000.0),
+            hp_hz: Polyline::constant(20.0),
+        };
+        lanes.filter_b = lanes.filter_a.clone();
+        lanes.fx_send_a = Polyline::constant(0.0);
+        lanes.fx_send_b = Polyline::constant(0.0);
+        let plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (TrackId(1), TrackId(2)),
+                strategy: mixless_protocol::StrategyId::PhraseBlend,
+                score: 0.9,
+                used_fallback: false,
+                length_bars: bars as u16,
+            }),
+            transition_mode: Some(mixless_protocol::TransitionMode::BeatBlend),
+            t_in_a: start_a as f32,
+            t_out_a: (start_a + bars as f64 * bar_sec) as f32,
+            t_in_b: start_b as f32,
+            t_end_b: (start_b + bars as f64 * bar_sec) as f32,
+            clock,
+            outgoing_source: source_a,
+            incoming_source: source_b,
+            master_bpm: Polyline::constant(bpm),
+            lanes,
+            ..Default::default()
+        };
+        engine.shared.decks[0].set_playhead(start_a * sr as f64);
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan_on(plan, DeckId::A).unwrap();
+        for block in 0..160 {
+            engine.render_offline(512);
+            let snap = engine.snapshot();
+            if !snap.automix_on {
+                break;
+            }
+            for deck in [DeckId::A, DeckId::B] {
+                let shown = format!("{:.2}", snap.deck(deck).sounding_bpm);
+                assert_eq!(
+                    shown, "226.75",
+                    "block {block} {deck:?} BPM jittered to {shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn master_and_non_lane_edits_do_not_put_automix_into_manual_mode() {
+        let (engine, plan) = setup(DeckId::A);
+        engine.load_plan(plan).unwrap();
+        let mut chain = mixless_protocol::MasterChainSettings::default();
+        chain.eq_enabled = true;
+        chain.eq[0].gain_db = 2.0;
+        for cmd in [
+            Command::SetMaster { value: 0.45 },
+            Command::SetMasterGain { db: -3.5 },
+            Command::SetMasterChain { settings: chain },
+            Command::SetDeckLimiterGain {
+                deck: DeckId::A,
+                db: -2.0,
+            },
+            Command::SetBalance {
+                deck: DeckId::A,
+                value: -0.25,
+            },
+            Command::SetPfl {
+                deck: DeckId::B,
+                on: true,
+            },
+        ] {
+            engine.dispatch(cmd.clone()).unwrap();
+            engine.render_offline(256);
+            let snap = engine.snapshot();
+            assert!(snap.automix_on, "{cmd:?}");
+            assert!(!snap.automix_modified, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_missed_live_replacement_leaves_the_original_armed_for_retry() {
+        let (engine, plan) = transport_fixture();
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan(plan.clone()).unwrap();
+        let original = engine.snapshot().automix_plan_id;
+        let prepared = engine.prepare_plan_on(plan, DeckId::A).unwrap();
+        // Neither an insufficient lead nor a stale plan ID can cancel AUTO.
+        assert!(!engine
+            .replace_armed_plan(original, prepared.clone(), 4.)
+            .unwrap());
+        engine.render_offline(256);
+        let still_armed = engine.snapshot();
+        assert!(still_armed.automix_on);
+        assert_eq!(still_armed.automix_plan_id, original);
+        assert!(engine
+            .replace_armed_plan(original, prepared.clone(), 2.)
+            .unwrap());
+        let next = engine.snapshot().automix_plan_id;
+        assert_ne!(next, original);
+        assert!(!engine.replace_armed_plan(original, prepared, 2.).unwrap());
+        assert_eq!(engine.snapshot().automix_plan_id, next);
+    }
+
+    #[test]
+    fn incoming_pitch_is_applied_once_and_survives_the_automix_handoff() {
+        for (pitch, unlocked) in [
+            (-2., false),
+            (-1., false),
+            (-0.5, false),
+            (0.5, false),
+            (1., false),
+            (2., false),
+            (-1., true),
+            (1., true),
+        ] {
+            let (engine, mut plan) = transport_fixture();
+            let rate = if unlocked {
+                2f32.powf(pitch / 12.)
+            } else {
+                1.04
+            };
+            plan.incoming_start_bar = 0.;
+            plan.incoming_varispeed = unlocked;
+            plan.lanes.rate_b = Polyline::constant(rate);
+            plan.lanes.pitch_b = Polyline::constant(if unlocked { 0. } else { pitch });
+            plan.t_end_b = plan.duration_sec() * rate;
+            plan.incoming_offset_end = PerformanceOffset {
+                rate,
+                pitch_semitones: pitch,
+            };
+            engine
+                .dispatch(Command::PlayPause { deck: DeckId::A })
+                .unwrap();
+            engine.load_plan(plan).unwrap();
+            // A begins at source second 4. B has sole ownership after 6.25.
+            engine.render_offline(48_000 * 7);
+            let audio = engine.render_offline(48_000);
+            let samples: Vec<_> = audio.chunks_exact(2).map(|lr| lr[0]).collect();
+            let actual = crate::stretch::frequency(&samples, 48_000.);
+            let expected = 550. * 2f64.powf(pitch as f64 / 12.);
+            assert!(
+                (actual - expected).abs() < expected * 0.0015,
+                "shift={pitch} unlocked={unlocked} {actual} Hz vs {expected} Hz"
+            );
+            let state = engine.snapshot();
+            assert!(!state.automix_on);
+            assert!((state.deck(DeckId::B).sounding_pitch_semitones() - pitch).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn restore_key_lock_glides_from_the_sounding_pitch() {
+        let (engine, plan) = transport_fixture();
+        let deck = DeckId::A;
+        engine.dispatch(Command::PlayPause { deck }).unwrap();
+        engine.load_plan_on(plan, deck).unwrap();
+        engine
+            .dispatch(Command::SetRate {
+                deck,
+                rate: 2f32.powf(1. / 12.),
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::SetKeyLock { deck, on: false })
+            .unwrap();
+        let before = engine.render_offline(48_000);
+        let hz = |buf: &[f32]| {
+            let crossings: Vec<_> = buf
+                .chunks_exact(2)
+                .map(|lr| lr[0])
+                .collect::<Vec<_>>()
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    (p[0] < 0. && p[1] >= 0.).then(|| i as f32 - p[0] / (p[1] - p[0]))
+                })
+                .collect();
+            48_000. * (crossings.len() - 1) as f32 / (crossings[crossings.len() - 1] - crossings[0])
+        };
+        let live = hz(&before[48_000..]);
+        assert!((live - 466.16).abs() < 1.);
+        engine.dispatch(Command::RestoreAutomix).unwrap();
+        engine.render_offline(32);
+        let start = engine.snapshot();
+        assert!(start.decks[0].keylock);
+        assert!((start.decks[0].sounding_pitch_semitones() - 1.).abs() < 0.02);
+        let audio = engine.render_offline(24_000);
+        let first = hz(&audio[..4800]);
+        assert!(
+            (first - live).abs() < 8.,
+            "start of glide: {first} Hz from {live} Hz"
+        );
+        assert!((hz(&audio[38_400..]) - 440.).abs() < 1.);
+        assert_eq!(engine.snapshot().decks[0].sounding_pitch_semitones(), 0.);
+    }
+
+    #[test]
+    fn restore_to_varispeed_cancels_the_speed_pitch_before_gliding() {
+        let (engine, mut plan) = transport_fixture();
+        let rate = 2f32.powf(1. / 12.);
+        plan.incoming_varispeed = true;
+        plan.incoming_start_bar = 0.;
+        plan.lanes.rate_b = Polyline::constant(rate);
+        plan.incoming_offset_end = PerformanceOffset {
+            rate,
+            pitch_semitones: 1.,
+        };
+        plan.t_end_b = plan.duration_sec() * rate;
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan(plan).unwrap();
+        engine.render_offline(48_000 * 5);
+        let deck = DeckId::B;
+        assert!(!engine.snapshot().deck(deck).keylock);
+        engine
+            .dispatch(Command::SetKeyLock { deck, on: true })
+            .unwrap();
+        engine.render_offline(4800);
+        let manual = engine.snapshot();
+        assert!(manual.deck(deck).keylock);
+        assert!(manual.deck(deck).sounding_pitch_semitones().abs() < 0.01);
+        engine.dispatch(Command::RestoreAutomix).unwrap();
+        engine.render_offline(32);
+        let start = engine.snapshot();
+        assert!(!start.deck(deck).keylock);
+        assert!(start.deck(deck).sounding_pitch_semitones().abs() < 0.02);
+        engine.render_offline(14_400);
+        assert!((engine.snapshot().deck(deck).sounding_pitch_semitones() - 1.).abs() < 0.01);
+    }
+
+    #[test]
+    fn outgoing_deck_plays_its_fractional_tail_but_not_the_incoming_solo() {
+        let (engine, mut plan) = transport_fixture();
+        plan.summary.as_mut().unwrap().strategy = mixless_protocol::StrategyId::FallbackSwapFilter;
+        plan.clock.nodes = vec![(0., 0.), (4., 2.), (4.75, 3.5), (5., 4.)];
+        plan.outgoing_source.nodes.push((4.75, 7.5));
+        plan.t_out_a = 7.5;
+        plan.t_end_b = 2.;
+        plan.incoming_source.nodes = vec![(4., 0.), (4.75, 1.5), (5., 2.)];
+        plan.lanes.xfader.nodes = vec![(0., -1.), (4., -1.), (4.75, 1.)];
+        plan.lanes.gain_a.nodes = vec![(0., 0.), (4., 0.), (4.75, -96.)];
+        engine
+            .dispatch(Command::PlayPause { deck: DeckId::A })
+            .unwrap();
+        engine.load_plan(plan).unwrap();
+        engine.render_offline(48_000 * 7);
+        let tail = engine.snapshot();
+        assert!(tail.decks[0].playing && tail.decks[1].playing);
+        engine.render_offline(36_000);
+        let solo = engine.snapshot();
+        assert!(!solo.decks[0].playing && solo.decks[1].playing);
+        assert!(solo.automix_on);
+    }
+
+    #[test]
+    fn restore_automix_glides_taken_over_lanes_smoothly_during_and_before_transition() {
+        // 1. Pre-transition restore: solo deck glides back to neutral and paused
+        // incoming deck re-stages immediately, releasing any manual loop.
+        let (engine, plan) = setup(DeckId::A);
+        engine.load_plan(plan).unwrap();
+        let staged_high_eq = engine.snapshot().decks[1].eq_db[2];
+        engine
+            .dispatch(Command::SetCrossfader { value: 0.25 })
+            .unwrap();
+        engine
+            .dispatch(Command::SetChannelFilter {
+                deck: DeckId::A,
+                amount: -0.7,
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::SetEqKill {
+                deck: DeckId::A,
+                band: mixless_protocol::EqBand::Low,
+                on: true,
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::SetLoopBeats {
+                deck: DeckId::A,
+                beats: 4.0,
+                on: true,
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::SetEq {
+                deck: DeckId::B,
+                band: mixless_protocol::EqBand::High,
+                db: -18.0,
+            })
+            .unwrap();
+        assert!(engine.snapshot().automix_modified);
+        engine.dispatch(Command::RestoreAutomix).unwrap();
+        assert!(!engine.snapshot().automix_modified);
+
+        engine.render_offline(4_000);
+        let early = engine.snapshot();
+        assert!(!early.decks[0].loop_on);
+        assert!(!early.decks[0].eq_kill[0]);
+        assert_eq!(early.decks[1].eq_db[2], staged_high_eq);
+        // One-third through the 250 ms glide: partway back, not snapped immediately.
+        assert!(
+            early.xfader > -0.9 && early.xfader < 0.2,
+            "{}",
+            early.xfader
+        );
+        assert!(
+            early.decks[0].filter_amount < -0.1 && early.decks[0].filter_amount > -0.65,
+            "{}",
+            early.decks[0].filter_amount
+        );
+
+        engine.render_offline(8_000);
+        let settled = engine.snapshot();
+        assert!((settled.xfader - (-1.0)).abs() < 1e-3);
+        assert!(settled.decks[0].filter_amount.abs() < 1e-3);
+        assert!(settled.decks[0].eq_db[0].abs() < 0.05);
+
+        // 2. Mid-transition restore: overridden lanes rejoin the moving curves
+        // smoothly with zero callback allocations, then complete the handoff.
+        engine.render_offline(18_000);
+        assert!(engine.snapshot().automix_progress > 0.05);
+        engine.dispatch(Command::SetXfReverse { on: true }).unwrap();
+        engine
+            .dispatch(Command::SetCrossfader { value: 0.8 })
+            .unwrap();
+        engine
+            .dispatch(Command::SetChannelFader {
+                deck: DeckId::B,
+                value: 0.15,
+            })
+            .unwrap();
+        engine
+            .dispatch(Command::SetStemGain {
+                deck: DeckId::B,
+                stem: mixless_protocol::StemKind::Vocals,
+                value: 0.1,
+            })
+            .unwrap();
+        assert!(engine.snapshot().automix_modified);
+        engine.dispatch(Command::RestoreAutomix).unwrap();
+        assert!(!engine.snapshot().automix_modified);
+        {
+            let mut rt = engine.rt.lock().unwrap();
+            let mut out = [0.0f32; 512];
+            assert_eq!(
+                super::super::tests::allocation::measure(|| {
+                    engine.shared.process_block(&mut rt, &mut out, 2)
+                }),
+                [0; 3]
+            );
+        }
+        let mid_rejoin = engine.snapshot();
+        assert!(!mid_rejoin.xf_reverse);
+        assert!(mid_rejoin.decks[1].fader > 0.15 && mid_rejoin.decks[1].fader < 0.95);
+        let tail = engine.render_offline(48_000);
+        assert!(tail.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let done = engine.snapshot();
+        assert!(!done.automix_on);
+        assert_eq!(done.automix_progress, 1.0);
+        assert!(!done.decks[0].playing && done.decks[1].playing);
+        assert_eq!(done.xfader, 1.0);
+        assert_eq!(done.decks[1].stem_gain[0], 1.0);
     }
 }

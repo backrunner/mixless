@@ -211,7 +211,12 @@ fn manual_master_edit_cannot_be_overwritten_by_compensation_publication() {
         let engine = engine.clone();
         std::thread::spawn(move || {
             started.send(()).unwrap();
-            engine.dispatch(Command::SetMasterGain { db: -3. }).unwrap();
+            engine
+                .dispatch(Command::SetDeckLimiterGain {
+                    deck: DeckId::A,
+                    db: -3.,
+                })
+                .unwrap();
             completed.send(()).unwrap();
         })
     };

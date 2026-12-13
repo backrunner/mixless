@@ -124,6 +124,7 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let sr = config.sample_rate;
         let shared = Arc::new(Shared {
+            offline: config.offline,
             presentation: presentation::PresentationClock::default(),
             audio_failed: AtomicBool::new(true),
             cue_failed: AtomicBool::new(false),
@@ -306,6 +307,9 @@ impl Engine {
         // A new source starts at unity trim, including decks previously faded
         // to silence by an older automation plan. Channel faders retain position.
         slot.gain_milli.store(9600, Ordering::Relaxed);
+        slot.automix_post_milli.store(1000, Ordering::Relaxed);
+        slot.automix_display_rate_micro.store(0, Ordering::Relaxed);
+        slot.automix_display_bpm_milli.store(0, Ordering::Relaxed);
         slot.automix_gain_centi.store(0, Ordering::Relaxed);
         for value in &slot.automix_tone_centi {
             value.store(0, Ordering::Relaxed);
@@ -363,6 +367,8 @@ impl Engine {
         slot.frames.store(0, Ordering::Relaxed);
         slot.src_sr.store(0, Ordering::Relaxed);
         slot.bpm_milli.store(0, Ordering::Relaxed);
+        slot.automix_display_rate_micro.store(0, Ordering::Relaxed);
+        slot.automix_display_bpm_milli.store(0, Ordering::Relaxed);
         slot.loop_on.store(false, Ordering::Relaxed);
         slot.loop_start.store(0, Ordering::Relaxed);
         slot.loop_length_frames.store(0, Ordering::Relaxed);

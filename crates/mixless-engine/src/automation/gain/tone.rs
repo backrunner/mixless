@@ -53,7 +53,7 @@ pub(super) fn refine(
     // Stems first: when time is scarce, prefer a measured source-specific
     // correction. EQ probes remain available for mixtures and missing stems.
     for lane in [3, 4, 5, 6, 0, 1, 2] {
-        if guard.began.elapsed().as_secs_f32() + cost * 2.2 >= 10. {
+        if !guard.has_time_for(cost * 2.2) {
             break; // Reserve one complete validation render.
         }
         if lane >= 3

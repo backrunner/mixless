@@ -27,25 +27,12 @@ impl DeckSlot {
         }
     }
 
-    pub(super) fn effective_drum_stretched(&self, active: bool) -> f32 {
-        if self.stem_stretch_active.load(Ordering::Acquire) {
-            (self.drum_stretch_gain.load(Ordering::Relaxed) as f32 / 1000.
-                * db_to_lin(self.tone_offset(1 + 3, active)))
-            .min(1.)
-        } else {
-            self.effective_stem(1, active)
-        }
-    }
-
     pub(super) fn new() -> Self {
         Self {
             stems: Mutex::new(None),
             stem_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
             stem_stretch_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
-            drum_stretch_gain: AtomicU32::new(1000),
             stem_stretch_active: AtomicBool::new(false),
-            drum_pitch_preserve: AtomicBool::new(false),
-            send_stem_mask: AtomicU8::new(0),
             beat_grid: Mutex::new(None),
             buffer: Mutex::new(None),
             title: Mutex::new(None),
@@ -55,9 +42,12 @@ impl DeckSlot {
             playing: AtomicBool::new(false),
             playhead: AtomicU64::new(0),
             rate_micro: AtomicU32::new(1_000_000),
+            automix_display_rate_micro: AtomicU32::new(0),
+            automix_display_bpm_milli: AtomicU32::new(0),
             pitch_centi: AtomicU32::new(2400),
             keylock: AtomicBool::new(true),
             fader: AtomicU32::new(1000),
+            automix_post_milli: AtomicU32::new(1000),
             gain_milli: AtomicU32::new(9600),
             limiter_gain_centi: AtomicU32::new(1200),
             automix_gain_centi: AtomicI32::new(0),
@@ -182,8 +172,7 @@ impl Shared {
             automix_paused: self.automation.paused.load(Ordering::Acquire),
             automix_progress: f32::from_bits(self.automation.progress.load(Ordering::Relaxed)),
             automix_plan_id: plan_id,
-            automix_modified: self.automation.cancelled.load(Ordering::Acquire) != 0
-                || self.automation.gain_cancelled.load(Ordering::Acquire),
+            automix_modified: self.automation.cancelled.load(Ordering::Acquire) != 0,
             xrun_count: self.xrun.load(Ordering::Relaxed),
             device_name: self
                 .device_name
@@ -205,6 +194,23 @@ impl Shared {
             }
             let (beat, bar, bpm, grid_ready) = self.grid_snapshot(i);
             let follower = self.sync_follower.load(Ordering::Acquire);
+            let rate_auto = self.automation.rate_automated(i);
+            let disp_rate = if rate_auto {
+                s.automix_display_rate_micro.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            let rate = if disp_rate > 0 {
+                disp_rate
+            } else {
+                s.rate_micro.load(Ordering::Relaxed)
+            } as f32
+                / 1_000_000.0;
+            let disp_bpm = if rate_auto {
+                s.automix_display_bpm_milli.load(Ordering::Relaxed)
+            } else {
+                0
+            };
             snap.decks[i] = DeckSnapshot {
                 stems_ready: s.stems_ready(),
                 bass_ready: s
@@ -230,12 +236,13 @@ impl Shared {
                 src_sample_rate: s.src_sr.load(Ordering::Relaxed),
                 beat,
                 bar,
-                rate: s.rate_micro.load(Ordering::Relaxed) as f32 / 1_000_000.0,
+                rate,
                 pitch_semitones: s.pitch_centi.load(Ordering::Relaxed) as f32 / 100.0 - 24.0,
                 keylock: s.keylock.load(Ordering::Relaxed),
-                sounding_bpm: {
+                sounding_bpm: if disp_bpm > 0 {
+                    disp_bpm as f32 / 1000.0
+                } else {
                     let bpm = bpm.unwrap_or(s.bpm_milli.load(Ordering::Relaxed) as f32 / 100.0);
-                    let rate = s.rate_micro.load(Ordering::Relaxed) as f32 / 1_000_000.0;
                     if bpm <= 0.0 {
                         0.0
                     } else {
@@ -314,6 +321,19 @@ impl Shared {
                     f32::from_bits(s.level[1].load(Ordering::Relaxed)),
                 ],
             };
+        }
+        let follower = self.sync_follower.load(Ordering::Acquire);
+        if follower == 1 || follower == 2 {
+            let fi = (follower - 1) as usize;
+            let mi = 1 - fi;
+            let factor = f32::from_bits(self.sync_factor.load(Ordering::Relaxed));
+            if snap.decks[mi].sounding_bpm > 0.0
+                && snap.decks[fi].sounding_bpm > 0.0
+                && factor.is_finite()
+                && factor > 0.0
+            {
+                snap.decks[fi].sounding_bpm = snap.decks[mi].sounding_bpm * factor;
+            }
         }
         if self.automation.plan_id.load(Ordering::Acquire) != plan_id {
             // Publication crossed this read. Keep transport telemetry, but

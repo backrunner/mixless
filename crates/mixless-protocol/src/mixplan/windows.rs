@@ -9,6 +9,26 @@ pub struct MixWindows {
 }
 
 impl MixPlan {
+    /// A phrase-boundary handoff can include a fractional outgoing tail
+    /// after B launches. B's subsequent solo recovery never extends A.
+    pub fn overlap_end_bar(&self) -> f32 {
+        let Some(summary) = &self.summary else {
+            return 0.;
+        };
+        let n = summary.length_bars as f32;
+        if n > 0.
+            && self.incoming_start_bar == n
+            && summary.strategy == super::StrategyId::FallbackSwapFilter
+        {
+            return self
+                .outgoing_source
+                .nodes
+                .last()
+                .map_or(n, |&(u, _)| u.max(n));
+        }
+        n
+    }
+
     /// Source clock for a relative deck (A = outgoing, B = incoming). Unlike
     /// the warp curve, this position wraps while a source loop is playing.
     pub fn source_seconds_at(&self, incoming: bool, u: f32) -> f32 {
@@ -59,7 +79,8 @@ impl MixPlan {
     /// Source positions occupied by the exchange. Loop windows show the
     /// repeated source region, never the unwrapped transport's fictitious exit.
     pub fn mix_windows(&self) -> Option<MixWindows> {
-        let n = self.summary.as_ref()?.length_bars as f32;
+        self.summary.as_ref()?;
+        let n = self.overlap_end_bar();
         if self.failure_reason.is_some() {
             return None;
         }

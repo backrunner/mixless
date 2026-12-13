@@ -2,7 +2,7 @@
 //! validation, callback rendering, FX parameter transfer and snapshots.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mixless_protocol::{
@@ -20,7 +20,6 @@ mod commands;
 mod fx;
 mod host;
 mod master;
-mod overlap;
 mod presentation;
 mod recording;
 mod render;
@@ -60,6 +59,8 @@ pub enum EngineError {
 pub struct EngineConfig {
     pub sample_rate: u32,
     pub block_frames: u32,
+    /// Offline rendering has no device clock. Complete all gain probes even
+    /// when host contention would exhaust the live preparation budget.
     pub offline: bool,
 }
 
@@ -101,8 +102,6 @@ struct DeckRt {
     stem_values: [f32; 4],
     stem_stretch_gain: [SmoothValue; 4],
     stem_stretch_values: [f32; 4],
-    drum_stretch_gain: SmoothValue,
-    drum_stretch_value: f32,
     touching: bool,
     /// Retained through the release/insert tail so paused audition never reaches master.
     monitor_scrub: bool,
@@ -110,6 +109,7 @@ struct DeckRt {
     slip_position: f64,
     amplitude: SmoothValue,
     fader: SmoothValue,
+    post_gain: SmoothValue,
     balance_l: SmoothValue,
     balance_r: SmoothValue,
     eq: [SmoothValue; 3],
@@ -125,13 +125,10 @@ struct DeckRt {
     fx_clock: Option<(f64, f64, f64)>,
     resampler: Resampler,
     music: MusicStretch,
-    drum_music: MusicStretch,
     music_params: StretchParams,
     music_mode: bool,
-    drum_pitch_split: bool,
     music_blend: SmoothValue,
     last_music_blend: f32,
-    send_sample: [f32; 2],
     transition_tail: Vec<[f32; 2]>,
     tail_index: usize,
 }
@@ -168,7 +165,6 @@ pub(crate) struct AudioRt {
     cross: [SmoothValue; 2],
     sends: [Effect; 2],
     send_levels: [SmoothValue; 2],
-    overlap_ducker: overlap::OverlapDucker,
     master_chain: crate::master::MasterChain,
     automation: automation::AutomationRt,
 }
@@ -193,10 +189,7 @@ struct DeckSlot {
     stems: Mutex<Option<Arc<stems::PreparedStems>>>,
     stem_gain: [AtomicU32; 4],
     stem_stretch_gain: [AtomicU32; 4],
-    drum_stretch_gain: AtomicU32,
     stem_stretch_active: AtomicBool,
-    drum_pitch_preserve: AtomicBool,
-    send_stem_mask: AtomicU8,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
     title: Mutex<Option<String>>,
@@ -204,11 +197,15 @@ struct DeckSlot {
     track_id: AtomicU64,
     load_revision: AtomicU64,
     playing: AtomicBool,
-    playhead: AtomicU64,    // frames * 65536
-    rate_micro: AtomicU32,  // rate * 1000000
+    playhead: AtomicU64,   // frames * 65536
+    rate_micro: AtomicU32, // rate * 1000000
+    // Nominal AutoMix rate/BPM for jitter-free UI readouts (0 = inactive).
+    automix_display_rate_micro: AtomicU32,
+    automix_display_bpm_milli: AtomicU32,
     pitch_centi: AtomicU32, // (semitones + 24) * 100
     keylock: AtomicBool,
     fader: AtomicU32,                   // 0..1000
+    automix_post_milli: AtomicU32,      // post-limiter crossfader loss cancellation, 1000 = unity
     gain_milli: AtomicU32,              // (db + 96) * 100
     limiter_gain_centi: AtomicU32,      // (db + 12) * 100
     automix_gain_centi: AtomicI32,      // temporary signed compensation, db * 100
@@ -255,6 +252,7 @@ struct DeckSlot {
 }
 
 pub struct Shared {
+    offline: bool,
     presentation: presentation::PresentationClock,
     pub(crate) audio_failed: AtomicBool,
     pub(crate) cue_failed: AtomicBool,

@@ -17,7 +17,6 @@ pub(crate) fn echo(kind: FxKind, beats: f32, feedback: f32, bpm: f32) -> SendFx 
         feedback,
         decay_seconds: 1.6,
         tail_seconds: (period * repeats).clamp(1., 8.),
-        stem_mask: 0,
     }
 }
 
@@ -28,7 +27,6 @@ pub(crate) fn reverb(decay_seconds: f32) -> SendFx {
         feedback: 0.35,
         decay_seconds,
         tail_seconds: decay_seconds * 1.5,
-        stem_mask: 0,
     }
 }
 
@@ -121,28 +119,10 @@ pub(crate) fn arrange(ctx: &PlanContext<'_>, plan: &mut MixPlan) {
             .chain(&plan.lanes.fx_send_b.nodes)
             .any(|(_, v)| *v > 0.)
     {
-        // When stems are available on the outgoing deck, isolate the send tail
-        // to vocals or tonal parts so outgoing drums/bass stay tight and dry.
-        if plan
-            .send_fx
-            .as_ref()
-            .is_some_and(|fx| fx.stem_mask == 0 && a.stems.is_some())
-        {
-            let mask = if sung_into_send(ctx, plan) {
-                SendFx::VOCALS_ONLY
-            } else if !crate::musical::percussion_only(a, ra.0, ra.1) {
-                SendFx::TONAL_STEMS
-            } else {
-                0
-            };
-            if let Some(fx) = plan.send_fx.as_mut() {
-                fx.stem_mask = mask;
-            }
-        }
         return;
     }
     let sung = sung_into_send(ctx, plan);
-    let mut fx = if locked(ctx, plan) {
+    plan.send_fx = Some(if locked(ctx, plan) {
         echo(
             if sung {
                 FxKind::LowCutEcho
@@ -155,15 +135,7 @@ pub(crate) fn arrange(ctx: &PlanContext<'_>, plan: &mut MixPlan) {
         )
     } else {
         reverb(2.5)
-    };
-    if a.stems.is_some() {
-        if sung {
-            fx.stem_mask = SendFx::VOCALS_ONLY;
-        } else if !crate::musical::percussion_only(a, ra.0, ra.1) {
-            fx.stem_mask = SendFx::TONAL_STEMS;
-        }
-    }
-    plan.send_fx = Some(fx);
+    });
 }
 
 /// A boundary cut can let the outgoing track's last beat ring out under the
@@ -192,25 +164,32 @@ pub(crate) fn cut_tail(ctx: &PlanContext<'_>, plan: &mut MixPlan, harmonic: bool
         })
         .fold(0., f32::max);
     let outgoing_voice = crate::continuity::voice_active(a, plan.t_out_a - 0.25);
-    let mut fx = if harmonic && outgoing_voice > 0.35 && incoming_voice < 0.35 && locked(ctx, plan)
-    {
+    let fx = if harmonic && outgoing_voice > 0.35 && incoming_voice < 0.35 && locked(ctx, plan) {
         // Throw the last sung word: repeats land on the shared beat.
         echo(FxKind::LowCutEcho, 1., 0.4, outgoing_bpm(ctx, plan))
     } else if incoming_voice < 0.35
-        && (harmonic || crate::musical::percussion_only(b, plan.t_in_b, entry_bar))
+        && (harmonic
+            || crate::musical::percussion_only(b, plan.t_in_b, entry_bar)
+            || crate::musical::percussion_only(
+                a,
+                (plan.t_out_a - 1.5).max(plan.t_in_a),
+                plan.t_out_a,
+            )
+            || crate::score::overlap_dissonance(
+                a,
+                b,
+                ((plan.t_out_a - 1.5).max(plan.t_in_a), plan.t_out_a),
+                (plan.t_in_b, entry_bar),
+                plan.outgoing_offset.pitch_semitones,
+                plan.incoming_offset_end.pitch_semitones,
+            )
+            .is_some_and(|d| d <= 0.165))
         && feature(a, plan.t_out_a - 0.01).is_some_and(|f| f.rms > 0.001)
     {
-        reverb(2.5)
+        reverb(if harmonic { 2.5 } else { 1.8 })
     } else {
         return false;
     };
-    if a.stems.is_some() {
-        fx.stem_mask = if outgoing_voice > 0.35 {
-            SendFx::VOCALS_ONLY
-        } else {
-            SendFx::TONAL_STEMS
-        };
-    }
     // The cut sits at `start`, the incoming launch. Send only its last beat.
     let n = plan.incoming_start_bar;
     let beat = 1. / Grid(a).meter();
@@ -222,23 +201,6 @@ pub(crate) fn cut_tail(ctx: &PlanContext<'_>, plan: &mut MixPlan, harmonic: bool
         nodes: vec![(0., 0.), (n - beat, 0.), (n - beat * 0.25, peak), (n, 0.)],
     };
     plan.send_fx = Some(fx);
-    // Subtle stereo reverb bloom on sparse, harmonic incoming non-drop intros.
-    if harmonic
-        && b.stems.is_some()
-        && incoming_voice < 0.25
-        && !crate::musical::percussion_only(b, plan.t_in_b, entry_bar)
-    {
-        let end_bar = plan.clock.nodes.last().map_or(n + beat, |p| p.0);
-        let wash_end = (n + beat).min(end_bar);
-        if wash_end > n + 0.02 {
-            let mut fx_b = reverb(1.8);
-            fx_b.stem_mask = SendFx::TONAL_STEMS;
-            plan.send_fx_b = Some(fx_b);
-            plan.lanes.fx_send_b = Polyline {
-                nodes: vec![(0., 0.), (n, 0.14), (wash_end, 0.)],
-            };
-        }
-    }
     plan.stages = vec![
         mixless_protocol::MixStage {
             start_bar: 0.,
