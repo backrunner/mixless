@@ -1,10 +1,26 @@
 //! Measure tonal overlap on the routed plan, including deck and stem fades.
 use mixless_protocol::{MixPlan, TrackAnalysis};
 
+mod notes;
+
+/// Only levels attributable to transcribed stems. A deck may be audible
+/// without having usable note evidence (e.g. a solo legacy bass lane).
+#[derive(Default)]
+struct Levels {
+    voice: f32,
+    instruments: f32,
+    bass: f32,
+}
+
 /// Use the same audible tonal lanes for choosing a pitch and for ordering.
 pub(super) fn tonal_audibility(
     plan: &MixPlan,
 ) -> impl Fn(&TrackAnalysis, bool, f32, f32) -> bool + '_ {
+    let levels = tonal_levels(plan);
+    move |track, side_b, u, sec| levels(track, side_b, u, sec).is_some()
+}
+
+fn tonal_levels(plan: &MixPlan) -> impl Fn(&TrackAnalysis, bool, f32, f32) -> Option<Levels> + '_ {
     let n = plan.overlap_end_bar();
     let ref_db_a = plan.lanes.gain_a.sample(0.);
     let ref_db_b = plan.lanes.gain_b.sample(n);
@@ -15,7 +31,7 @@ pub(super) fn tonal_audibility(
             10f32.powf(db / 20.)
         }
     };
-    move |track: &TrackAnalysis, side_b: bool, u: f32, sec: f32| -> bool {
+    move |track: &TrackAnalysis, side_b: bool, u: f32, sec: f32| {
         let xf = ((1. + plan.lanes.xfader.sample(u)) * 0.5).clamp(0., 1.);
         let fader = if side_b { xf.sqrt() } else { (1. - xf).sqrt() };
         let ch_gain = if side_b {
@@ -25,45 +41,52 @@ pub(super) fn tonal_audibility(
         };
         let deck_amp = fader * ch_gain;
         if deck_amp < 0.22 {
-            return false;
+            return None;
         }
         let Some(sm) = &plan.stem_mix else {
-            return true;
+            return Some(Levels::default());
         };
         let lines = if side_b { &sm.incoming } else { &sm.outgoing };
         let g_vox = lines[0].sample(u);
-        let g_tonal = lines[2].sample(u).max(lines[3].sample(u));
+        let inst = lines[2].sample(u);
+        let bass = lines[3].sample(u);
+        let g_tonal = inst.max(bass);
         if g_vox.max(g_tonal) * deck_amp < 0.22 {
-            return false;
+            return None;
         }
         // Check actual stem content so a 1.0 gain on a silent vocal stem never
         // flags a drum-only `Conflict` overlap as a tonal collision.
-        if let Some(stems) = &track.stems {
-            let idx = stems.frames.partition_point(|f| f.end_sec <= sec);
-            if let Some(frame) = stems.frames.get(idx).filter(|f| f.start_sec <= sec) {
-                let vox_present = frame.vocal_activity >= 0.25
-                    && frame.rms[0] > (frame.rms[1] + frame.rms[2]) * 0.08;
-                let inst_present = frame.rms[2] > frame.rms[1] * 0.08 && frame.rms[2] > 1e-4;
-                // With a separate bass stem, a live fader on a silent
-                // instrument lane cannot make the muted bass audible (or vice versa).
-                let backing = if let Some(bass) = frame.bass_rms {
-                    let bass_present = bass > frame.rms[1] * 0.08 && bass > 1e-4;
-                    (if inst_present { lines[2].sample(u) } else { 0. }).max(if bass_present {
-                        lines[3].sample(u)
-                    } else {
-                        0.
-                    })
-                } else if inst_present {
-                    // Legacy three-stem evidence includes bass in instruments.
-                    g_tonal
-                } else {
-                    0.
-                };
-                let eff = (if vox_present { g_vox } else { 0. }).max(backing);
-                return eff * deck_amp >= 0.22;
-            }
+        let Some(frame) = track.stems.as_ref().and_then(|st| st.frame_at(sec)) else {
+            return Some(Levels::default());
+        };
+        let vox =
+            frame.vocal_activity >= 0.25 && frame.rms[0] > (frame.rms[1] + frame.rms[2]) * 0.08;
+        let present = |rms: f32| rms > frame.rms[1] * 0.08 && rms > 1e-4;
+        let instruments = present(frame.rms[2]);
+        let separate = frame.bass_rms.is_some();
+        let low = frame.bass_rms.map_or(instruments, present);
+        let heard = |active: bool, gain: f32| active && gain * deck_amp >= 0.22;
+        if !(heard(vox, g_vox) || heard(instruments, inst) || heard(low, bass)) {
+            return None;
         }
-        true
+        // Legacy instrument notes could belong to either backing lane.
+        // Count them only at the gain guaranteed for both.
+        let level = |active, gain, rms| {
+            if heard(active, gain) {
+                gain * deck_amp * rms
+            } else {
+                0.
+            }
+        };
+        Some(Levels {
+            voice: level(vox, g_vox, frame.rms[0]),
+            instruments: level(
+                instruments,
+                if separate { inst } else { inst.min(bass) },
+                frame.rms[2],
+            ),
+            bass: level(low, bass, frame.bass_rms.unwrap_or(0.)),
+        })
     }
 }
 
@@ -74,9 +97,9 @@ pub(crate) enum Tuning {
     Either,
 }
 
-/// Recheck a weak chroma proposal after all stem fades are in place.
-/// Keep the chosen arrangement when the original tuning is safe and
-/// at least as consonant. Missing pitch evidence cannot certify safety.
+/// Recheck a pitch proposal after all stem fades are in place.
+/// Compare both pitches on the same arrangement. Missing pitch evidence
+/// cannot certify safety.
 pub(crate) fn tuning(plan: &MixPlan, ctx: &crate::PlanContext<'_>) -> Tuning {
     if plan.summary.is_none()
         || plan.send_fx.is_some()
@@ -101,10 +124,19 @@ pub(crate) fn tuning(plan: &MixPlan, ctx: &crate::PlanContext<'_>) -> Tuning {
     let Some(m) = measure(plan, a, b, Some(original)) else {
         return Tuning::Planned;
     };
+    // When both full mixes still clash and the measured gain is marginal,
+    // check the exposed notes before committing B to a new key.
+    let limit = super::tonal::DISSONANT * m.observed;
+    if m.observed >= m.sounding * 0.5
+        && m.planned > limit
+        && m.original > limit
+        && (m.original - m.planned).abs() < super::tonal::MIN_GAIN * m.observed
+        && notes::prefers_original(plan, a, b, original)
+    {
+        return Tuning::Original;
+    }
     if m.sounding > 0.
-        && (m.observed < m.sounding * 0.5
-            || m.original > m.planned
-            || m.original > super::tonal::DISSONANT * m.observed)
+        && (m.observed < m.sounding * 0.5 || m.original > m.planned || m.original > limit)
     {
         return Tuning::Planned;
     }
@@ -153,15 +185,6 @@ fn measure(
     {
         return None;
     }
-    let tonal_sounding = tonal_audibility(plan);
-    let chroma_at = |frames: &[mixless_protocol::TonalFrame], sec: f32| -> Option<[f32; 12]> {
-        let idx = frames.partition_point(|f| f.end_sec <= sec);
-        frames
-            .get(idx)
-            .filter(|f| f.start_sec <= sec)
-            .map(|f| f.chroma)
-    };
-
     let start_u = plan.incoming_start_bar.clamp(0., n);
     if n <= start_u + 1e-3 {
         return None;
@@ -169,43 +192,93 @@ fn measure(
     // Resolve short exchanges when deciding whether to change a record's
     // pitch. Keep the cheaper quarter-bar sampling used for order scoring.
     let resolution = if original.is_some() { 16. } else { 4. };
-    let steps = ((n - start_u) * resolution).ceil().max(1.) as usize;
     let mut m = Measurement::default();
-    for k in 0..steps {
-        let u0 = start_u + (n - start_u) * (k as f32 / steps as f32);
-        let u1 = start_u + (n - start_u) * ((k + 1) as f32 / steps as f32);
-        let um = 0.5 * (u0 + u1);
-        let dt = plan.clock.sample(u1) - plan.clock.sample(u0);
-        if dt <= 0. {
-            continue;
-        }
-        let sa = plan.source_seconds_at(false, um);
-        let sb = plan.source_seconds_at(true, um);
-        if !tonal_sounding(a, false, um, sa) || !tonal_sounding(b, true, um, sb) {
-            continue;
-        }
-        m.sounding += dt;
-        let (Some(ca), Some(cb)) = (
-            chroma_at(&a.tonal_frames, sa),
-            chroma_at(&b.tonal_frames, sb),
-        ) else {
+    for s in samples(plan, a, b, resolution) {
+        m.sounding += s.dt;
+        let Some((ca, cb)) = s.chroma(a, b) else {
             continue;
         };
-        let pa = plan.lanes.pitch_a.sample(um);
-        let collision = |pb| {
-            let shift = super::keys::relative(pa, pb) as usize;
-            let shifted = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
-            super::tonal::dissonance(&ca, &shifted)
-        };
-        if let Some(d) = collision(plan.incoming_pitch_at(um)) {
-            m.observed += dt;
-            m.planned += d * dt;
+        if let Some(d) = collision(&ca, &cb, s.pa, s.pb) {
+            m.observed += s.dt;
+            m.planned += d * s.dt;
             if let Some(pb) = original {
-                m.original += collision(pb)? * dt;
+                m.original += collision(&ca, &cb, s.pa, pb)? * s.dt;
             }
         }
     }
     Some(m)
+}
+
+struct Sample {
+    index: usize,
+    dt: f32,
+    sa: f32,
+    sb: f32,
+    pa: f32,
+    pb: f32,
+    a: Levels,
+    b: Levels,
+}
+
+impl Sample {
+    fn chroma(&self, a: &TrackAnalysis, b: &TrackAnalysis) -> Option<([f32; 12], [f32; 12])> {
+        let chroma_at = |frames: &[mixless_protocol::TonalFrame], sec: f32| -> Option<[f32; 12]> {
+            let idx = frames.partition_point(|f| f.end_sec <= sec);
+            frames
+                .get(idx)
+                .filter(|f| f.start_sec <= sec)
+                .map(|f| f.chroma)
+        };
+
+        Some((
+            chroma_at(&a.tonal_frames, self.sa)?,
+            chroma_at(&b.tonal_frames, self.sb)?,
+        ))
+    }
+}
+
+fn collision(ca: &[f32; 12], cb: &[f32; 12], pa: f32, pb: f32) -> Option<f32> {
+    let shift = super::keys::relative(pa, pb) as usize;
+    let shifted = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
+    super::tonal::dissonance(ca, &shifted)
+}
+
+fn samples<'a>(
+    plan: &'a MixPlan,
+    a: &'a TrackAnalysis,
+    b: &'a TrackAnalysis,
+    resolution: f32,
+) -> impl Iterator<Item = Sample> + 'a {
+    let n = plan.overlap_end_bar();
+    let start = plan.incoming_start_bar.clamp(0., n);
+    let steps = ((n - start) * resolution).ceil().max(1.) as usize;
+    let levels = tonal_levels(plan);
+    let mut u0 = start;
+    let mut t0 = plan.clock.sample(start);
+    (0..steps).filter_map(move |k| {
+        let u1 = start + (n - start) * ((k + 1) as f32 / steps as f32);
+        let um = 0.5 * (u0 + u1);
+        let t1 = plan.clock.sample(u1);
+        let dt = t1 - t0;
+        (u0, t0) = (u1, t1);
+        if dt <= 0. {
+            return None;
+        }
+        let sa = plan.source_seconds_at(false, um);
+        let la = levels(a, false, um, sa)?;
+        let sb = plan.source_seconds_at(true, um);
+        let lb = levels(b, true, um, sb)?;
+        Some(Sample {
+            index: k,
+            dt,
+            sa,
+            sb,
+            pa: plan.lanes.pitch_a.sample(um),
+            pb: plan.incoming_pitch_at(um),
+            a: la,
+            b: lb,
+        })
+    })
 }
 
 pub(crate) fn audible_tonal_clash_cost(
@@ -226,3 +299,6 @@ pub(crate) fn audible_tonal_clash_cost(
         0.
     }
 }
+
+#[cfg(test)]
+mod tests;

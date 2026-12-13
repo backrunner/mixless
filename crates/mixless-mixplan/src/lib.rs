@@ -265,12 +265,22 @@ impl Planner {
         // Prefer the original tuning on ties. Only lookahead needs the
         // second route, and only when no tonal parts meet in this exchange.
         let alternative = (collect && tuning == score::Tuning::Either).then(|| plan.clone());
-        if tuning != score::Tuning::Planned {
+        let restore = |plan: &mut MixPlan| {
             plan.lanes.pitch_b = mixless_protocol::Polyline::constant(ctx.offset_b.pitch_semitones);
             plan.incoming_offset_end.pitch_semitones = ctx.offset_b.pitch_semitones;
+        };
+        if tuning != score::Tuning::Planned {
+            restore(&mut plan);
         }
         for mut plan in std::iter::once(plan).chain(alternative) {
-            melody_release::arrange(&mut plan, ctx);
+            // A competing lead can be attenuated only after its sounding
+            // pitch is known. Retain that checked envelope and reassess the
+            // remaining overlap without applying the attenuation twice.
+            if melody_release::arrange(&mut plan, ctx)
+                && score::tuning(&plan, ctx) == score::Tuning::Original
+            {
+                restore(&mut plan);
+            }
             // Every path ends here, so every lane is clamped to the range the
             // engine accepts before the plan is handed out.
             level::sanitize(&mut plan);

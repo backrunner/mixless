@@ -90,13 +90,13 @@ fn collision(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<f32> {
         .find_map(|(i, w)| (w[0].is_some() && competing(w)).then_some(i as f32 / 8.))
 }
 
-pub(super) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
+pub(super) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) -> bool {
     let n = p.summary.as_ref().unwrap().length_bars as f32;
     let Some(at) = collision(p, ctx, n) else {
-        return;
+        return false;
     };
     if at < 0.75 {
-        return;
+        return false;
     }
     // Ease into the first sung note. Never reopen A in the pauses between
     // words. B's backing, both rhythm sections and both vocals are unchanged.
@@ -130,12 +130,14 @@ pub(super) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
                 .sum::<f32>()
         };
         if at(&trial) < 0.40 * at(p) {
-            return;
+            return false;
         }
     }
     if crate::foreground::preserved(&trial, ctx) {
         *p = trial;
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

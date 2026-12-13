@@ -21,23 +21,29 @@ pub(crate) fn dissonance(x: &[f32; 12], y: &[f32; 12]) -> Option<f32> {
     if !(sx > 1e-8 && sy > 1e-8) {
         return None;
     }
+    // Only adjacent pitch classes and tritones contribute. Visit them in
+    // ascending order so the accumulation rounds exactly as in a dense scan.
+    const TERMS: [[(usize, f32); 3]; 12] = {
+        let mut terms = [[(0, 0.); 3]; 12];
+        let mut i = 0usize;
+        while i < 12 {
+            let (mut j, mut k) = (0, 0);
+            while j < 12 {
+                let d = i.abs_diff(j);
+                if matches!(d, 1 | 6 | 11) {
+                    terms[i][k] = (j, if d == 6 { 0.5 } else { 1. });
+                    k += 1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        terms
+    };
     let mut total = 0.;
-    for i in 0..12 {
-        // Visit the 3 non-zero intervals in ascending `j` order to preserve
-        // exact floating-point addition order while skipping the 9 zero terms.
-        let mut js = [(i + 1) % 12, (i + 6) % 12, (i + 11) % 12];
-        if js[0] > js[1] {
-            js.swap(0, 1);
-        }
-        if js[1] > js[2] {
-            js.swap(1, 2);
-        }
-        if js[0] > js[1] {
-            js.swap(0, 1);
-        }
-        for j in js {
-            let w = if (i + 12 - j) % 12 == 6 { 0.5 } else { 1. };
-            total += x[i] * y[j] * w;
+    for (&xi, terms) in x.iter().zip(&TERMS) {
+        for &(j, w) in terms {
+            total += xi * y[j] * w;
         }
     }
     Some(total / (sx * sy))
@@ -45,6 +51,8 @@ pub(crate) fn dissonance(x: &[f32; 12], y: &[f32; 12]) -> Option<f32> {
 
 /// Above this, simultaneous local chroma is treated as a measured conflict.
 pub(crate) const DISSONANT: f32 = 0.15;
+/// Minimum meaningful change in measured overlap dissonance.
+pub(super) const MIN_GAIN: f32 = 0.03;
 
 /// A transposition for B, within the automatic limit, that measured simultaneous
 /// chroma supports when key labels are too weak to choose one. It must reach
@@ -67,7 +75,7 @@ pub(crate) fn measured_shift(
                 .flatten()
         })
         .filter(|(_, d)| {
-            (*d <= DISSONANT - 0.02 && native - *d >= 0.03)
+            (*d <= DISSONANT - 0.02 && native - *d >= MIN_GAIN)
                 || (native >= 0.20 && *d <= DISSONANT && native - *d >= 0.06)
         })
         .min_by(|x, y| (x.1 + 0.005 * x.0.abs()).total_cmp(&(y.1 + 0.005 * y.0.abs())))
@@ -315,6 +323,34 @@ pub(crate) fn local_keys(
 mod tests {
     use super::*;
     use mixless_protocol::{tonal_profile, tonal_windows, Section, SectionLabel as S, TonalFrame};
+
+    #[test]
+    fn sparse_collisions_match_the_dense_interval_sum() {
+        let dense = |a: [f32; 12], b: [f32; 12]| {
+            let mut total = 0.;
+            for (i, x) in a.iter().enumerate() {
+                for (j, y) in b.iter().enumerate() {
+                    total += x
+                        * y
+                        * match i.abs_diff(j) {
+                            1 | 11 => 1.,
+                            6 => 0.5,
+                            _ => 0.,
+                        };
+                }
+            }
+            total / (a.iter().sum::<f32>() * b.iter().sum::<f32>())
+        };
+        for i in 0..12 {
+            for j in 0..12 {
+                let one = |k| std::array::from_fn(|p| if p == k { 1. } else { 0. });
+                for (a, b) in [(one(i), one(j)), (chroma(i), chroma(j))] {
+                    assert_eq!(dissonance(&a, &b), Some(dense(a, b)));
+                }
+            }
+        }
+        assert_eq!(dissonance(&[0.; 12], &chroma(0)), None);
+    }
 
     fn chroma(root: usize) -> [f32; 12] {
         let c = [
