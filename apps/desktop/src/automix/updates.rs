@@ -55,15 +55,21 @@ mod tests {
         (plan, order)
     }
     fn pending(core: &Arc<AppCore>, watch: &mut Watch, order: &order::TrackOrder) -> Update {
-        let end = std::time::Instant::now() + Duration::from_secs(15);
+        // The fixture's audio clock is stopped while the worker renders the
+        // candidate. The first poll reports intent, the second result delivers
+        // preparation. Wall time is only a backstop against a hung worker.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
-            if let Some(update) = watch.poll(core, DeckId::A, 0., order, false) {
-                if update.prepared.is_some() || watch.pending.is_none() {
-                    return update;
-                }
+            let update = watch.poll(core, DeckId::A, 0., order, false);
+            if watch.pending.is_none() {
+                return update.expect("queue revision ended without a candidate");
             }
-            assert!(std::time::Instant::now() < end, "no revised candidate");
-            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preparation stalled for queue revision {}",
+                watch.seen
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     #[test]
@@ -174,8 +180,16 @@ mod tests {
                 )
                 .unwrap();
             update.prepared = Some((ready, a, plan, dense));
+            command(&core, Command::SetMasterGain { db: -2. }).unwrap();
             if manual {
-                command(&core, Command::SetMasterGain { db: -2. }).unwrap();
+                command(
+                    &core,
+                    Command::SetDeckLimiterGain {
+                        deck: DeckId::A,
+                        db: -2.,
+                    },
+                )
+                .unwrap();
             }
             update
                 .publish(&core, DeckId::A, &old, || true)

@@ -242,11 +242,32 @@ mod tests {
         assert!(matches!(planned, Ok(AutomixMsg::Planning(_))));
         assert_eq!(loaded.decks[1].track_id, Some(tracks[1]));
         assert!(!loaded.automix_on);
-        assert!(next.transition.is_some());
-        // Include the callback after outgoing EOF for boundary handoffs.
-        core.engine.render_offline(10 * 48_000);
-        assert_eq!(core.engine.snapshot().automix_progress, 1.);
-        assert!(core.engine.snapshot().decks[1].playing);
+        let plan = next.transition.unwrap();
+        assert_eq!(next.incoming.track.id, tracks[1]);
+        assert_eq!(plan.summary.as_ref().unwrap().pair, (tracks[0], tracks[1]));
+        // A blend may launch B long before A ends. Observe the handoff at
+        // callback resolution, while B still has audio left to play.
+        for _ in 0..(10 * 48_000 / 256) {
+            core.engine.render_offline(256);
+            if !core.engine.snapshot().automix_on {
+                break;
+            }
+        }
+        let done = core.engine.snapshot();
+        assert!(!done.automix_on);
+        assert_eq!(done.automix_progress, 1.);
+        assert!(!done.decks[0].playing);
+        assert_eq!(done.decks[1].track_id, Some(tracks[1]));
+        assert!(done.decks[1].playing);
+        core.engine.render_offline(256);
+        assert!(core.engine.snapshot().decks[1].frame > done.decks[1].frame);
+
+        // Reaching B's own EOF later is normal and leaves the handoff complete.
+        core.engine.render_offline(9 * 48_000);
+        let ended = core.engine.snapshot();
+        assert_eq!(ended.automix_progress, 1.);
+        assert!(!ended.decks[1].playing);
+        assert_eq!(ended.decks[1].frame, ended.decks[1].frames - 1);
     }
 
     #[test]

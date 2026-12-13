@@ -132,6 +132,16 @@ fn offset(d: &mixless_protocol::DeckSnapshot) -> PerformanceOffset {
     }
 }
 
+pub(crate) fn live_offset_changed(
+    live_deck: &mixless_protocol::DeckSnapshot,
+    armed: PerformanceOffset,
+) -> (bool, bool) {
+    let rate_changed = (live_deck.rate - armed.rate).abs() >= 0.025;
+    let pitch_changed =
+        (live_deck.sounding_pitch_semitones() - armed.pitch_semitones).abs() >= 0.25;
+    (rate_changed || pitch_changed, rate_changed)
+}
+
 /// When AUTO is enabled during a manual overlap, gently finish that overlap
 /// before using the free deck. Disabling AUTO itself preserves both transports.
 fn settle_overlap(
@@ -292,8 +302,7 @@ pub fn run(
             if next.transition.is_none() {
                 // A cold load may finish after EOF. Continue with the prepared
                 // track instead of leaving AUTO stranded on an ended deck.
-                start::fade_in(&core, incoming, &b, &active, &tx)?;
-                played_from = cue_frame(&core, &b)? as f32 / b.analysis.sample_rate.max(1) as f32;
+                played_from = start::fade_in(&core, incoming, &b, None, &active, &tx)?;
                 outgoing = incoming;
                 continue;
             }
@@ -343,7 +352,6 @@ pub fn run(
                 }
             });
             let mut phase = String::new();
-            let mut armed_rate = core.engine.snapshot().deck(outgoing).rate;
             let mut live_replan_at = std::time::Instant::now();
             loop {
                 if !active() {
@@ -377,7 +385,6 @@ pub fn run(
                             plan = replacement;
                             start = plan.t_in_a;
                             next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
-                            armed_rate = core.engine.snapshot().deck(outgoing).rate;
                             publish_moves(&a.analysis, start);
                             let _ = tx.send(AutomixMsg::Plan(
                                 outgoing,
@@ -409,18 +416,23 @@ pub fn run(
                 let seconds = snapshot.deck(outgoing).frame as f32
                     / snapshot.deck(outgoing).src_sample_rate.max(1) as f32;
                 // Adapt the armed transition and smart-shuffle affinity if the
-                // user manually shifts the live deck's tempo while playing solo.
+                // user manually shifts the live deck's tempo or sounding pitch
+                // (KEY knob or Key Lock toggle) while playing solo.
                 let live_deck = snapshot.deck(outgoing);
+                let (offset_changed, rate_changed) =
+                    live_offset_changed(live_deck, plan.outgoing_offset);
                 if snapshot.automix_progress == 0.
                     && !snapshot.automix_paused
                     && seconds < start - 4.0
-                    && (live_deck.rate - armed_rate).abs() >= 0.025
+                    && offset_changed
                     && live_replan_at.elapsed() >= Duration::from_secs(1)
                 {
-                    armed_rate = live_deck.rate;
                     live_replan_at = std::time::Instant::now();
-                    order.adapt_live_bpm(a.analysis.tempo.global_bpm * live_deck.rate);
-                    let following_id = order.preview(1, shuffled).first().copied();
+                    let mut proposed_order = order.clone();
+                    if rate_changed {
+                        proposed_order.adapt_live_bpm(a.analysis.tempo.global_bpm * live_deck.rate);
+                    }
+                    let following_id = proposed_order.preview(1, shuffled).first().copied();
                     let earliest = seconds + 2.0 * live_deck.rate;
                     let stems = core.engine.four_stems_ready(outgoing)
                         && core.engine.four_stems_ready(incoming);
@@ -436,20 +448,33 @@ pub fn run(
                         stems,
                     ) {
                         let repl_plan = repl.plan;
-                        let expected_pair = plan.summary.as_ref().map(|s| s.pair);
                         if repl_plan.t_in_a > earliest
-                            && let Some(expected) = expected_pair
                             && let Ok(prepared) =
                                 core.engine.prepare_plan_on((*repl_plan).clone(), outgoing)
-                            && core.engine.cancel_armed_plan(outgoing, expected, 2.0)
                         {
-                            release();
-                            if let Ok(Some(committed)) =
-                                next::prepare_and_publish(&core, outgoing, &active, || {
-                                    Ok(Some((repl_plan.clone(), prepared.clone())))
-                                })
-                            {
-                                plan = committed;
+                            // Keep comparing against the published plan on a miss.
+                            // Preparation can span another manual key or rate edit.
+                            let mut replaced = false;
+                            guarded(&core, &active, || {
+                                let now = core.engine.snapshot();
+                                let deck = now.deck(outgoing);
+                                if !deck.loop_on
+                                    && !live_offset_changed(deck, repl_plan.outgoing_offset).0
+                                {
+                                    replaced = core
+                                        .engine
+                                        .replace_armed_plan(snapshot.automix_plan_id, prepared, 2.0)
+                                        .map_err(|e| e.to_string())?;
+                                    if replaced {
+                                        preparation::committed(&core, repl_plan.clone());
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                            if replaced {
+                                release();
+                                order = proposed_order;
+                                plan = repl_plan;
                                 start = plan.t_in_a;
                                 next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
                                 publish_moves(&a.analysis, start);
