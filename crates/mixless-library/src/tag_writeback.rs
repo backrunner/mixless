@@ -13,6 +13,19 @@ impl Library {
         if before != track.content_hash {
             return Err(LibraryError::SourceChanged);
         }
+        let key_confident = {
+            let conn = self.conn.lock().expect("library mutex");
+            conn.query_row(
+                "SELECT json_extract(a.payload, '$.key_confidence')
+                 FROM track_analysis a
+                 WHERE a.track_id=?1 AND a.content_hash=?2",
+                params![id.0, before],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_none_or(|c| c >= 0.25)
+        };
         let mut tagged = Probe::open(path)?.read()?;
         let tag_type = tagged.primary_tag_type();
         if tagged.primary_tag().is_none() {
@@ -21,6 +34,9 @@ impl Library {
         let tag = tagged
             .primary_tag_mut()
             .ok_or_else(|| std::io::Error::other("Audio has no writable tags"))?;
+        let has_existing_key = tag
+            .get_string(ItemKey::InitialKey)
+            .is_some_and(|s| !s.trim().is_empty());
         let mut changed = false;
         let mut text = |key, value: Option<String>| {
             if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
@@ -60,18 +76,20 @@ impl Library {
                     .map(|b| format!("{b:.2}")),
             );
         }
-        text(
-            ItemKey::InitialKey,
-            track.key.as_deref().map(|key| {
-                if let Some(root) = key.strip_suffix(" major") {
-                    root.to_owned()
-                } else if let Some(root) = key.strip_suffix(" minor") {
-                    format!("{root}m")
-                } else {
-                    key.to_owned()
-                }
-            }),
-        );
+        if !has_existing_key && key_confident {
+            text(
+                ItemKey::InitialKey,
+                track.key.as_deref().map(|key| {
+                    if let Some(root) = key.strip_suffix(" major") {
+                        root.to_owned()
+                    } else if let Some(root) = key.strip_suffix(" minor") {
+                        format!("{root}m")
+                    } else {
+                        key.to_owned()
+                    }
+                }),
+            );
+        }
         // Generic Tag -> MP4 conversion writes text items as UTF-8, even for
         // IntegerBpm. Keep the format-specific integer and opaque DJ atoms.
         let mp4 = (tag_type == lofty::tag::TagType::Mp4Ilst).then(|| {
@@ -233,5 +251,82 @@ mod tests {
             Err(LibraryError::SourceChanged)
         ));
         assert_eq!(fs::read(&path).unwrap(), b"different audio");
+    }
+
+    #[test]
+    fn preserves_existing_user_initial_key_and_skips_low_confidence_key_writeback() {
+        use lofty::prelude::TagExt;
+        let dir = tempfile::tempdir().unwrap();
+        let make_wav = |name: &str, existing_key: Option<&str>| {
+            let path = dir.path().join(name);
+            let mut wav = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 44100,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..8820 {
+                wav.write_sample::<i16>((i % 250) as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            let mut tag = Tag::new(lofty::tag::TagType::Id3v2);
+            if let Some(k) = existing_key {
+                tag.insert_text(ItemKey::InitialKey, k.into());
+            }
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+            path
+        };
+
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+
+        // 1. Existing user InitialKey tag ("Em") must not be overwritten.
+        let p1 = make_wav("existing.wav", Some("Em"));
+        let id1 = lib.import_file(&p1).unwrap();
+        lib.set_analysis_meta(id1, Some(126.), Some("A minor"), Some("8A"))
+            .unwrap();
+        let h1 = lib.get_track(id1).unwrap().content_hash;
+        lib.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO track_analysis(track_id,content_hash,version,payload) VALUES (?1,?2,32,'{\"key_confidence\":0.92}')",
+                params![id1.0, h1],
+            )
+            .unwrap();
+        assert!(lib.write_track_metadata(id1).unwrap());
+        let t1 = Probe::open(&p1).unwrap().read().unwrap();
+        assert_eq!(
+            t1.primary_tag().unwrap().get_string(ItemKey::InitialKey),
+            Some("Em")
+        );
+
+        // 2. Untagged file with low key_confidence (< 0.25) skips InitialKey writeback.
+        let p2 = make_wav("lowconf.wav", None);
+        let id2 = lib.import_file(&p2).unwrap();
+        lib.set_analysis_meta(id2, Some(130.), Some("F# minor"), Some("11A"))
+            .unwrap();
+        let h2 = lib.get_track(id2).unwrap().content_hash;
+        lib.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO track_analysis(track_id,content_hash,version,payload) VALUES (?1,?2,32,'{\"key_confidence\":0.12}')",
+                params![id2.0, h2],
+            )
+            .unwrap();
+        assert!(lib.write_track_metadata(id2).unwrap());
+        let t2 = Probe::open(&p2).unwrap().read().unwrap();
+        assert_eq!(
+            t2.primary_tag().unwrap().get_string(ItemKey::InitialKey),
+            None
+        );
+        assert_eq!(
+            t2.primary_tag().unwrap().get_string(ItemKey::IntegerBpm),
+            Some("130")
+        );
     }
 }

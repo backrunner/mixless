@@ -311,9 +311,15 @@ fn run(core: &AppCore, id: TrackId, generation: u64) -> Result<PreparedTrack, St
             mixless_analyze::ANALYSIS_VERSION,
         )
         .map_err(|e| e.to_string())?;
-    core.library
-        .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
-        .map_err(|e| e.to_string())?;
+    if !core
+        .library
+        .automatic_cues_current(id)
+        .map_err(|e| e.to_string())?
+    {
+        core.library
+            .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
+            .map_err(|e| e.to_string())?;
+    }
     let enhanced = PreparedTrack {
         track: core.library.get_track(id).map_err(|e| e.to_string())?,
         analysis: Arc::new(analysis),

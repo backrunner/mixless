@@ -222,6 +222,12 @@ impl AnalysisJobs {
             .cloned()
     }
 
+    pub fn playback_hash_matches(&self, deck: DeckId, hash: &str) -> bool {
+        self.playback_revision.lock().expect("source revision")[deck.index()]
+            .as_ref()
+            .is_some_and(|(_, current)| current == hash)
+    }
+
     pub fn forget(&self, id: TrackId) {
         self.epoch(id).fetch_add(1, Ordering::AcqRel);
         self.prepared
@@ -275,7 +281,8 @@ pub fn schedule(core: &std::sync::Arc<AppCore>, tracks: &[Track]) {
                         break;
                     };
                     let Some(core) = core.upgrade() else { break };
-                    if prepare(&core, id).is_ok() {
+                    if let Ok(prepared) = prepare(&core, id) {
+                        let _ = reanalysis::update_loaded(&core, &prepared, true);
                         deep::schedule(&core, id);
                         crate::automix::refresh_previews(&core);
                     }
@@ -432,7 +439,6 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     } else {
         None
     };
-    let refresh_cues = cached.is_none();
     let cached_wave = core.library.load_waveform(id).ok().flatten();
     let (analysis, wave) = if let (Some(analysis), Some(wave)) = (&cached, &cached_wave) {
         (analysis.clone(), Arc::new(wave.clone()))
@@ -468,11 +474,13 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     if track.content_hash != hash || !track.analyzed {
         return Err("Track revision changed during analysis".into());
     }
-    if refresh_cues
-        || !core
-            .library
-            .automatic_cues_current(id)
-            .map_err(|e| e.to_string())?
+    // Automatic cues are versioned independently of ANALYSIS_VERSION. Reanalyzing
+    // for a newer analysis version must never overwrite user cues or resurrect
+    // cleared cue slots once automatic cues have been generated for this track.
+    if !core
+        .library
+        .automatic_cues_current(id)
+        .map_err(|e| e.to_string())?
     {
         core.library
             .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
@@ -480,6 +488,20 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     }
     core.library.write_track_metadata_if_possible(id);
     let track = core.library.get_track(id).map_err(|e| e.to_string())?;
+    if track.content_hash != hash {
+        // Tag writeback verified the audio stream is unchanged; keep loaded deck
+        // revisions in sync so in-flight loads and reanalysis refreshes still match.
+        let mut revisions = core
+            .analysis
+            .playback_revision
+            .lock()
+            .expect("source revision");
+        for slot in revisions.iter_mut().flatten() {
+            if slot.1 == hash {
+                slot.1 = track.content_hash.clone();
+            }
+        }
+    }
     let prepared = PreparedTrack {
         track,
         analysis: Arc::new(analysis),
@@ -739,6 +761,51 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|c| c.index != index)
+        );
+    }
+
+    #[test]
+    fn analysis_version_reanalysis_keeps_manual_cues_cleared_slots_and_sample_rate() {
+        let (_dir, core, tracks) = crate::automix::tests::fixture();
+        let id = tracks[0];
+        let hash = core.library.get_track(id).unwrap().content_hash;
+        let auto_index = core.library.cues(id).unwrap()[0].index;
+        core.library.clear_cue(id, auto_index).unwrap();
+        core.library
+            .set_cue(id, 5, 96_000, mixless_protocol::CueKind::In, true)
+            .unwrap();
+        // Simulate an older ANALYSIS_VERSION in SQLite: prepare must reanalyze
+        // the audio without dropping the user's cue or recreating cleared slots.
+        let mut stale = (*prepare(&core, id).unwrap().analysis).clone();
+        stale.track_id = id;
+        core.library
+            .save_analysis(&stale, &hash, mixless_analyze::ANALYSIS_VERSION - 1)
+            .unwrap();
+        core.analysis.forget(id);
+
+        // Even while begin_analysis marks the track unanalyzed for the same
+        // file hash, cue_sample_rate stays available so saved cues stay visible.
+        core.library.begin_analysis(id, &hash).unwrap();
+        assert_eq!(core.library.cue_sample_rate(id).unwrap(), Some(48_000));
+
+        prepare(&core, id).unwrap();
+        assert!(
+            core.library
+                .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
+                .unwrap()
+                .is_some()
+        );
+        let cues = core.library.cues(id).unwrap();
+        assert!(
+            cues.iter().any(|c| c.index == 5
+                && c.frame == 96_000
+                && c.kind == mixless_protocol::CueKind::In
+                && c.user_set),
+            "manual cue lost during reanalysis: {cues:?}"
+        );
+        assert!(
+            cues.iter().all(|c| c.index != auto_index),
+            "cleared slot was recreated on ANALYSIS_VERSION bump: {cues:?}"
         );
     }
 

@@ -65,7 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         library.save_analysis(&analysis, &track.content_hash, new)?;
-        library.replace_auto_cues(track.id, &mixless_analyze::automatic_cues(&analysis))?;
+        if !library.automatic_cues_current(track.id)? {
+            library.replace_auto_cues(track.id, &mixless_analyze::automatic_cues(&analysis))?;
+        }
         let mut pulse = analysis.tempo.pulse_confidence.clone();
         pulse.sort_by(f32::total_cmp);
         let min = pulse.first().copied().unwrap_or(0.);

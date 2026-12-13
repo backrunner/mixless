@@ -493,7 +493,10 @@ impl Library {
             params![id.0, hash])? != 1 {
             return Err(LibraryError::NotFound);
         }
-        tx.execute("DELETE FROM track_analysis WHERE track_id=?1", [id.0])?;
+        tx.execute(
+            "DELETE FROM track_analysis WHERE track_id=?1 AND content_hash!=?2",
+            params![id.0, hash],
+        )?;
         tx.commit()?;
         Ok(())
     }

@@ -178,30 +178,36 @@ pub fn replace(
         let tx = conn.transaction()?;
         // On a model downgrade, replace all embedded stem evidence. Otherwise
         // preserve analyses this build can read and regenerate newer rows only.
+        // Automatic cues are gated by AUTO_CUE_VERSION independently of
+        // ANALYSIS_VERSION; manual cues are always preserved.
         tx.execute(
             "CREATE TEMP TABLE invalid_analysis AS SELECT track_id FROM track_analysis
             WHERE version > ?1 OR ?2 OR CASE WHEN json_valid(payload) THEN
               json_extract(payload,'$.stems.version') > ?3 OR
               (json_extract(payload,'$.stems.version') = ?3 AND
                 (json_extract(payload,'$.stems.separator_sha256') != ?4 OR
-                 json_extract(payload,'$.stems.notes_sha256') != ?5)) ELSE 0 END
-            UNION SELECT track_id FROM cue_versions WHERE version > ?6",
+                 json_extract(payload,'$.stems.notes_sha256') != ?5)) ELSE 0 END",
             params![
                 current.analysis,
                 replace_stems,
                 current.stems,
                 current.separator,
                 current.notes,
-                AUTO_CUE_VERSION
             ],
         )?;
-        tx.execute_batch("UPDATE tracks SET analyzed=0,bpm=NULL,key=NULL,camelot=NULL
+        tx.execute(
+            "CREATE TEMP TABLE invalid_cues AS SELECT track_id FROM cue_versions WHERE version > ?1",
+            params![AUTO_CUE_VERSION],
+        )?;
+        tx.execute_batch(
+            "UPDATE tracks SET analyzed=0,bpm=NULL,key=NULL,camelot=NULL
                 WHERE id IN (SELECT track_id FROM invalid_analysis);
-            DELETE FROM cues WHERE user_set=0 AND track_id IN (SELECT track_id FROM invalid_analysis);
-            DELETE FROM cue_versions WHERE track_id IN (SELECT track_id FROM invalid_analysis);
+            DELETE FROM cues WHERE user_set=0 AND track_id IN (SELECT track_id FROM invalid_cues);
+            DELETE FROM cue_versions WHERE track_id IN (SELECT track_id FROM invalid_cues);
             DELETE FROM track_analysis WHERE track_id IN (SELECT track_id FROM invalid_analysis);
             DELETE FROM best_orders;
-            DELETE FROM pair_costs;")?;
+            DELETE FROM pair_costs;",
+        )?;
         tx.execute(
             "DELETE FROM track_waveforms WHERE version > ?1",
             [WAVEFORM_VERSION],

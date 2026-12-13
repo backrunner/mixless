@@ -300,3 +300,22 @@ fn unknown_future_triggers_cannot_delete_user_records_during_cache_replacement()
         0
     );
 }
+
+#[test]
+fn analysis_version_downgrade_alone_keeps_cues_and_cue_version_intact() {
+    let (dir, path) = fixture();
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE cue_versions SET version=?1", [AUTO_CUE_VERSION])
+        .unwrap();
+    let saved = dir.path().join("backup.db");
+    let snapshot = backup(&path, &saved).unwrap().unwrap();
+    replace(&path, &snapshot, versions(), false).unwrap();
+    let lib = Library::open(&path).unwrap();
+    assert!(lib
+        .automatic_cues_current(mixless_protocol::TrackId(1))
+        .unwrap());
+    let cues = lib.cues(mixless_protocol::TrackId(1)).unwrap();
+    assert_eq!(cues.len(), 2);
+    assert!(cues.iter().any(|c| c.index == 0 && c.user_set));
+}
