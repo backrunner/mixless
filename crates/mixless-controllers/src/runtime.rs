@@ -21,9 +21,9 @@ use mixless_midi::midir::{
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},

@@ -28,11 +28,9 @@ fn engine(pcm: Vec<f32>, rate: u32, stems: Option<Arc<StemBuffer>>) -> Engine {
         )
         .unwrap();
     if let Some(stems) = stems {
-        assert!(
-            engine
-                .attach_stems(DeckId::A, TrackId(1), &source, stems)
-                .unwrap()
-        );
+        assert!(engine
+            .attach_stems(DeckId::A, TrackId(1), &source, stems)
+            .unwrap());
     }
     engine
         .dispatch(Command::SetCrossfader { value: -1. })

@@ -1,5 +1,5 @@
 //! Versioned, portable, declarative profiles. Device-instance identifiers live only in LocalState.
-use crate::{MidiBinding, MidiControlMode, MidiError, MidiSourceKind, MidiTarget, error};
+use crate::{error, MidiBinding, MidiControlMode, MidiError, MidiSourceKind, MidiTarget};
 pub use mixless_midi::Address as MidiAddress;
 use serde::{Deserialize, Serialize};
 use std::{
