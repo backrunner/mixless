@@ -387,20 +387,6 @@ impl PreparedCost {
     }
 }
 
-#[inline]
-fn shape_eq(a: &Shape, b: &Shape) -> bool {
-    for d in 0..2 {
-        for p in 0..4 {
-            if a[d][p].start.to_bits() != b[d][p].start.to_bits()
-                || a[d][p].end.to_bits() != b[d][p].end.to_bits()
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 fn cost(frames: &[Frame], shape: &Shape, harmonic: bool) -> Option<f32> {
     let duration = frames.last()?.sec;
@@ -445,7 +431,6 @@ fn cost(frames: &[Frame], shape: &Shape, harmonic: bool) -> Option<f32> {
 
 fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) -> Option<Shape> {
     let duration = frames.last()?.sec;
-    let prepared = PreparedCost::new(frames)?;
     let frame_count = frames.len() as f32;
     let (ga, gb) = (Grid(ctx.outgoing), Grid(ctx.incoming));
     let beat = [
@@ -466,6 +451,9 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
         boundaries = (0..12)
             .map(|i| boundaries[i * (boundaries.len() - 1) / 11])
             .collect();
+    }
+    if boundaries.is_empty() {
+        return None;
     }
     // Voice endpoints `shape[0][0].end` and `shape[1][0].start` follow
     // measured complete breath gates (`gate_out <= gate_in`) and are never
@@ -601,9 +589,13 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
         }
         pairs
     };
-    if gates.is_empty() || boundaries.is_empty() {
+    if gates.is_empty() {
         return None;
     }
+    let prepared = PreparedCost::new(frames)?;
+    // Each voice fade is anchored to its gate. Changing the kit boundary or
+    // another part cannot change whether this exact width cuts a syllable.
+    let mut vocal_width_ok = vec![[[None; 3]; 2]; gates.len()];
     let manual_out =
         crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
     let manual_in = crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_some();
@@ -631,7 +623,7 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
         }
         // The tonal exchange is independent of the kit. It may happen before
         // or after it, while the other parts carry the measured energy.
-        for &(gate_out, w_out, gate_in, w_in) in &gates {
+        for (&(gate_out, w_out, gate_in, w_in), widths) in gates.iter().zip(&mut vocal_width_ok) {
             let tonal_gate = 0.5 * (gate_out + gate_in);
             let mut shape = [[Fade {
                 start: 0.,
@@ -703,10 +695,12 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                 .score(&shape, harmonic, f32::INFINITY)
                 .unwrap_or(f32::INFINITY);
             for _ in 0..2 {
+                let pass_start = score;
                 for part in [2, 0, 1, 3] {
                     for deck in 0..2 {
                         let mut chosen = shape;
-                        for beats in [2., 4., 8.] {
+                        let mut previous = None;
+                        for (i, beats) in [2., 4., 8.].into_iter().enumerate() {
                             let mut candidate = shape;
                             let fade = &mut candidate[deck][part];
                             if deck == 0 {
@@ -714,20 +708,31 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                             } else {
                                 fade.end = (fade.start + beats * beat[1]).min(duration);
                             }
-                            if shape_eq(&candidate, &shape) {
+                            // Only this endpoint can change. Clipping at the track
+                            // boundary can make two consecutive widths identical.
+                            let endpoint =
+                                |f: Fade| if deck == 0 { f.start } else { f.end }.to_bits();
+                            let key = endpoint(*fade);
+                            if previous.replace(key) == Some(key)
+                                || key == endpoint(shape[deck][part])
+                            {
                                 continue;
                             }
                             if part == 0 && voice_present[deck] {
-                                let (track, base, rate) = if deck == 0 {
-                                    (ctx.outgoing, plan.t_in_a, ctx.offset_a.rate)
-                                } else {
-                                    (ctx.incoming, plan.t_in_b, ctx.offset_b.rate)
-                                };
-                                let f0 = candidate[deck][0];
-                                if (deck == 0
-                                    && !crate::vocals::safe_exit(track, base + f0.start * rate))
-                                    || !clean_vocal_fade(track, base, rate, f0.start, f0.end)
-                                {
+                                let ok = widths[deck][i].get_or_insert_with(|| {
+                                    let (track, base, rate) = if deck == 0 {
+                                        (ctx.outgoing, plan.t_in_a, ctx.offset_a.rate)
+                                    } else {
+                                        (ctx.incoming, plan.t_in_b, ctx.offset_b.rate)
+                                    };
+                                    (deck != 0
+                                        || crate::vocals::safe_exit(
+                                            track,
+                                            base + fade.start * rate,
+                                        ))
+                                        && clean_vocal_fade(track, base, rate, fade.start, fade.end)
+                                });
+                                if !*ok {
                                     continue;
                                 }
                             }
@@ -747,6 +752,11 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                         shape = chosen;
                     }
                 }
+                // Only a strict cost improvement can change the shape. A full
+                // pass without one would repeat the very same trials.
+                if score == pass_start {
+                    break;
+                }
             }
             if !manual_out {
                 let mut valid = true;
@@ -764,17 +774,21 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                     };
                     let w_struct = melody_search.windows(d == 0, desired);
                     let w_notes = melody_search.note_windows(d == 0, desired);
-                    let mut choices = w_struct.iter().chain(w_notes.iter()).copied().filter(
-                        |&(u0, u1)| {
-                            let (s0, s1) = (source.sample(u0), source.sample(u1));
-                            (g_local.beat(s1) - g_local.beat(s0)) >= g_local.meter() * 0.75
-                        },
-                    );
+                    let mut choices =
+                        w_struct
+                            .iter()
+                            .chain(w_notes.iter())
+                            .copied()
+                            .filter(|&(u0, u1)| {
+                                let (s0, s1) = (source.sample(u0), source.sample(u1));
+                                (g_local.beat(s1) - g_local.beat(s0)) >= g_local.meter() * 0.75
+                            });
                     let picked = if !harmonic && d == 0 {
                         choices.find(|w| plan.clock.sample(w.1) <= ceil_out + 0.001)
                     } else {
                         let floor = shape[0][0].end.max(shape[0][2].end).max(shape[0][3].end);
-                        choices.find(|w| harmonic || d == 0 || plan.clock.sample(w.0) >= floor - 0.001)
+                        choices
+                            .find(|w| harmonic || d == 0 || plan.clock.sample(w.0) >= floor - 0.001)
                     };
                     if let Some((start, end)) = picked {
                         shape[d][2] = Fade {

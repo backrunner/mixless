@@ -99,10 +99,10 @@ pub(crate) fn safe_entry(t: &TrackAnalysis, start: f32) -> bool {
     if continues(t, start) {
         return false;
     }
-    if t.stems
-        .as_ref()
-        .is_some_and(|s| s.note_crossing(start, mixless_protocol::StemKind::Vocals))
-        && crate::continuity::voice_active(t, start) > 0.2
+    if crate::continuity::voice_active(t, start) > 0.2
+        && t.stems
+            .as_ref()
+            .is_some_and(|s| s.note_crossing(start, mixless_protocol::StemKind::Vocals))
     {
         return false;
     }

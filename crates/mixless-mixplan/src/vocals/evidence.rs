@@ -117,10 +117,11 @@ impl VocalIndex {
                 patterns: OnceLock::new(),
             };
         };
-        let monotonic_notes = stems
-            .notes
-            .windows(2)
-            .all(|w| w[0].start_sec.is_finite() && w[1].start_sec.is_finite() && w[0].start_sec <= w[1].start_sec);
+        let monotonic_notes = stems.notes.windows(2).all(|w| {
+            w[0].start_sec.is_finite()
+                && w[1].start_sec.is_finite()
+                && w[0].start_sec <= w[1].start_sec
+        });
         let mut notes = Vec::new();
         for n in &stems.notes {
             if n.stem == StemKind::Vocals && n.confidence >= 0.45 {
@@ -164,23 +165,12 @@ impl VocalIndex {
                 continue;
             }
             let active = f.vocal_activity >= 0.2;
-            let keep = active || (monotonic_notes && {
-                let at = (f.start_sec + f.end_sec) * 0.5;
-                let hi = notes.partition_point(|n| n.start_sec < at - 0.04);
-                let mut found = false;
-                if hi > 0 && prefix_max_end[hi - 1] > at + 0.04 {
-                    for k in (0..hi).rev() {
-                        if prefix_max_end[k] <= at + 0.04 {
-                            break;
-                        }
-                        if notes[k].end_sec > at + 0.04 {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                found
-            });
+            let keep = active
+                || (monotonic_notes && {
+                    let at = (f.start_sec + f.end_sec) * 0.5;
+                    let hi = notes.partition_point(|n| n.start_sec < at - 0.04);
+                    hi > 0 && prefix_max_end[hi - 1] > at + 0.04
+                });
             if keep {
                 active_frames.push(ActiveFrame {
                     start_sec: f.start_sec,
@@ -252,18 +242,7 @@ impl VocalIndex {
             return None;
         }
         let hi = self.notes.partition_point(|n| n.start_sec < sec - 0.04);
-        if hi == 0 || self.prefix_max_supported_end[hi - 1] <= sec + 0.04 {
-            return Some(false);
-        }
-        for k in (0..hi).rev() {
-            if self.prefix_max_supported_end[k] <= sec + 0.04 {
-                break;
-            }
-            if self.notes[k].supported && self.notes[k].end_sec > sec + 0.04 {
-                return Some(true);
-            }
-        }
-        Some(false)
+        Some(hi > 0 && self.prefix_max_supported_end[hi - 1] > sec + 0.04)
     }
 
     fn continuation(&self, t: &TrackAnalysis, sec: f32) -> Option<Continuation> {
@@ -304,6 +283,12 @@ impl VocalIndex {
         let active_here = stems
             .frame_at(sec)
             .is_some_and(|f| present(f) && f.vocal_activity >= 0.2);
+        // The closest frames already passed the gap and pattern checks.
+        // When all three observations are active they establish both sides
+        // at full strength, independent of any other notes in the window.
+        if active_here && slice[b_idx - 1].active && slice[a_idx].active {
+            return Some(Continuation::Continuing);
+        }
         let body = if active_here {
             0.
         } else {
@@ -336,27 +321,13 @@ impl VocalIndex {
                     (at + 0.04).max(sec_lo)
                 };
                 let hi = self.notes.partition_point(|n| n.start_sec < max_start);
-                let mut best = 0usize;
-                if hi > 0 && self.prefix_max_end[hi - 1] > min_end {
-                    for k in (0..hi).rev() {
-                        if self.prefix_max_end[k] <= min_end {
-                            break;
-                        }
-                        if self.notes[k].end_sec > min_end {
-                            let s = if self.notes[k].supported { 2 } else { 1 };
-                            if s > best {
-                                best = s;
-                                if best == 2 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if best > 0 {
-                    best
+                // Every note in the prefix starts before max_start. The
+                // maximum end therefore proves existence even for overlapping
+                // notes whose end times are out of order.
+                if hi > 0 && self.prefix_max_supported_end[hi - 1] > min_end {
+                    2
                 } else {
-                    usize::from(f.active)
+                    usize::from(f.active || (hi > 0 && self.prefix_max_end[hi - 1] > min_end))
                 }
             };
             for threshold in 1..=strength {
@@ -538,6 +509,34 @@ mod tests {
             })
             .collect();
         t
+    }
+
+    #[test]
+    fn indexed_continuation_matches_scan_with_nested_notes_and_quiet_gaps() {
+        for ratio in [0.04, 0.15, 1.] {
+            let mut t = quiet_observations(ratio);
+            let notes = &mut t.stems.as_mut().unwrap().notes;
+            for (start_sec, end_sec) in [(3.25, 5.4), (4.2, 4.3), (4.25, 4.4)] {
+                notes.push(StemNote {
+                    stem: StemKind::Vocals,
+                    start_sec,
+                    end_sec,
+                    midi: 66,
+                    confidence: 0.9,
+                });
+            }
+            notes.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+            let index = VocalIndex::new(&t);
+            for i in 0..=350 {
+                let sec = i as f32 * 0.02;
+                assert_eq!(
+                    index.continuation(&t, sec),
+                    Some(measure_continuation(&t, sec)),
+                    "{sec}"
+                );
+                assert_eq!(index.held_note(sec), Some(held_note(&t, sec)), "{sec}");
+            }
+        }
     }
 
     #[test]
