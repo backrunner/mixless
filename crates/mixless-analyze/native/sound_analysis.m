@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
-typedef struct { double start_sec, end_sec, confidence; } MixlessVoiceInterval;
+typedef struct {
+    double start_sec, end_sec, confidence, acoustic_live, ambient_sustained;
+} MixlessVoiceInterval;
 
 @interface MixlessVoiceObserver : NSObject <SNResultsObserving>
 @property MixlessVoiceInterval *output;
@@ -14,6 +16,36 @@ typedef struct { double start_sec, end_sec, confidence; } MixlessVoiceInterval;
 @property uint32_t count;
 @property BOOL failed;
 @end
+
+static NSDictionary<NSString *, NSNumber *> *mixless_label_categories(void) {
+    static NSDictionary<NSString *, NSNumber *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            // 1 = human voice
+            @"singing": @1, @"speech": @1, @"rapping": @1, @"yodeling": @1,
+            @"female_singing": @1, @"male_singing": @1, @"child_singing": @1,
+            @"synthetic_singing": @1,
+            // 2 = choir / humming / chant
+            @"choir_singing": @2, @"humming": @2, @"chant": @2,
+            // 3 = acoustic / organic band
+            @"acoustic_guitar": @3, @"guitar": @3, @"electric_guitar": @3,
+            @"plucked_string_instrument": @3, @"strum": @3, @"banjo": @3,
+            @"mandolin": @3, @"ukulele": @3, @"steel_guitar_slide_guitar": @3,
+            @"bass_guitar": @3, @"drum_kit": @3, @"snare_drum": @3,
+            @"rimshot": @3, @"cymbal": @3, @"crash_cymbal": @3,
+            @"ride_cymbal": @3, @"tambourine": @3, @"violin_fiddle": @3,
+            @"piano": @3, @"rock_music": @3, @"country": @3,
+            @"folk_music": @3, @"funk": @3, @"jazz": @3,
+            // 4 = ambient / sustained
+            @"ambient_music": @4, @"new_age_music": @4, @"drone": @4,
+            @"bowed_string_instrument": @4, @"cello": @4, @"orchestra": @4,
+            @"classical_music": @4, @"organ": @4, @"wind_instrument": @4,
+            @"flute": @4, @"singing_bowl": @4, @"soundtrack_music": @4,
+        };
+    });
+    return map;
+}
 
 @implementation MixlessVoiceObserver
 - (void)request:(id<SNRequest>)request didProduceResult:(id<SNResult>)result {
@@ -23,14 +55,34 @@ typedef struct { double start_sec, end_sec, confidence; } MixlessVoiceInterval;
             return;
         }
         SNClassificationResult *r = (SNClassificationResult *)result;
+        NSDictionary<NSString *, NSNumber *> *categories = mixless_label_categories();
         double voice = 0.;
+        double acoustic = 0.;
+        double ambient = 0.;
         // Exact human-voice labels exclude singing bowls and bird vocalizations.
+        // Simultaneously read organic band/acoustic and ambient/sustained classes
+        // from the same CoreML SoundAnalysis pass at zero extra inference cost.
         for (SNClassification *c in r.classifications) {
-            NSString *s = c.identifier;
-            if ([s isEqualToString:@"singing"] || [s isEqualToString:@"speech"] ||
-                [s isEqualToString:@"rapping"] || [s isEqualToString:@"choir_singing"] ||
-                [s isEqualToString:@"humming"]) {
-                voice = fmax(voice, c.confidence);
+            double p = c.confidence;
+            if (p <= 0.005) continue;
+            NSNumber *cat = categories[c.identifier];
+            if (!cat) continue;
+            switch (cat.intValue) {
+                case 1:
+                    voice = fmax(voice, p);
+                    break;
+                case 2:
+                    voice = fmax(voice, p * 0.72);
+                    ambient = fmax(ambient, p * 0.55);
+                    break;
+                case 3:
+                    acoustic = fmax(acoustic, p);
+                    break;
+                case 4:
+                    ambient = fmax(ambient, p);
+                    break;
+                default:
+                    break;
             }
         }
         // Emit low scores as well. Coverage accounting must distinguish a
@@ -38,11 +90,18 @@ typedef struct { double start_sec, end_sec, confidence; } MixlessVoiceInterval;
         // Rust never uses a low voice score to clear the DSP foreground risk.
         double start = CMTimeGetSeconds(r.timeRange.start);
         double end = CMTimeGetSeconds(CMTimeRangeGetEnd(r.timeRange));
-        if (!isfinite(start) || !isfinite(end) || !isfinite(voice) || start < 0. || end <= start) {
+        if (!isfinite(start) || !isfinite(end) || !isfinite(voice) ||
+            !isfinite(acoustic) || !isfinite(ambient) || start < 0. || end <= start) {
             self.failed = YES;
             return;
         }
-        self.output[self.count++] = (MixlessVoiceInterval){start, end, fmin(1., fmax(0., voice))};
+        self.output[self.count++] = (MixlessVoiceInterval){
+            start,
+            end,
+            fmin(1., fmax(0., voice)),
+            fmin(1., fmax(0., acoustic)),
+            fmin(1., fmax(0., ambient))
+        };
     }
 }
 - (void)request:(id<SNRequest>)request didFailWithError:(NSError *)error {
@@ -66,7 +125,7 @@ int32_t mixless_voice_analyze(const float *stereo, size_t frames, uint32_t sr,
                 SNClassifySoundRequest *request = [[SNClassifySoundRequest alloc]
                     initWithClassifierIdentifier:SNClassifierIdentifierVersion1 error:&error];
                 if (!request) return -1;
-                request.overlapFactor = 0.;
+                request.overlapFactor = 0.5;
                 request.windowDuration = CMTimeMakeWithSeconds(1.5, 48000);
                 AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sr channels:1];
                 analyzer = [[SNAudioStreamAnalyzer alloc] initWithFormat:format];

@@ -4,6 +4,7 @@
 use mixless_protocol::{BarFeature, PhraseBoundary, Section, SectionLabel as S};
 
 mod dynamics;
+mod recurrence;
 
 type Descriptor = [f32; 19];
 
@@ -132,6 +133,12 @@ pub(crate) fn detect(
             cuts.push(i);
         }
     }
+    let rec = recurrence::analyze(bars, &data);
+    if let Some(fade_bar) = recurrence::fade_out_start(bars, &silent, level) {
+        if cuts.iter().all(|&p| p.abs_diff(fade_bar) >= 4) {
+            cuts.push(fade_bar);
+        }
+    }
     for i in peaks {
         if cuts.iter().all(|&p| p.abs_diff(i) >= 4) {
             cuts.push(i);
@@ -141,14 +148,11 @@ pub(crate) fn detect(
     cuts.dedup();
     // Novelty peaks tend to fire one bar off the 4-bar phrase grid. When the
     // movable cuts agree on a phase, snap the one-bar stragglers onto it.
-    // Cuts at measured drop edges, silence edges and the track ends keep their
-    // measured position.
+    // Cuts at resolved opening restarts, silence edges and the track ends keep
+    // their measured position.
     let mut fixed = vec![false; bars.len() + 1];
     fixed[0] = true;
     fixed[bars.len()] = true;
-    for &e in &drop_edges {
-        fixed[e] = true;
-    }
     if let Some((start, at)) = resolved {
         fixed[start] = true;
         fixed[at] = true;
@@ -191,6 +195,12 @@ pub(crate) fn detect(
         cuts.sort_unstable();
         cuts.dedup();
     }
+    let extra = recurrence::supplemental_cuts(&cuts, &rec, &silent, &driving, phase);
+    if !extra.is_empty() {
+        cuts.extend(extra);
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
     let descriptors: Vec<_> = cuts.windows(2).map(|p| mean(&data[p[0]..p[1]])).collect();
     let energies: Vec<_> = cuts
         .windows(2)
@@ -219,12 +229,30 @@ pub(crate) fn detect(
         } else {
             foreground >= 0.6
         };
+        let rec_mean = rec.strength[p[0]..p[1]].iter().sum::<f32>() / n.max(1) as f32;
         let repeated = descriptors.iter().enumerate().any(|(k, d)| {
             k.abs_diff(j) >= 2
                 && cuts[k + 1] - cuts[k] >= 4
                 && n >= 4
                 && distance(d, &descriptors[j]) < 0.22
-        });
+        }) || (n >= 6 && rec_mean >= 0.68);
+        let fade_out_tail = j == last_sound
+            && j > first_sound
+            && n >= 4
+            && quantile(selected[..(n / 3).max(1)].iter().map(|b| b.rms), 0.5)
+                > quantile(selected[n - (n / 3).max(1)..].iter().map(|b| b.rms), 0.5) * 1.75
+            && quantile(selected[n - (n / 3).max(1)..].iter().map(|b| b.rms), 0.5) < level * 0.42;
+        let contrasting_bridge = j > first_sound + 1
+            && j < last_sound
+            && n >= 4
+            && n <= 20
+            && p[0] * 2 >= bars.len()
+            && !repeated
+            && rec_mean > 0.01
+            && rec_mean < 0.42
+            && voice_present
+            && energies[..j].iter().any(|e| *e >= level * 0.75)
+            && energies[j + 1..].iter().any(|e| *e >= level * 0.75);
         let q = (n / 3).max(1);
         let start_level = quantile(selected[..q].iter().map(|b| b.rms), 0.5);
         let end_level = quantile(selected[n - q..].iter().map(|b| b.rms), 0.5);
@@ -301,13 +329,15 @@ pub(crate) fn detect(
             S::Intro
         } else if j == last_sound
             && j > first_sound
-            && foreground < 0.45
-            && energies[..j].iter().any(|e| *e > rms * 1.3)
+            && ((foreground < 0.45 && energies[..j].iter().any(|e| *e > rms * 1.3))
+                || fade_out_tail)
         {
             S::Outro
         } else if rms < level * 0.5 && kick < 0.4 {
             S::Breakdown
-        } else if repeated && rms > level * 0.8 && voice_present {
+        } else if contrasting_bridge && (!driven || voice >= 0.65) {
+            S::Bridge
+        } else if repeated && rms > level * 0.74 && voice_present {
             S::Chorus
         } else if voice_known && voice_present && (!driven || voice >= 0.8) {
             // Plosive speech/singing can also excite the low-onset proxy;
@@ -350,7 +380,7 @@ pub(crate) fn detect(
         // must not shift every subsequent phrase by one bar.
         let first = downbeats.partition_point(|t| *t < start - 0.05);
         if let Some(&t) = downbeats.get(first).filter(|t| (**t - start).abs() <= 0.08) {
-            let measured = nov[p[0]];
+            let measured = nov[p[0]].max(rec.novelty[p[0]] * 0.8);
             let confidence = if p[0] == 0 || silent[p[0] - 1] {
                 0.65
             } else {

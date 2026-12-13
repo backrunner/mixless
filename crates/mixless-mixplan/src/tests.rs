@@ -72,6 +72,8 @@ pub(crate) fn track(
                 hat_salience: 0.5,
                 vocal_presence: 0.1,
                 vocal_confidence: None,
+                acoustic_live: 0.,
+                ambient_sustained: 0.,
                 energy_slope: 0.,
                 section: label,
             })

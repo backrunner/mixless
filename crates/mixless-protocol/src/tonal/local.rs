@@ -1,4 +1,4 @@
-use super::{camelot_label, candidate, certainty, correlations, correlations_array, KeyCandidate};
+use super::{camelot_label, candidate, certainty, correlations, harmonic_top, KeyCandidate};
 use crate::TrackAnalysis;
 
 /// Pre-normalized per-frame chroma weighted by full frame duration, preserving
@@ -8,10 +8,15 @@ pub struct TonalCache {
     // `(weighted_chroma, valid_seconds)` for each frame in `t.tonal_frames`.
     // `valid_seconds == 0.` marks an invalid/silent frame.
     frames: Vec<([f32; 12], f32)>,
+    monotonic: bool,
 }
 
 impl TonalCache {
     pub fn new(t: &TrackAnalysis) -> Self {
+        let monotonic = t
+            .tonal_frames
+            .windows(2)
+            .all(|w| w[0].start_sec <= w[1].start_sec && w[0].end_sec <= w[1].end_sec);
         let frames = t
             .tonal_frames
             .iter()
@@ -33,7 +38,7 @@ impl TonalCache {
                 }
             })
             .collect();
-        Self { frames }
+        Self { frames, monotonic }
     }
 }
 
@@ -79,24 +84,49 @@ pub fn tonal_harmonic_summary(
     } else {
         let first = t.tonal_frames.partition_point(|f| f.end_sec <= start);
         let pre = cache.filter(|c| c.frames.len() == t.tonal_frames.len());
-        for (offset, f) in t.tonal_frames[first..]
-            .iter()
-            .take_while(|f| f.start_sec < end)
-            .enumerate()
-        {
-            if let Some(pre) = pre {
-                if f.start_sec >= start && f.end_sec <= end {
-                    let (ref w, sec) = pre.frames[first + offset];
-                    if sec > 0. {
-                        covered += sec;
-                        for i in 0..12 {
-                            chroma[i] += w[i];
-                        }
+        if let Some(pre) = pre.filter(|c| c.monotonic) {
+            let last = t.tonal_frames.partition_point(|f| f.start_sec < end);
+            let mut inner_lo = first;
+            while inner_lo < last && t.tonal_frames[inner_lo].start_sec < start {
+                let f = &t.tonal_frames[inner_lo];
+                add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+                inner_lo += 1;
+            }
+            let mut inner_hi = last;
+            while inner_hi > inner_lo && t.tonal_frames[inner_hi - 1].end_sec > end {
+                inner_hi -= 1;
+            }
+            for &(ref w, sec) in &pre.frames[inner_lo..inner_hi] {
+                if sec > 0. {
+                    covered += sec;
+                    for i in 0..12 {
+                        chroma[i] += w[i];
                     }
-                    continue;
                 }
             }
-            add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+            for f in &t.tonal_frames[inner_hi..last] {
+                add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+            }
+        } else {
+            for (offset, f) in t.tonal_frames[first..]
+                .iter()
+                .take_while(|f| f.start_sec < end)
+                .enumerate()
+            {
+                if let Some(pre) = pre {
+                    if f.start_sec >= start && f.end_sec <= end {
+                        let (ref w, sec) = pre.frames[first + offset];
+                        if sec > 0. {
+                            covered += sec;
+                            for i in 0..12 {
+                                chroma[i] += w[i];
+                            }
+                        }
+                        continue;
+                    }
+                }
+                add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+            }
         }
     }
     let coverage = (covered / (end - start)).clamp(0., 1.);
@@ -105,11 +135,10 @@ pub fn tonal_harmonic_summary(
             *v /= covered;
         }
     }
-    let Some(scores) = correlations_array(&chroma) else {
+    let Some((mode, root, cert)) = harmonic_top(&chroma) else {
         return (None, 0.);
     };
-    let (_, mode, root) = scores[0];
-    let harmonic_confidence = certainty(&scores, true) * coverage;
+    let harmonic_confidence = cert * coverage;
     (Some(camelot_label(mode, root)), harmonic_confidence)
 }
 

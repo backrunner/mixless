@@ -79,7 +79,43 @@ pub fn key_candidates(chroma: &[f32; 12]) -> Vec<KeyCandidate> {
         .collect()
 }
 
-fn correlations_array(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
+use std::sync::OnceLock;
+
+struct KeyTemplates {
+    centered: [[f32; 12]; 24],
+    bb: [f32; 24],
+}
+
+fn key_templates() -> &'static KeyTemplates {
+    static TEMPLATES: OnceLock<KeyTemplates> = OnceLock::new();
+    TEMPLATES.get_or_init(|| {
+        let major = [
+            6.35f32, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+        ];
+        let minor = [
+            6.33f32, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+        ];
+        let mut centered = [[0f32; 12]; 24];
+        let mut bb = [0f32; 24];
+        let mut idx = 0usize;
+        for template in [major, minor] {
+            let tm = template.iter().sum::<f32>() / 12.;
+            for root in 0..12 {
+                let mut sum_bb = 0f32;
+                for i in 0..12 {
+                    let b = template[(i + 12 - root) % 12] - tm;
+                    centered[idx][i] = b;
+                    sum_bb += b * b;
+                }
+                bb[idx] = sum_bb;
+                idx += 1;
+            }
+        }
+        KeyTemplates { centered, bb }
+    })
+}
+
+fn raw_correlations(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
     let sum = chroma.iter().sum::<f32>();
     // An invalid or flat profile carries no tonal preference. Sorting tied
     // correlations would otherwise manufacture C major from array order.
@@ -90,37 +126,58 @@ fn correlations_array(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
     {
         return None;
     }
-    let major = [
-        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
-    ];
-    let minor = [
-        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
-    ];
     let mean = sum / 12.;
     let centered: [f32; 12] = std::array::from_fn(|i| chroma[i] - mean);
     let mut aa = 0.;
     for &a in &centered {
         aa += a * a;
     }
+    let templates = key_templates();
     let mut scores = [(0f32, 0usize, 0usize); 24];
-    let mut idx = 0usize;
-    for (mode, template) in [major, minor].iter().enumerate() {
-        let tm = template.iter().sum::<f32>() / 12.;
-        for root in 0..12 {
-            let mut dot = 0.;
-            let mut bb = 0.;
-            for i in 0..12 {
-                let a = centered[i];
-                let b = template[(i + 12 - root) % 12] - tm;
-                dot += a * b;
-                bb += b * b;
-            }
-            scores[idx] = (dot / (aa * bb).sqrt().max(1e-8), mode, root);
-            idx += 1;
+    for idx in 0..24 {
+        let tmpl = &templates.centered[idx];
+        let mut dot = 0f32;
+        for i in 0..12 {
+            dot += centered[i] * tmpl[i];
         }
+        let mode = idx / 12;
+        let root = idx % 12;
+        scores[idx] = (dot / (aa * templates.bb[idx]).sqrt().max(1e-8), mode, root);
     }
+    Some(scores)
+}
+
+fn correlations_array(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
+    let mut scores = raw_correlations(chroma)?;
     scores.sort_by(|a, b| b.0.total_cmp(&a.0));
     Some(scores)
+}
+
+/// Top key and harmonic certainty without sorting all 24 correlations.
+/// Preserves exact tie-breaking of `correlations_array` + `certainty(..., true)`.
+pub(super) fn harmonic_top(chroma: &[f32; 12]) -> Option<(usize, usize, f32)> {
+    let scores = raw_correlations(chroma)?;
+    let mut best_idx = 0usize;
+    let mut best = scores[0];
+    for (idx, &entry) in scores.iter().enumerate().skip(1) {
+        if entry.0.total_cmp(&best.0) == std::cmp::Ordering::Greater {
+            best = entry;
+            best_idx = idx;
+        }
+    }
+    let family = |mode: usize, root: usize| if mode == 0 { root } else { (root + 3) % 12 };
+    let best_family = family(best.1, best.2);
+    let mut runner = f32::NEG_INFINITY;
+    for (idx, &(score, mode, root)) in scores.iter().enumerate() {
+        if idx != best_idx
+            && family(mode, root) != best_family
+            && score.total_cmp(&runner) == std::cmp::Ordering::Greater
+        {
+            runner = score;
+        }
+    }
+    let cert = (best.0.max(0.) * ((best.0 - runner).max(0.) * 6.).min(1.)).clamp(0., 1.);
+    Some((best.1, best.2, cert))
 }
 
 fn correlations(chroma: &[f32; 12]) -> Vec<(f32, usize, usize)> {

@@ -146,14 +146,13 @@ impl Analyzer {
         buf: &mixless_engine::AudioBuffer,
     ) -> (TrackAnalysis, AnalysisReport) {
         let start = Instant::now();
-        let mut analysis = features::analyze(id, &buf.samples, buf.sample_rate);
+        let mut analysis =
+            features::analyze_with_structure(id, &buf.samples, buf.sample_rate, false);
         let feature_time = start.elapsed();
         let start = Instant::now();
         let vocal_status = sound_analysis::enhance(&mut analysis, &buf.samples, &self.options);
-        if vocal_status == VocalModelStatus::Applied {
-            (analysis.sections, analysis.phrase_boundaries) =
-                structure::detect(&mut analysis.bars, &analysis.tempo.downbeats);
-        }
+        (analysis.sections, analysis.phrase_boundaries) =
+            structure::detect(&mut analysis.bars, &analysis.tempo.downbeats);
         analysis.mix_regions = regions::detect(&analysis);
         (
             analysis,

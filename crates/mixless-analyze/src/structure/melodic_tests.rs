@@ -37,6 +37,8 @@ fn measured_melodic_pauses_do_not_become_exit_cues() {
                 chord: None,
                 local_key: None,
                 hat_salience: 0.,
+                acoustic_live: 0.,
+                ambient_sustained: 0.,
                 energy_slope: 0.,
                 section: S::Unknown,
             });

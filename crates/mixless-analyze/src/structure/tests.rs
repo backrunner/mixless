@@ -112,6 +112,8 @@ pub(super) fn bars(n: usize) -> Vec<BarFeature> {
             hat_salience: 0.3,
             vocal_presence: 0.1,
             vocal_confidence: None,
+            acoustic_live: 0.,
+            ambient_sustained: 0.,
             energy_slope: 0.,
             section: S::Unknown,
         })

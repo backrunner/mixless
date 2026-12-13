@@ -164,6 +164,8 @@ mod tests {
             hat_salience: 0.2,
             vocal_presence: 0.0,
             vocal_confidence: None,
+            acoustic_live: 0.0,
+            ambient_sustained: 0.0,
             energy_slope: 0.0,
             section: SectionLabel::Unknown,
         }

@@ -104,7 +104,39 @@ pub fn percussion_release(track: &TrackAnalysis, start: f32, end: f32) -> bool {
 /// alone cannot distinguish one from a usable short breakdown. Compare its
 /// source duration with both surrounding passages, independently of half/double
 /// tempo interpretation, then require level, bass and attack retreat + return.
+fn compute_drop_suspensions(track: &TrackAnalysis) -> Vec<(f32, f32)> {
+    peak_ranges(track)
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0].1, pair[1].0);
+            (end > start + 0.1
+                && (end - start) * 2. <= (pair[0].1 - pair[0].0).min(pair[1].1 - pair[1].0)
+                // A recovery with its own supported phrase is an independent
+                // passage, even between much longer peaks. Do not consume it just
+                // because the whole interval is quieter than those peaks.
+                && !track.phrase_boundaries.iter().any(|p| {
+                    p.confidence >= 0.5 && p.time_sec > start + 0.08 && p.time_sec < end - 0.08
+                })
+                && track
+                    .sections
+                    .iter()
+                    .filter(|s| s.start_sec < end && s.end_sec > start)
+                    .all(|s| {
+                        matches!(
+                            s.label,
+                            S::Break | S::Breakdown | S::BuildUp | S::Silence | S::Unknown
+                        )
+                    })
+                && measured_retreat(track, start, end))
+            .then_some((start, end))
+        })
+        .collect()
+}
+
 pub fn drop_suspension(track: &TrackAnalysis, sec: f32) -> Option<(f32, f32)> {
+    if let Some(cached) = relative::cached_drop_suspension(track, sec, compute_drop_suspensions) {
+        return cached;
+    }
     peak_ranges(track).windows(2).find_map(|pair| {
         let (start, end) = (pair[0].1, pair[1].0);
         (end > start + 0.1
