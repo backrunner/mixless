@@ -50,9 +50,12 @@ struct TrackCache {
     bar_floor: OnceLock<f32>,
     energy_ref: OnceLock<Option<f32>>,
     melody_edges: OnceLock<Vec<f32>>,
+    melody_cache: OnceLock<Arc<crate::melody::MelodyCache>>,
     grid: OnceLock<Arc<crate::smooth::GridCache>>,
     tonal_frames: OnceLock<Arc<mixless_protocol::TonalCache>>,
     kit_level: OnceLock<f32>,
+    fade_stats: OnceLock<(f32, Option<f32>)>,
+    tempo_masking: [OnceLock<Arc<crate::tempo_masking::TrackMasking>>; 8],
 }
 
 struct Shared {
@@ -240,6 +243,16 @@ pub(crate) fn melody_edges(
     compute(t)
 }
 
+pub(crate) fn melody_cache(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::melody::MelodyCache,
+) -> Arc<crate::melody::MelodyCache> {
+    if let Some(cache) = track_cache(t) {
+        return Arc::clone(cache.melody_cache.get_or_init(|| Arc::new(compute(t))));
+    }
+    Arc::new(compute(t))
+}
+
 pub(crate) fn grid_cache(
     t: &TrackAnalysis,
     compute: impl FnOnce(&TrackAnalysis) -> crate::smooth::GridCache,
@@ -260,6 +273,32 @@ pub(crate) fn kit_level(t: &TrackAnalysis, compute: impl FnOnce(&TrackAnalysis) 
         return *cache.kit_level.get_or_init(|| compute(t));
     }
     compute(t)
+}
+
+pub(crate) fn fade_stats(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> (f32, Option<f32>),
+) -> (f32, Option<f32>) {
+    if let Some(cache) = track_cache(t) {
+        return *cache.fade_stats.get_or_init(|| compute(t));
+    }
+    compute(t)
+}
+
+pub(crate) fn tempo_masking(
+    t: &TrackAnalysis,
+    varispeed: bool,
+    decelerating: bool,
+    allow_elevated: bool,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::tempo_masking::TrackMasking,
+) -> Arc<crate::tempo_masking::TrackMasking> {
+    if let Some(cache) = track_cache(t) {
+        let slot = ((varispeed as usize) << 2)
+            | ((decelerating as usize) << 1)
+            | (allow_elevated as usize);
+        return Arc::clone(cache.tempo_masking[slot].get_or_init(|| Arc::new(compute(t))));
+    }
+    Arc::new(compute(t))
 }
 
 pub(crate) fn plans(

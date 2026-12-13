@@ -58,6 +58,10 @@ pub(crate) type SourceDeck = (f32, [u32; 4], u8);
 /// across all candidate arrangements of one `(plan, a, b)` window.
 pub(crate) struct SourceGrid {
     slots: Vec<[SourceDeck; 2]>,
+    raw_fg: Vec<[f32; 2]>,
+    unmixed_a: Vec<f32>,
+    unmixed_pair_rt: Vec<[f32; 2]>,
+    powers: [Option<Arc<super::evidence::TrackPower>>; 2],
 }
 
 impl SourceGrid {
@@ -70,7 +74,16 @@ impl SourceGrid {
         let mut in_c = crate::cursor::PolylineCursor::new(&p.incoming_source);
         let has_a = !p.outgoing_source.nodes.is_empty();
         let has_b = !p.incoming_source.nodes.is_empty();
+        let fg_mask = Some([1., 0., 1., 0.]);
+        let has_stems = a.stems.is_some() && b.stems.is_some();
+        let powers = [
+            super::evidence::track_power_arc(a),
+            super::evidence::track_power_arc(b),
+        ];
         let mut slots = Vec::with_capacity(len);
+        let mut raw_fg = Vec::with_capacity(if has_stems { len } else { 0 });
+        let mut unmixed_a = Vec::with_capacity(len);
+        let mut unmixed_pair_rt = Vec::with_capacity(len);
         for k in 0..len {
             let u = k as f32 * 0.0625;
             let d0 = if has_a {
@@ -87,9 +100,62 @@ impl SourceGrid {
             } else {
                 (0., [0; 4], 0)
             };
+            if has_stems {
+                let fg0 = powers[0]
+                    .as_ref()
+                    .filter(|_| d0.2 > 0)
+                    .map(|tp| tp.bands_from_indices_raw(&d0.1, d0.2, [1., 0., 1., 0.]))
+                    .unwrap_or_else(|| super::bands(a, d0.0, fg_mask));
+                let fg1 = powers[1]
+                    .as_ref()
+                    .filter(|_| d1.2 > 0)
+                    .map(|tp| tp.bands_from_indices_raw(&d1.1, d1.2, [1., 0., 1., 0.]))
+                    .unwrap_or_else(|| super::bands(b, d1.0, fg_mask));
+                raw_fg.push([fg0[0] + fg0[1] + fg0[2], fg1[0] + fg1[1] + fg1[2]]);
+            }
+            let unmix0 = if has_a {
+                let p0 = powers[0]
+                    .as_ref()
+                    .filter(|_| d0.2 > 0)
+                    .map(|tp| tp.bands_from_indices_raw(&d0.1, d0.2, [1.; 4]))
+                    .unwrap_or_else(|| super::bands(a, d0.0, None));
+                (p0[0] + p0[1] + p0[2]).max(1e-12)
+            } else {
+                1e-12
+            };
+            let unmix0_rt = if has_a {
+                let p0 = powers[0]
+                    .as_ref()
+                    .filter(|_| d0.2 > 0)
+                    .map(|tp| tp.bands_unmixed_exact(&d0.1, d0.2))
+                    .unwrap_or_else(|| super::bands(a, d0.0, None));
+                let s = (p0[0] + p0[1] + p0[2]).max(1e-12);
+                10f32.powf((10. * s.log10()) / 10.)
+            } else {
+                10f32.powf((10. * 1e-12f32.log10()) / 10.)
+            };
+            let unmix1_rt = if has_b {
+                let p1 = powers[1]
+                    .as_ref()
+                    .filter(|_| d1.2 > 0)
+                    .map(|tp| tp.bands_unmixed_exact(&d1.1, d1.2))
+                    .unwrap_or_else(|| super::bands(b, d1.0, None));
+                let s = (p1[0] + p1[1] + p1[2]).max(1e-12);
+                10f32.powf((10. * s.log10()) / 10.)
+            } else {
+                10f32.powf((10. * 1e-12f32.log10()) / 10.)
+            };
+            unmixed_a.push(unmix0);
+            unmixed_pair_rt.push([unmix0_rt, unmix1_rt]);
             slots.push([d0, d1]);
         }
-        Arc::new(Self { slots })
+        Arc::new(Self {
+            slots,
+            raw_fg,
+            unmixed_a,
+            unmixed_pair_rt,
+            powers,
+        })
     }
 }
 
@@ -225,126 +291,186 @@ pub(crate) fn with_plan_sources<T>(
     f()
 }
 
-fn cached<T: Copy>(
+pub(crate) fn source_unmixed_a_power(
     p: &MixPlan,
     a: &TrackAnalysis,
     b: &TrackAnalysis,
     u: f32,
-    field: impl Fn(&mut Sample) -> &mut Option<T>,
-    compute: impl FnOnce() -> T,
-) -> T {
+) -> Option<f32> {
     let id = identity(p, a, b);
-    let hit = CURRENT.with(|c| {
-        let mut c = c.borrow_mut();
-        let cache = c.as_mut().filter(|c| c.identity == id)?;
-        if let Some(slot) = grid_slot(u, cache.grid_len) {
-            let entry = &mut cache.grid[slot];
-            if entry.gen == cache.gen {
-                *field(entry)
-            } else {
-                None
-            }
-        } else {
-            cache.extra.get_mut(&u.to_bits()).and_then(|s| *field(s))
-        }
-    });
-    if let Some(value) = hit {
-        return value;
-    }
-    let value = compute();
     CURRENT.with(|c| {
-        if let Some(cache) = c.borrow_mut().as_mut().filter(|c| c.identity == id) {
-            if let Some(slot) = grid_slot(u, cache.grid_len) {
-                *field(cache.slot(slot)) = Some(value);
-            } else {
-                // This is an eviction limit, never a sample or candidate budget.
-                if cache.extra.len() >= 8192 && !cache.extra.contains_key(&u.to_bits()) {
-                    cache.extra.clear();
-                }
-                *field(cache.extra.entry(u.to_bits()).or_default()) = Some(value);
-            }
-        }
-    });
-    value
+        let c = c.borrow();
+        let cache = c.as_ref().filter(|c| c.identity == id)?;
+        let sources = cache.sources.as_ref()?;
+        let slot = grid_slot(u, sources.unmixed_a.len())?;
+        Some(sources.unmixed_a[slot])
+    })
+}
+pub(crate) fn source_unmixed_pair_rt(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    u: f32,
+) -> Option<[f32; 2]> {
+    let id = identity(p, a, b);
+    CURRENT.with(|c| {
+        let c = c.borrow();
+        let cache = c.as_ref().filter(|c| c.identity == id)?;
+        let sources = cache.sources.as_ref()?;
+        let slot = grid_slot(u, sources.unmixed_pair_rt.len())?;
+        Some(sources.unmixed_pair_rt[slot])
+    })
 }
 
-pub(super) fn full(
+pub(super) fn eval_full(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    u: f32,
+    compute_controls: impl FnOnce(&mut [usize; 23], Option<[SourceDeck; 2]>) -> Controls,
+    apply: impl FnOnce(&Controls, Option<&[Option<Arc<super::evidence::TrackPower>>; 2]>) -> [f32; 2],
+) -> [f32; 2] {
+    let id = identity(p, a, b);
+    CURRENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(cache) = borrow.as_mut().filter(|c| c.identity == id) else {
+            drop(borrow);
+            let mut hints = [0; 23];
+            let controls = compute_controls(&mut hints, None);
+            return apply(&controls, None);
+        };
+        let slot = grid_slot(u, cache.grid_len);
+        if let Some(k) = slot {
+            let entry = &cache.grid[k];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.full {
+                    return v;
+                }
+            }
+            let controls = if entry.gen == cache.gen {
+                entry.controls
+            } else {
+                None
+            };
+            let controls = match controls {
+                Some(c) => c,
+                None => {
+                    let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
+                    let c = compute_controls(&mut cache.hints, pre);
+                    cache.slot(k).controls = Some(c);
+                    c
+                }
+            };
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            let value = apply(&controls, powers);
+            cache.slot(k).full = Some(value);
+            value
+        } else {
+            let bits = u.to_bits();
+            if let Some(v) = cache.extra.get(&bits).and_then(|s| s.full) {
+                return v;
+            }
+            let controls = match cache.extra.get(&bits).and_then(|s| s.controls) {
+                Some(c) => c,
+                None => {
+                    let c = compute_controls(&mut cache.hints, None);
+                    if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
+                        cache.extra.clear();
+                    }
+                    cache.extra.entry(bits).or_default().controls = Some(c);
+                    c
+                }
+            };
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            let value = apply(&controls, powers);
+            cache.extra.entry(bits).or_default().full = Some(value);
+            value
+        }
+    })
+}
+
+pub(super) fn eval_foreground(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    u: f32,
+    compute_controls: impl FnOnce(&mut [usize; 23], Option<[SourceDeck; 2]>) -> Controls,
+    apply: impl FnOnce(
+        &Controls,
+        Option<[f32; 2]>,
+        Option<&[Option<Arc<super::evidence::TrackPower>>; 2]>,
+    ) -> Foreground,
+) -> Foreground {
+    let id = identity(p, a, b);
+    CURRENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(cache) = borrow.as_mut().filter(|c| c.identity == id) else {
+            drop(borrow);
+            let mut hints = [0; 23];
+            let controls = compute_controls(&mut hints, None);
+            return apply(&controls, None, None);
+        };
+        let slot = grid_slot(u, cache.grid_len);
+        if let Some(k) = slot {
+            let entry = &cache.grid[k];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.foreground {
+                    return v;
+                }
+            }
+            let controls = if entry.gen == cache.gen {
+                entry.controls
+            } else {
+                None
+            };
+            let controls = match controls {
+                Some(c) => c,
+                None => {
+                    let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
+                    let c = compute_controls(&mut cache.hints, pre);
+                    cache.slot(k).controls = Some(c);
+                    c
+                }
+            };
+            let (pre_raw, powers) = match cache.sources.as_ref() {
+                Some(s) => (s.raw_fg.get(k).copied(), Some(&s.powers)),
+                None => (None, None),
+            };
+            let value = apply(&controls, pre_raw, powers);
+            cache.slot(k).foreground = Some(value);
+            value
+        } else {
+            let bits = u.to_bits();
+            if let Some(v) = cache.extra.get(&bits).and_then(|s| s.foreground) {
+                return v;
+            }
+            let controls = match cache.extra.get(&bits).and_then(|s| s.controls) {
+                Some(c) => c,
+                None => {
+                    let c = compute_controls(&mut cache.hints, None);
+                    if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
+                        cache.extra.clear();
+                    }
+                    cache.extra.entry(bits).or_default().controls = Some(c);
+                    c
+                }
+            };
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            let value = apply(&controls, None, powers);
+            cache.extra.entry(bits).or_default().foreground = Some(value);
+            value
+        }
+    })
+}
+#[cfg(test)]
+fn full(
     p: &MixPlan,
     a: &TrackAnalysis,
     b: &TrackAnalysis,
     u: f32,
     f: impl FnOnce() -> [f32; 2],
 ) -> [f32; 2] {
-    cached(p, a, b, u, |s| &mut s.full, f)
-}
-pub(super) fn foreground(
-    p: &MixPlan,
-    a: &TrackAnalysis,
-    b: &TrackAnalysis,
-    u: f32,
-    f: impl FnOnce() -> Foreground,
-) -> Foreground {
-    cached(p, a, b, u, |s| &mut s.foreground, f)
-}
-pub(super) fn with_controls<T>(
-    p: &MixPlan,
-    a: &TrackAnalysis,
-    b: &TrackAnalysis,
-    u: f32,
-    compute: impl FnOnce(&mut [usize; 23], Option<[SourceDeck; 2]>) -> Controls,
-    use_controls: impl FnOnce(&Controls) -> T,
-) -> T {
-    let id = identity(p, a, b);
-    let mut use_controls = Some(use_controls);
-    let hit = CURRENT.with(|c| {
-        let c = c.borrow();
-        let cache = c.as_ref().filter(|c| c.identity == id)?;
-        let controls = if let Some(slot) = grid_slot(u, cache.grid_len) {
-            let entry = &cache.grid[slot];
-            if entry.gen == cache.gen {
-                entry.controls.as_ref()
-            } else {
-                None
-            }
-        } else {
-            cache
-                .extra
-                .get(&u.to_bits())
-                .and_then(|s| s.controls.as_ref())
-        }?;
-        Some((use_controls.take().unwrap())(controls))
-    });
-    if let Some(result) = hit {
-        return result;
-    }
-    let (mut hints, pre_sources) = CURRENT.with(|c| {
-        c.borrow()
-            .as_ref()
-            .filter(|c| c.identity == id)
-            .map_or(([0; 23], None), |c| {
-                let src = c.sources.as_ref().and_then(|s| {
-                    let slot = grid_slot(u, s.slots.len())?;
-                    Some(s.slots[slot])
-                });
-                (c.hints, src)
-            })
-    });
-    let value = compute(&mut hints, pre_sources);
-    let result = (use_controls.take().unwrap())(&value);
-    CURRENT.with(|c| {
-        if let Some(cache) = c.borrow_mut().as_mut().filter(|c| c.identity == id) {
-            cache.hints = hints;
-            if let Some(slot) = grid_slot(u, cache.grid_len) {
-                cache.slot(slot).controls = Some(value);
-            } else {
-                if cache.extra.len() >= 8192 && !cache.extra.contains_key(&u.to_bits()) {
-                    cache.extra.clear();
-                }
-                cache.extra.entry(u.to_bits()).or_default().controls = Some(value);
-            }
-        }
-    });
-    result
+    eval_full(p, a, b, u, |_, _| [None, None], |_, _| f())
 }
 
 #[cfg(test)]

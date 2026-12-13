@@ -13,8 +13,8 @@ fn ease(x: f32) -> f32 {
     let x = x.clamp(0., 1.);
     x * x * x * (10. + x * (-15. + 6. * x))
 }
-#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 impl Fade {
+    #[inline]
     fn at(self, sec: f32) -> f32 {
         ease((sec - self.start) / (self.end - self.start).max(0.001))
     }
@@ -39,18 +39,17 @@ fn powers(t: &TrackAnalysis, sec: f32, width: f32) -> Option<([[f32; 3]; 4], f32
     let mut onset = [0f32; 3];
     for i in 0..5 {
         let s = (sec + (i as f32 / 4. - 0.5) * width).clamp(0., t.duration_sec - 0.001);
-        let (f, power) = crate::level::evidence::frame(t, s)?;
+        let (f, power, bass) = crate::level::evidence::frame_with_bass(t, s)?;
         voice = voice.max(f.vocal_activity);
         for part in 0..3 {
             onset[part] = onset[part].max(f.onset[part]);
         }
-        if let Some(bass_db) = f.bass_band_db {
+        if let Some(bass_p) = bass {
             for band in 0..3 {
                 bands[0][band] += power[0][band] / 5.;
                 bands[1][band] += power[1][band] / 5.;
-                let bass_p = 10f32.powf(bass_db[band] / 10.);
-                bands[2][band] += (power[2][band] - bass_p).max(0.) / 5.;
-                bands[3][band] += bass_p / 5.;
+                bands[2][band] += (power[2][band] - bass_p[band]).max(0.) / 5.;
+                bands[3][band] += bass_p[band] / 5.;
             }
         } else {
             for part in 0..3 {
@@ -246,6 +245,44 @@ impl PreparedCost {
         if loss + suffix_lb >= cutoff_sum {
             return None;
         }
+        // Fast O(1) midpoint overlap rejection before running `log10f` across
+        // earlier frames: if drums/bass (or tonal stems when `!harmonic`) overlap
+        // at a real frame inside `[first_active..last_active]`, reject immediately.
+        if self.monotonic_secs && first_active < last_active {
+            let active = &self.frames[first_active..last_active];
+            let probe_conflict = |lo: f32, hi: f32, check: fn(&Shape, f32) -> bool| -> bool {
+                if hi <= lo {
+                    return false;
+                }
+                let mid = 0.5 * (lo + hi);
+                let idx = active.partition_point(|f| f.sec < mid);
+                (idx < active.len() && active[idx].sec < hi && check(shape, active[idx].sec))
+                    || (idx > 0 && active[idx - 1].sec > lo && check(shape, active[idx - 1].sec))
+            };
+            if probe_conflict(shape[1][1].start, shape[0][1].end, |s, t| {
+                (1. - s[0][1].at(t)) * s[1][1].at(t) > 0.0001
+            }) || probe_conflict(shape[1][3].start, shape[0][3].end, |s, t| {
+                (1. - s[0][3].at(t)) * s[1][3].at(t) > 0.0001
+            }) {
+                return None;
+            }
+            if !harmonic {
+                let lo = shape[1][0]
+                    .start
+                    .min(shape[1][2].start)
+                    .min(shape[1][3].start);
+                let hi = shape[0][0].end.max(shape[0][2].end).max(shape[0][3].end);
+                if probe_conflict(lo, hi, |s, t| {
+                    let a = (1. - s[0][0].at(t))
+                        .max(1. - s[0][2].at(t))
+                        .max(1. - s[0][3].at(t));
+                    let b = s[1][0].at(t).max(s[1][2].at(t)).max(s[1][3].at(t));
+                    a * b > 0.0001
+                }) {
+                    return None;
+                }
+            }
+        }
         // Preload shape parameters outside the active-frame loop.
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         let (start0, width0, start1, width1) = unsafe {
@@ -430,18 +467,140 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
             .map(|i| boundaries[i * (boundaries.len() - 1) / 11])
             .collect();
     }
-    // Voice endpoints `shape[0][0].end` and `shape[1][0].start` both equal
-    // `gate` and are never modified by coordinate descent or melody fitting.
-    let gates: Vec<f32> = frames
-        .iter()
-        .step_by((frames.len() / 8).max(1))
-        .map(|f| f.sec)
-        .filter(|s| *s > 2. * beat[0] && *s < duration - 2. * beat[1])
-        .filter(|&gate| {
-            crate::vocals::safe_exit(ctx.outgoing, plan.t_in_a + gate * ctx.offset_a.rate)
-                && crate::vocals::safe_entry(ctx.incoming, plan.t_in_b + gate * ctx.offset_b.rate)
-        })
-        .collect();
+    // Voice endpoints `shape[0][0].end` and `shape[1][0].start` follow
+    // measured complete breath gates (`gate_out <= gate_in`) and are never
+    // stretched across active syllables by coordinate descent.
+    let min_sec = 2. * beat[0];
+    let max_sec = duration - 2. * beat[1];
+    let voice_present = [
+        frames.iter().any(|f| f.voice[0] >= 0.2),
+        frames.iter().any(|f| f.voice[1] >= 0.2),
+    ];
+    let has_vocals = voice_present[0] || voice_present[1];
+    let clean_vocal_fade =
+        |track: &TrackAnalysis, base: f32, rate: f32, lo: f32, hi: f32| -> bool {
+            let lo = (lo - 0.10).max(0.);
+            let hi = (hi + 0.12).min(duration);
+            hi > lo + 0.01
+                && (0..=6).all(|k| {
+                    let s = lo + (hi - lo) * k as f32 / 6.;
+                    super::vocal_rest_at(track, base + s * rate)
+                })
+        };
+    let gates: Vec<(f32, f32, f32, f32)> = if !has_vocals {
+        let mut simul: Vec<(f32, f32, f32, f32)> = frames
+            .iter()
+            .step_by((frames.len() / 24).max(1))
+            .map(|f| f.sec)
+            .filter(|s| *s > min_sec && *s < max_sec)
+            .filter(|&gate| {
+                crate::vocals::safe_exit(ctx.outgoing, plan.t_in_a + gate * ctx.offset_a.rate)
+                    && crate::vocals::safe_entry(
+                        ctx.incoming,
+                        plan.t_in_b + gate * ctx.offset_b.rate,
+                    )
+            })
+            .map(|g| (g, 2. * beat[0], g, 2. * beat[1]))
+            .collect();
+        if simul.len() > 12 {
+            simul = (0..12).map(|i| simul[i * (simul.len() - 1) / 11]).collect();
+        }
+        simul
+    } else {
+        let mut out_gates: Vec<(f32, f32)> = Vec::new();
+        let mut in_gates: Vec<(f32, f32)> = Vec::new();
+        let mut simul: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let out_widths = [2. * beat[0], beat[0], (0.5 * beat[0]).max(0.16)];
+        let in_widths = [2. * beat[1], beat[1], (0.5 * beat[1]).max(0.16)];
+        for f in frames {
+            let s = f.sec;
+            if s <= min_sec || s >= max_sec {
+                continue;
+            }
+            let out_w = crate::vocals::safe_exit(ctx.outgoing, plan.t_in_a + s * ctx.offset_a.rate)
+                .then(|| {
+                    if !voice_present[0] {
+                        Some(2. * beat[0])
+                    } else {
+                        out_widths.into_iter().find(|&w| {
+                            s >= w
+                                && crate::vocals::safe_exit(
+                                    ctx.outgoing,
+                                    plan.t_in_a + (s - w) * ctx.offset_a.rate,
+                                )
+                                && clean_vocal_fade(
+                                    ctx.outgoing,
+                                    plan.t_in_a,
+                                    ctx.offset_a.rate,
+                                    s - w,
+                                    s,
+                                )
+                        })
+                    }
+                })
+                .flatten();
+            let in_w = crate::vocals::safe_entry(ctx.incoming, plan.t_in_b + s * ctx.offset_b.rate)
+                .then(|| {
+                    if !voice_present[1] {
+                        Some(2. * beat[1])
+                    } else {
+                        in_widths.into_iter().find(|&w| {
+                            s + w <= duration
+                                && clean_vocal_fade(
+                                    ctx.incoming,
+                                    plan.t_in_b,
+                                    ctx.offset_b.rate,
+                                    s,
+                                    s + w,
+                                )
+                        })
+                    }
+                })
+                .flatten();
+            if let Some(wo) = out_w {
+                out_gates.push((s, wo));
+            }
+            if let Some(wi) = in_w {
+                in_gates.push((s, wi));
+            }
+            if let (Some(wo), Some(wi)) = (out_w, in_w) {
+                simul.push((s, wo, s, wi));
+            }
+        }
+        let subsample = |pts: &[(f32, f32)], cap: usize| -> Vec<(f32, f32)> {
+            if pts.len() <= cap {
+                pts.to_vec()
+            } else {
+                (0..cap)
+                    .map(|i| pts[i * (pts.len() - 1) / (cap - 1)])
+                    .collect()
+            }
+        };
+        let mut pairs: Vec<(f32, f32, f32, f32)> = if simul.len() <= 8 {
+            simul
+        } else {
+            (0..8).map(|i| simul[i * (simul.len() - 1) / 7]).collect()
+        };
+        if !out_gates.is_empty() && !in_gates.is_empty() {
+            let outs = subsample(&out_gates, 5);
+            let ins = subsample(&in_gates, 5);
+            for &(go, wo) in &outs {
+                for &(gi, wi) in &ins {
+                    if go + 0.05 < gi
+                        && !pairs
+                            .iter()
+                            .any(|&(eo, _, ei, _)| (eo - go).abs() < 0.05 && (ei - gi).abs() < 0.05)
+                    {
+                        pairs.push((go, wo, gi, wi));
+                    }
+                }
+            }
+            if pairs.len() > 20 {
+                pairs.truncate(20);
+            }
+        }
+        pairs
+    };
     if gates.is_empty() || boundaries.is_empty() {
         return None;
     }
@@ -472,20 +631,36 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
         }
         // The tonal exchange is independent of the kit. It may happen before
         // or after it, while the other parts carry the measured energy.
-        for &gate in &gates {
+        for &(gate_out, w_out, gate_in, w_in) in &gates {
+            let tonal_gate = 0.5 * (gate_out + gate_in);
             let mut shape = [[Fade {
                 start: 0.,
                 end: duration,
             }; 4]; 2];
             for part in 0..4 {
-                let centre = if part == 1 || part == 3 { rhythm } else { gate };
+                if part == 0 {
+                    shape[0][0] = Fade {
+                        start: (gate_out - w_out).max(0.),
+                        end: gate_out,
+                    };
+                    shape[1][0] = Fade {
+                        start: gate_in,
+                        end: (gate_in + w_in).min(duration),
+                    };
+                    continue;
+                }
+                let centre = if part == 1 || part == 3 {
+                    rhythm
+                } else {
+                    tonal_gate
+                };
                 let overlap = harmonic && part == 2;
                 shape[0][part] = Fade {
                     start: (centre - 2. * beat[0]).max(0.),
                     end: if overlap {
                         (centre + beat[0]).min(duration)
                     } else if !harmonic && part != 1 {
-                        centre.min(gate)
+                        centre.min(tonal_gate)
                     } else {
                         centre
                     },
@@ -494,12 +669,15 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                     start: if overlap {
                         (centre - beat[1]).max(0.)
                     } else if !harmonic && part != 1 {
-                        centre.max(gate)
+                        centre.max(tonal_gate)
                     } else {
                         centre
                     },
-                    end: (centre.max(if !harmonic && part != 1 { gate } else { 0. })
-                        + 2. * beat[1])
+                    end: (centre.max(if !harmonic && part != 1 {
+                        tonal_gate
+                    } else {
+                        0.
+                    }) + 2. * beat[1])
                         .min(duration),
                 };
                 if !overlap {
@@ -539,6 +717,20 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                             if shape_eq(&candidate, &shape) {
                                 continue;
                             }
+                            if part == 0 && voice_present[deck] {
+                                let (track, base, rate) = if deck == 0 {
+                                    (ctx.outgoing, plan.t_in_a, ctx.offset_a.rate)
+                                } else {
+                                    (ctx.incoming, plan.t_in_b, ctx.offset_b.rate)
+                                };
+                                let f0 = candidate[deck][0];
+                                if (deck == 0
+                                    && !crate::vocals::safe_exit(track, base + f0.start * rate))
+                                    || !clean_vocal_fade(track, base, rate, f0.start, f0.end)
+                                {
+                                    continue;
+                                }
+                            }
                             let cutoff = if score.is_finite() {
                                 (score - 0.00005) * frame_count
                             } else {
@@ -558,20 +750,33 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
             }
             if !manual_out {
                 let mut valid = true;
+                let ceil_out = shape[1][0]
+                    .start
+                    .min(shape[1][3].start)
+                    .min(duration - (3.1 * beat[1]).min(duration * 0.45));
                 for d in 0..2 {
                     let f = shape[d][2];
                     let desired = (at_bar(&plan.clock, f.start), at_bar(&plan.clock, f.end));
-                    if let Some((start, end)) = melody_search
-                        .windows(d == 0, desired)
-                        .into_iter()
-                        .find(|f| {
-                            harmonic
-                                || d == 0
-                                || plan.clock.sample(f.0)
-                                    >= shape[0][0].end.max(shape[0][2].end).max(shape[0][3].end)
-                                        - 0.001
-                        })
-                    {
+                    let (source, g_local) = if d == 0 {
+                        (&plan.outgoing_source, &ga)
+                    } else {
+                        (&plan.incoming_source, &gb)
+                    };
+                    let w_struct = melody_search.windows(d == 0, desired);
+                    let w_notes = melody_search.note_windows(d == 0, desired);
+                    let mut choices = w_struct.iter().chain(w_notes.iter()).copied().filter(
+                        |&(u0, u1)| {
+                            let (s0, s1) = (source.sample(u0), source.sample(u1));
+                            (g_local.beat(s1) - g_local.beat(s0)) >= g_local.meter() * 0.75
+                        },
+                    );
+                    let picked = if !harmonic && d == 0 {
+                        choices.find(|w| plan.clock.sample(w.1) <= ceil_out + 0.001)
+                    } else {
+                        let floor = shape[0][0].end.max(shape[0][2].end).max(shape[0][3].end);
+                        choices.find(|w| harmonic || d == 0 || plan.clock.sample(w.0) >= floor - 0.001)
+                    };
+                    if let Some((start, end)) = picked {
                         shape[d][2] = Fade {
                             start: plan.clock.sample(start),
                             end: plan.clock.sample(end),
@@ -581,6 +786,14 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
                     }
                 }
                 if !valid {
+                    continue;
+                }
+                if shape[0].iter().any(|f| {
+                    crate::drops::inside_peak(
+                        ctx.outgoing,
+                        plan.t_in_a + (f.start + 0.05) * ctx.offset_a.rate,
+                    )
+                }) {
                     continue;
                 }
             }

@@ -4,7 +4,7 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 29;
+pub const ORDER_VERSION: u32 = 41;
 
 pub use mixless_protocol::SetArc;
 
@@ -50,6 +50,133 @@ fn planned_cost(
     cost
 }
 
+pub(crate) fn audible_tonal_clash_cost(
+    plan: &mixless_protocol::MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+) -> f32 {
+    let n = plan.overlap_end_bar();
+    if n < 1.
+        || a.tonal_frames.is_empty()
+        || b.tonal_frames.is_empty()
+        || plan.outgoing_source.nodes.is_empty()
+        || plan.incoming_source.nodes.is_empty()
+        || plan.clock.nodes.is_empty()
+    {
+        return 0.;
+    }
+    let ref_db_a = plan.lanes.gain_a.sample(0.);
+    let ref_db_b = plan.lanes.gain_b.sample(n);
+    let lin_db = |db: f32| {
+        if db <= -90. {
+            0.
+        } else {
+            10f32.powf(db / 20.)
+        }
+    };
+    let tonal_sounding =
+        |track: &TrackAnalysis, side_b: bool, u: f32, sec: f32| -> bool {
+            let xf = ((1. + plan.lanes.xfader.sample(u)) * 0.5).clamp(0., 1.);
+            let fader = if side_b { xf.sqrt() } else { (1. - xf).sqrt() };
+            let ch_gain = if side_b {
+                lin_db(plan.lanes.gain_b.sample(u) - ref_db_b)
+            } else {
+                lin_db(plan.lanes.gain_a.sample(u) - ref_db_a)
+            };
+            let deck_amp = fader * ch_gain;
+            if deck_amp < 0.22 {
+                return false;
+            }
+            let Some(sm) = &plan.stem_mix else {
+                return true;
+            };
+            let lines = if side_b { &sm.incoming } else { &sm.outgoing };
+            let g_vox = lines[0].sample(u);
+            let g_tonal = lines[2].sample(u).max(lines[3].sample(u));
+            if g_vox.max(g_tonal) * deck_amp < 0.22 {
+                return false;
+            }
+            // Check actual stem content so a 1.0 gain on a silent vocal stem never
+            // flags a drum-only `Conflict` overlap as a tonal collision.
+            if let Some(stems) = &track.stems {
+                let idx = stems.frames.partition_point(|f| f.end_sec <= sec);
+                if let Some(frame) = stems.frames.get(idx).filter(|f| f.start_sec <= sec) {
+                    let vox_present = frame.vocal_activity >= 0.25
+                        && frame.rms[0] > (frame.rms[1] + frame.rms[2]) * 0.08;
+                    let inst_present = frame.rms[2] > frame.rms[1] * 0.08 && frame.rms[2] > 1e-4;
+                    // With a separate bass stem, a live fader on a silent
+                    // instrument lane cannot make the muted bass audible (or vice versa).
+                    let backing =
+                        if let Some(bass) = frame.bass_rms {
+                            let bass_present = bass > frame.rms[1] * 0.08 && bass > 1e-4;
+                            (if inst_present { lines[2].sample(u) } else { 0. })
+                                .max(if bass_present { lines[3].sample(u) } else { 0. })
+                        } else if inst_present {
+                            // Legacy three-stem evidence includes bass in instruments.
+                            g_tonal
+                        } else {
+                            0.
+                        };
+                    let eff = (if vox_present { g_vox } else { 0. }).max(backing);
+                    return eff * deck_amp >= 0.22;
+                }
+            }
+            true
+        };
+
+    let chroma_at = |frames: &[mixless_protocol::TonalFrame], sec: f32| -> Option<[f32; 12]> {
+        let idx = frames.partition_point(|f| f.end_sec <= sec);
+        frames
+            .get(idx)
+            .filter(|f| f.start_sec <= sec)
+            .map(|f| f.chroma)
+    };
+
+    let start_u = plan.incoming_start_bar.clamp(0., n);
+    if n <= start_u + 1e-3 {
+        return 0.;
+    }
+    let steps = ((n - start_u) * 4.).ceil().max(1.) as usize;
+    let mut clash_sec = 0f32;
+    let mut weighted_diss = 0f32;
+    for k in 0..steps {
+        let u0 = start_u + (n - start_u) * (k as f32 / steps as f32);
+        let u1 = start_u + (n - start_u) * ((k + 1) as f32 / steps as f32);
+        let um = 0.5 * (u0 + u1);
+        let dt = plan.clock.sample(u1) - plan.clock.sample(u0);
+        if dt <= 0. {
+            continue;
+        }
+        let sa = plan.source_seconds_at(false, um);
+        let sb = plan.source_seconds_at(true, um);
+        if !tonal_sounding(a, false, um, sa) || !tonal_sounding(b, true, um, sb) {
+            continue;
+        }
+        let (Some(ca), Some(cb)) = (
+            chroma_at(&a.tonal_frames, sa),
+            chroma_at(&b.tonal_frames, sb),
+        ) else {
+            continue;
+        };
+        let shift = ((plan.incoming_pitch_at(um) - plan.lanes.pitch_a.sample(um)).round() as i32)
+            .rem_euclid(12) as usize;
+        let cb_shifted: [f32; 12] = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
+        if let Some(d) = crate::score::tonal_dissonance(&ca, &cb_shifted) {
+            clash_sec += dt;
+            weighted_diss += d * dt;
+        }
+    }
+    if clash_sec < 1.0 {
+        return 0.;
+    }
+    let mean_d = weighted_diss / clash_sec;
+    if mean_d >= 0.24 {
+        ((mean_d - 0.20) * 1.2).clamp(0.05, 0.30)
+    } else {
+        0.
+    }
+}
+
 pub(crate) fn audible_cost(
     plan: &mixless_protocol::MixPlan,
     a: &TrackAnalysis,
@@ -63,7 +190,10 @@ pub(crate) fn audible_cost(
             // Reaching A's last stretch with no real overlap plays it out:
             // a pair that can only do that is a worse neighbour than its
             // score alone says.
-            (1. - crate::experience::merit(plan, a, b)).max(0.) + rough + energy
+            (1. - crate::experience::merit(plan, a, b)).max(0.)
+                + rough
+                + energy
+                + audible_tonal_clash_cost(plan, a, b)
         }
         _ => 1.5 + rough,
     }
@@ -130,7 +260,14 @@ pub fn best_cycle_while_cached(
     } else {
         n * successors
     };
-    let chain_budget = if n <= 40 { 4 * (n + 1) } else { 0 };
+    let repair_rounds = if n <= 40 {
+        4
+    } else if n <= PLANNED_TRACKS {
+        2
+    } else {
+        0
+    };
+    let chain_budget = repair_rounds * (n + 1);
     let total = n + pair_count + order_starts(n) + chain_budget + 1;
     let done = AtomicUsize::new(0);
     let advance = || progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
@@ -223,8 +360,16 @@ pub fn best_cycle_while_cached(
         "matrix",
         || serde_json::json!({"cost":cost,"rough":rough,"order":order,"tracks":tracks.iter().map(|t|t.track_id).collect::<Vec<_>>()}),
     );
-    let order = if n <= 40 {
-        chain::repair(tracks, options, &mut cost, order, &advance, &active)?
+    let order = if repair_rounds > 0 {
+        chain::repair(
+            tracks,
+            options,
+            &mut cost,
+            order,
+            repair_rounds,
+            &advance,
+            &active,
+        )?
     } else {
         order
     };
@@ -651,6 +796,186 @@ mod tests {
         assert_eq!(
             tour[0], 1,
             "lowest-energy track should open the set: {tour:?}"
+        );
+    }
+
+    #[test]
+    fn clash_cost_follows_sounding_pitch_and_independent_bass() {
+        use mixless_protocol::*;
+        let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+            1,
+            120.,
+            "8B",
+            SectionLabel::Outro,
+            16,
+            0.8,
+            0.15,
+        ));
+        let mut b = crate::stem_regressions::with_stems(crate::tests::track(
+            2,
+            120.,
+            "1B",
+            SectionLabel::Intro,
+            16,
+            0.8,
+            0.15,
+        ));
+        let line = Polyline {
+            nodes: vec![(0., 0.), (4., 8.)],
+        };
+        let mut p = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.5,
+                used_fallback: false,
+                length_bars: 4,
+            }),
+            t_out_a: 8.,
+            t_end_b: 8.,
+            clock: line.clone(),
+            outgoing_source: line.clone(),
+            incoming_source: line,
+            ..Default::default()
+        };
+        p.lanes.gain_a = Polyline::constant(0.);
+        p.lanes.gain_b = Polyline::constant(0.);
+        p.lanes.xfader = Polyline::constant(0.);
+        p.lanes.pitch_a = Polyline::constant(0.);
+        for t in [&mut a, &mut b] {
+            let mut c = [0.; 12];
+            c[if t.track_id.0 == 1 { 0 } else { 11 }] = 1.;
+            t.tonal_frames = vec![TonalFrame {
+                start_sec: 0.,
+                end_sec: 32.,
+                chroma: c,
+            }];
+            for f in &mut t.stems.as_mut().unwrap().frames {
+                f.rms = [0., 0.1, 0.];
+                f.bass_rms = Some(0.25);
+                f.vocal_activity = 0.;
+            }
+        }
+        for (mode, shift, rate) in [(true, 0., 2f32.powf(1. / 12.)), (false, 1., 1.)] {
+            p.incoming_varispeed = mode;
+            p.lanes.pitch_b = Polyline::constant(shift);
+            p.lanes.rate_b = Polyline::constant(rate);
+            assert_eq!(audible_tonal_clash_cost(&p, &a, &b), 0.);
+        }
+        p.lanes.pitch_b = Polyline::constant(0.);
+        assert!(audible_tonal_clash_cost(&p, &a, &b) > 0.);
+        for (audible, part) in [(true, 3), (false, 2)] {
+            let lanes =
+                std::array::from_fn(|i| Polyline::constant(if i == part { 1. } else { 0. }));
+            p.stem_mix = Some(StemMix {
+                outgoing: lanes.clone(),
+                incoming: lanes,
+            });
+            assert_eq!(audible_tonal_clash_cost(&p, &a, &b) > 0., audible);
+        }
+    }
+
+    #[test]
+    fn audible_tonal_clash_ignores_silent_vocal_lane_and_penalizes_sounding_clash() {
+        use mixless_protocol::{
+            MixPlan, MixPlanSummary, Polyline, SectionLabel, StemMix, StrategyId, TonalFrame,
+        };
+        let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+            1,
+            120.,
+            "8B",
+            SectionLabel::Outro,
+            16,
+            0.8,
+            0.0,
+        ));
+        let mut b = crate::stem_regressions::with_stems(crate::tests::track(
+            2,
+            120.,
+            "2B",
+            SectionLabel::Intro,
+            16,
+            0.8,
+            0.0,
+        ));
+        let c_maj = [6.0, 0.2, 2.4, 0.2, 4.2, 3.0, 0.2, 5.1, 0.2, 2.5, 0.2, 1.8];
+        let fs_maj: [f32; 12] = std::array::from_fn(|i| c_maj[(i + 6) % 12]);
+        a.tonal_frames = (0..32)
+            .map(|i| TonalFrame {
+                start_sec: i as f32,
+                end_sec: (i + 1) as f32,
+                chroma: c_maj,
+            })
+            .collect();
+        b.tonal_frames = (0..32)
+            .map(|i| TonalFrame {
+                start_sec: i as f32,
+                end_sec: (i + 1) as f32,
+                chroma: fs_maj,
+            })
+            .collect();
+        for f in &mut a.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 0.0;
+            f.rms = [0.0, 0.25, 0.30];
+        }
+        for f in &mut b.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 0.0;
+            f.rms = [0.0, 0.25, 0.30];
+        }
+
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.5,
+                used_fallback: false,
+                length_bars: 4,
+            }),
+            t_in_a: 0.,
+            t_out_a: 8.,
+            t_in_b: 0.,
+            t_end_b: 8.,
+            clock: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            outgoing_source: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            ..Default::default()
+        };
+        plan.lanes.xfader = Polyline::constant(0.);
+        plan.lanes.gain_a = Polyline::constant(0.);
+        plan.lanes.gain_b = Polyline::constant(0.);
+
+        // Drum-only overlap with silent vocal stem left at 1.0 and tonal stems muted on A:
+        plan.stem_mix = Some(StemMix {
+            outgoing: [
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(0.),
+                Polyline::constant(0.),
+            ],
+            incoming: [
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+            ],
+        });
+        assert_eq!(
+            audible_tonal_clash_cost(&plan, &a, &b),
+            0.,
+            "silent vocal stem with muted instruments/bass must not be penalized"
+        );
+
+        // Now turn outgoing Instruments on simultaneously with incoming Instruments:
+        plan.stem_mix.as_mut().unwrap().outgoing[2] = Polyline::constant(1.);
+        assert!(
+            audible_tonal_clash_cost(&plan, &a, &b) > 0.05,
+            "simultaneous sounding tritone instruments must be penalized"
         );
     }
 }

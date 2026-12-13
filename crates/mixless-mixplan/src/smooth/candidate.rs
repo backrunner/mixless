@@ -10,18 +10,36 @@ pub(super) fn pair(
     length: u16,
     minimum_score: f32,
 ) -> Option<MixPlan> {
+    pair_tracked(ctx, options, out, input, mode, length, minimum_score).0
+}
+
+/// Like `pair`, also returning whether `direct(..., false)` succeeded on a
+/// candidate where `preparation::candidate` could otherwise run — the sole case
+/// where raising `minimum_score` is non-monotone and requires batch replay.
+pub(super) fn pair_tracked(
+    ctx: &PlanContext<'_>,
+    options: &PlannerOptions,
+    out: f32,
+    input: f32,
+    mode: TransitionMode,
+    length: u16,
+    minimum_score: f32,
+) -> (Option<MixPlan>, bool) {
     let genuine = |p: &MixPlan| crate::experience::genuine(p, ctx) || miss!().unwrap_or(false);
-    let plain = direct(ctx, options, out, input, mode, length, minimum_score, false)
-        .filter(genuine)
-        .or_else(|| {
-            super::preparation::candidate(ctx, options, out, input, mode, length, minimum_score)
-                .filter(genuine)
-        });
+    let direct_plain =
+        direct(ctx, options, out, input, mode, length, minimum_score, false).filter(genuine);
+    let prep_blocked = direct_plain.is_some()
+        && super::preparation::could_apply(ctx, options, out, input, mode, length);
+    let plain = direct_plain.or_else(|| {
+        super::preparation::candidate(ctx, options, out, input, mode, length, minimum_score)
+            .filter(genuine)
+    });
     // A vocal carry is judged as its own candidate over the same window, so
     // a bed that cannot carry the voice still leaves the ordinary blend.
-    choose_variant(ctx, minimum_score, plain, |floor| {
+    let chosen = choose_variant(ctx, minimum_score, plain, |floor| {
         direct(ctx, options, out, input, mode, length, floor, true).filter(genuine)
-    })
+    });
+    (chosen, prep_blocked)
 }
 
 fn choose_variant(
@@ -207,19 +225,6 @@ pub(super) fn direct(
     } else {
         bin + (end - start) / ctx.offset_a.rate * ctx.offset_b.rate
     };
-    let hold = blend
-        && (requested_hold
-            // The voice keeps the pulse it was sung to: A stays at its own
-            // tempo and B is matched underneath it.
-            || carry
-            || options.strategy.is_none() && {
-                let slope =
-                    1.875 * correction.ln().abs() / ((end - start) / ctx.offset_a.rate).max(0.01);
-                slope > MAX_LOG_TEMPO_PER_SEC
-                    && (slope > MAX_LOG_TEMPO_BEATLESS
-                        || !(crate::musical::beatless(a, start, end)
-                            || crate::musical::beatless(b, bin, incoming_end.min(b.duration_sec))))
-            });
     // Deterministic rotation between equally valid techniques — the pair, the
     // exit and the incoming entry decide, so the same inputs always produce
     // the same strategy.
@@ -230,7 +235,7 @@ pub(super) fn direct(
         h = (h ^ ((input * 10.) as u32) as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
         (h ^ (h >> 29)) as u32
     };
-    let resolve_tonal = || {
+    let resolve_tonal = |hold: bool| {
         let (key, shift, key_reliable) = crate::score::overlap_key_match(
             a,
             b,
@@ -287,18 +292,13 @@ pub(super) fn direct(
                 )
             })
             .flatten();
-        let harmonic =
-            unlocked.is_some() || key_reliable && ((shift == 0. && key >= 0.85) || key_shift != 0.);
-        // From here both name what is heard: the sounding shift and its match.
-        let (key, key_shift) = match unlocked {
-            Some(pitch) => (0.5 / pitch.abs().round().max(1.), pitch),
-            None => (key, key_shift),
-        };
+        let harmonic = key_reliable && ((shift == 0. && key >= 0.85) || key_shift != 0.);
         (key, key_shift, key_reliable, unlocked, harmonic)
     };
     let mut cached_tonal = None;
     if carry {
-        let tonal = resolve_tonal();
+        // When `carry` is true, `hold` is guaranteed equal to `blend`.
+        let tonal = resolve_tonal(blend);
         if !tonal.4 {
             return miss!();
         }
@@ -307,7 +307,16 @@ pub(super) fn direct(
     let mut recovery_cell = None;
     let mut recovery_fn =
         || *recovery_cell.get_or_insert_with(|| crate::recovery::contains(a, start, end));
+    let fade_out_exit = blend
+        && n >= 4.
+        && feature(a, end - 0.05).is_some_and(|bar| bar.rms < 0.045)
+        && crate::regime::mastered_fade_out(a, start, end)
+        && (part_candidate
+            || (0..=4).all(|k| {
+                crate::continuity::voice_active(a, (end - 0.4 + 0.1 * k as f32).max(start)) < 0.26
+            }));
     if (!part_candidate
+        && !fade_out_exit
         && (!detailed || (!blend && !loop_roll))
         && !crate::vocals::safe_exit(a, end))
         || (!part_candidate && !crate::vocals::safe_entry(b, bin))
@@ -416,9 +425,15 @@ pub(super) fn direct(
             .copied()
             .map_or(0., |usual| usual * 0.05)
     });
+    let audible_end = crate::regime::audible_end_and_usual(a).0;
+    let natural_outro_overlap = n >= 2.
+        && end >= audible_end - 0.5
+        && feature(a, start + 0.01).is_some_and(|bar| bar.rms >= floor);
     if feature(b, bin + 0.001).is_some_and(|bar| bar.rms <= 0.001)
+        || (n < 2. && !explicit_in && crate::continuity::silent(b, bin, 0.15))
         || feature(a, end - 0.001).is_some_and(|bar| bar.rms <= 0.001)
-        || (end < a.duration_sec - 0.5
+        || (!natural_outro_overlap
+            && end < audible_end - 0.5
             && feature(a, end - 0.001).is_some_and(|bar| bar.rms < floor))
     {
         return miss!();
@@ -432,6 +447,13 @@ pub(super) fn direct(
         return miss!();
     }
 
+    if blend && (correction - 1.).abs() > 0.055 {
+        let pa = crate::regime::window_profile(a, start, end);
+        let pb = crate::regime::window_profile(b, bin, incoming_end.min(b.duration_sec));
+        if pa.mean_acoustic.max(pb.mean_acoustic) >= 0.45 {
+            return miss!();
+        }
+    }
     if end > a.duration_sec + 0.001
         || (start < options.earliest_outgoing_sec && !boundary_only)
         || bin >= b.duration_sec
@@ -441,8 +463,132 @@ pub(super) fn direct(
     if !covers_user_range(start, end, ctx.cues_out, a.sample_rate) {
         return miss!();
     }
+    // Reject impossible incoming blend/loop_roll windows before evaluating
+    // tempo-masking curves or local tonality (identical to `timing::prepare`).
+    if blend {
+        if incoming_end > b.duration_sec + 0.001
+            || !covers_user_range(bin, incoming_end, ctx.cues_in, b.sample_rate)
+        {
+            return miss!();
+        }
+        if !explicit_in {
+            let reserve = (8. * gb.meter() * 60. / incoming_bpm).min(b.duration_sec * 0.25);
+            if incoming_end > b.duration_sec - reserve + 0.01 {
+                return miss!();
+            }
+        }
+    }
+    if loop_roll && n < 8. {
+        return miss!();
+    }
+    // Run source-grid-only gates before expensive tempo-masking curves,
+    // 13-shift tonal analysis, and 64-node/bar clock integration.
+    let pre_checked = !loop_roll;
+    let mut needs_energy_fit = false;
+    let mut leaving_into_drop = false;
+    if pre_checked {
+        if blend && (!grid_reliable(a, start, end) || !grid_reliable(b, bin, incoming_end)) {
+            return miss!();
+        }
+        if !detailed
+            && (!fits_region(a, mixless_protocol::MixRegionKind::Out, end, start, end)
+                || (blend
+                    && !fits_region(
+                        b,
+                        mixless_protocol::MixRegionKind::In,
+                        bin,
+                        bin,
+                        incoming_end,
+                    )))
+        {
+            return miss!();
+        }
+        let takeover = if blend {
+            incoming_end
+        } else if n >= 2. {
+            gb.sec(input + n * gb.meter()).min(b.duration_sec - 0.1)
+        } else {
+            bin
+        };
+        needs_energy_fit = !explicit_in && !crate::energy::handoff_supported(a, b, end, takeover);
+        if needs_energy_fit
+            && !(blend
+                && stem_pair
+                && options.strategy != Some(S::LoopOut)
+                && !carry
+                && n >= 8.
+                && crate::energy::authored_handoff_body(b, takeover))
+        {
+            return miss!();
+        }
+        let suspension = !explicit_out && mixless_protocol::drop_suspension(a, end).is_some();
+        leaving_into_drop = !explicit_out
+            && (suspension
+                || crate::drops::next_peak_start(a, end).is_some_and(|p| (p - end).abs() < 0.08)
+                || a.sections.iter().any(|s| {
+                    s.label == mixless_protocol::SectionLabel::BuildUp
+                        && end > s.start_sec + 0.08
+                        && end <= s.end_sec + 0.08
+                }));
+        if leaving_into_drop {
+            let lands = if blend { incoming_end } else { bin };
+            if suspension
+                || !(crate::drops::peaks(b)
+                    .iter()
+                    .any(|p| (p.0 - lands).abs() < 0.08)
+                    || b.sections.len() == 1
+                        && b.sections.iter().any(|s| {
+                            matches!(
+                                s.label,
+                                mixless_protocol::SectionLabel::Drop
+                                    | mixless_protocol::SectionLabel::Chorus
+                            ) && (s.start_sec - lands).abs() < 0.08
+                        }))
+            {
+                return miss!();
+            }
+        }
+        if !carry
+            && !(blend && stem_pair && n >= 4.)
+            && blend
+            && !explicit_in
+            && crate::drops::peaks(b)
+                .iter()
+                .any(|p| p.0 >= bin - 0.05 && p.0 < incoming_end - 0.05)
+        {
+            return miss!();
+        }
+    }
+    // Evaluate `overlap_curve` after all cheap gates and reuse it directly in
+    // `timing::prepare` instead of computing and discarding it twice.
+    let (hold, precomputed_overlap) = if !blend {
+        (false, None)
+    } else if requested_hold || carry {
+        (true, None)
+    } else if options.strategy.is_none() {
+        let bpm_start = ga.bpm(start_beat) * ctx.offset_a.rate;
+        let log_change = ((incoming_bpm / factor) / bpm_start).ln();
+        if log_change.abs() <= 1e-6 {
+            (false, None)
+        } else if let Some(curve) = crate::tempo_masking::overlap_curve(
+            a,
+            b,
+            start_beat,
+            input,
+            n,
+            factor,
+            ctx.offset_a.rate,
+            log_change,
+        ) {
+            (false, Some(curve))
+        } else {
+            (true, None)
+        }
+    } else {
+        (false, None)
+    };
     let (key, key_shift, key_reliable, unlocked, harmonic) =
-        cached_tonal.unwrap_or_else(resolve_tonal);
+        cached_tonal.unwrap_or_else(|| resolve_tonal(hold));
     let timing::Timing {
         mut lanes,
         clock,
@@ -463,11 +609,27 @@ pub(super) fn direct(
         key_shift,
         harmonic,
         explicit_in,
+        precomputed_overlap,
     )?;
-    if unlocked.is_some() {
+    // The segment BPM samples are an inexpensive first pass. The engine
+    // actually follows the source clock, including individual beat offsets.
+    let unlocked = unlocked
+        .filter(|m| {
+            m.clock_fits(
+                &clock,
+                &source_b,
+                &lanes.rate_b,
+                ctx.offset_b.pitch_semitones,
+            )
+        })
+        .map(|m| m.pitch);
+    let (key, key_shift) = if let Some(pitch) = unlocked {
         // The speed carries the pitch; the KEY control stays where it was.
         lanes.pitch_b = Polyline::constant(ctx.offset_b.pitch_semitones);
-    }
+        (0.5 / pitch.abs().round().max(1.), pitch)
+    } else {
+        (key, key_shift)
+    };
     // The bed must carry the voice for the whole window, and the incoming
     // voice must be able to come in on a breath where the line has gone.
     let ride = if carry {
@@ -515,63 +677,78 @@ pub(super) fn direct(
     } else {
         None
     };
-    // A bridge of several bars lets B establish itself underneath A, so the
-    // level that must carry on is B's where the bridge ends.
-    let takeover = if blend || loop_roll {
-        b_end
-    } else if n >= 2. {
-        gb.sec(input + n * gb.meter()).min(b.duration_sec - 0.1)
-    } else {
-        bin
-    };
-    if !explicit_in && !crate::energy::handoff_supported(a, b, end, takeover) {
-        return miss!();
-    }
-    // Exiting onto the downbeat that resolves A's build throws the tension
-    // away unless B's own drop lands exactly where A leaves (a build-up
-    // swap). A short suspension at a peak end still owes its next downbeat.
-    let suspension = !explicit_out && mixless_protocol::drop_suspension(a, end).is_some();
-    let leaving_into_drop = !explicit_out
-        && (suspension
-            || crate::drops::next_peak_start(a, end).is_some_and(|p| (p - end).abs() < 0.08)
-            || a.sections.iter().any(|s| {
-                s.label == mixless_protocol::SectionLabel::BuildUp
-                    && end > s.start_sec + 0.08
-                    && end <= s.end_sec + 0.08
-            }));
-    if leaving_into_drop {
-        let lands = if blend || loop_roll { b_end } else { bin };
-        if suspension
-            || !(crate::drops::peaks(b).iter().any(|p| (p.0 - lands).abs() < 0.08)
-                // A single, continuous peak has no surrounding sections for
-                // peak_ranges to merge, but can still receive a build-up swap.
-                || b.sections.len() == 1 && b.sections.iter().any(|s| {
-                    matches!(s.label, mixless_protocol::SectionLabel::Drop | mixless_protocol::SectionLabel::Chorus)
-                        && (s.start_sec - lands).abs() < 0.08
-                }))
+    if !pre_checked {
+        // A bridge of several bars lets B establish itself underneath A, so the
+        // level that must carry on is B's where the bridge ends.
+        let takeover = if blend || loop_roll {
+            b_end
+        } else if n >= 2. {
+            gb.sec(input + n * gb.meter()).min(b.duration_sec - 0.1)
+        } else {
+            bin
+        };
+        needs_energy_fit = !explicit_in && !crate::energy::handoff_supported(a, b, end, takeover);
+        if needs_energy_fit
+            && !(blend
+                && stem_pair
+                && options.strategy != Some(S::LoopOut)
+                && !carry
+                && n >= 8.
+                && crate::energy::authored_handoff_body(b, takeover))
         {
             return miss!();
         }
-    }
-    // The incoming peak may resolve at the overlap's end or later; it must
-    // never start underneath the blend and play filtered beneath A.
-    if !carry
-        && !(blend && stem_pair && n >= 4.)
-        && (blend || loop_roll)
-        && !explicit_in
-        && crate::drops::peaks(b)
-            .iter()
-            .any(|p| p.0 >= bin - 0.05 && p.0 < b_end - 0.05)
+        // Exiting onto the downbeat that resolves A's build throws the tension
+        // away unless B's own drop lands exactly where A leaves (a build-up
+        // swap). A short suspension at a peak end still owes its next downbeat.
+        let suspension = !explicit_out && mixless_protocol::drop_suspension(a, end).is_some();
+        leaving_into_drop = !explicit_out
+            && (suspension
+                || crate::drops::next_peak_start(a, end).is_some_and(|p| (p - end).abs() < 0.08)
+                || a.sections.iter().any(|s| {
+                    s.label == mixless_protocol::SectionLabel::BuildUp
+                        && end > s.start_sec + 0.08
+                        && end <= s.end_sec + 0.08
+                }));
+        if leaving_into_drop {
+            let lands = if blend || loop_roll { b_end } else { bin };
+            if suspension
+                || !(crate::drops::peaks(b).iter().any(|p| (p.0 - lands).abs() < 0.08)
+                    // A single, continuous peak has no surrounding sections for
+                    // peak_ranges to merge, but can still receive a build-up swap.
+                    || b.sections.len() == 1 && b.sections.iter().any(|s| {
+                        matches!(s.label, mixless_protocol::SectionLabel::Drop | mixless_protocol::SectionLabel::Chorus)
+                            && (s.start_sec - lands).abs() < 0.08
+                    }))
+            {
+                return miss!();
+            }
+        }
+        // The incoming peak may resolve at the overlap's end or later; it must
+        // never start underneath the blend and play filtered beneath A.
+        if !carry
+            && !(blend && stem_pair && n >= 4.)
+            && (blend || loop_roll)
+            && !explicit_in
+            && crate::drops::peaks(b)
+                .iter()
+                .any(|p| p.0 >= bin - 0.05 && p.0 < b_end - 0.05)
+        {
+            return miss!();
+        }
+        if !detailed
+            && (!fits_region(a, mixless_protocol::MixRegionKind::Out, end, start, end)
+                || !fits_region(b, mixless_protocol::MixRegionKind::In, bin, bin, b_end))
+        {
+            return miss!();
+        }
+        if blend && (!grid_reliable(a, start, end) || !grid_reliable(b, bin, b_end)) {
+            return miss!();
+        }
+    } else if !blend
+        && !detailed
+        && !fits_region(b, mixless_protocol::MixRegionKind::In, bin, bin, b_end)
     {
-        return miss!();
-    }
-    if !detailed
-        && (!fits_region(a, mixless_protocol::MixRegionKind::Out, end, start, end)
-            || !fits_region(b, mixless_protocol::MixRegionKind::In, bin, bin, b_end))
-    {
-        return miss!();
-    }
-    if blend && (!grid_reliable(a, start, end) || !grid_reliable(b, bin, b_end)) {
         return miss!();
     }
     // LoopOut: the outgoing deck loops its final phrase while stems or a deep
@@ -596,6 +773,13 @@ pub(super) fn direct(
                 .iter()
                 .filter(|bar| bar.start_sec < loop_end - 0.01 && bar.end_sec > start + 0.01)
                 .all(|bar| crate::vocals::risk(bar) < 0.5))
+        && (options.strategy == Some(S::LoopOut)
+            || (crate::vocals::safe_exit(a, start)
+                && (crate::vocals::chops(a, start, loop_end)
+                    || (0..=4).all(|k| {
+                        let ta = start + (loop_end - start).min(0.6) * k as f32 / 4.;
+                        crate::continuity::voice_active(a, ta) < 0.30
+                    }))))
         && (crate::drops::peaks(b)
             .iter()
             .any(|p| (p.0 - b_end).abs() < 0.08)
@@ -606,12 +790,14 @@ pub(super) fn direct(
                     | mixless_protocol::SectionLabel::Breakdown
             ))
         && (options.strategy == Some(S::LoopOut)
-            || options.live_moves == crate::LiveMoves::Active
-            || (available <= 8 && !explicit_out)
-            || (!matches!(
-                options.recent_strategies.last().copied(),
-                Some(S::LoopOut | S::LoopConstruct)
-            ) && variety % 3 == 0));
+            || (available <= 4
+                && !explicit_out
+                && !stem_pair
+                && !matches!(
+                    options.recent_strategies.last().copied(),
+                    Some(S::LoopOut | S::LoopConstruct)
+                )
+                && variety % 4 == 0));
     if loop_out {
         lanes.loop_a = Some(mixless_protocol::LoopOp {
             start_src_frame: (start * a.sample_rate as f32).round().max(0.) as u64,
@@ -832,19 +1018,8 @@ pub(super) fn direct(
         && (accent_strategy
             || (options.strategy.is_none() && options.live_moves == crate::LiveMoves::Active));
     // A roll repeats the outgoing last bar's opening beat: it must be a
-    // driving, vocal-free beat inside a build or a drop. In Subtle mode,
-    // allow a restrained build-roll only on a verified BuildUp -> Drop swap
-    // when the previous transition was not already an accent.
-    let last_was_accent = matches!(
-        options.recent_strategies.last().copied(),
-        Some(S::DropCut | S::Spinback | S::TapeStop | S::BuildRoll | S::ScratchCut)
-    );
-    let roll = (spinback
-        || (drop_cut
-            && options.strategy.is_none()
-            && options.live_moves == crate::LiveMoves::Subtle
-            && !last_was_accent
-            && options.recent_strategies.contains(&S::DropCut)))
+    // driving, vocal-free beat inside a build or a drop.
+    let roll = spinback
         && matches!(
             sa,
             mixless_protocol::SectionLabel::BuildUp | mixless_protocol::SectionLabel::Drop
@@ -1002,7 +1177,11 @@ pub(super) fn direct(
         && !carry
         && !crate::drops::allows(
             a,
-            if composition_candidate { end } else { start },
+            if composition_candidate || part_candidate {
+                end
+            } else {
+                start
+            },
             end,
             options.outgoing_entry_sec,
             filtered || instant || fx_decision.technique.accent(),
@@ -1440,10 +1619,34 @@ pub(super) fn direct(
                 })
                 .flatten(),
         );
-        composed_metrics = crate::composition::arrange(&mut plan, ctx, tonality, |bars| {
+        let raw_score = plan.summary.as_ref()?.score;
+        let budget = if minimum_score.is_finite() {
+            let legacy_impossible = needs_phrase_fit
+                || needs_bass_fit
+                || (!explicit_out && !carry && needs_peak_fit)
+                || raw_score - clash_allowance <= minimum_score;
+            Some(crate::composition::Budget {
+                limit: (raw_score - minimum_score) + 2e-4,
+                merit_deducted: !explicit_in && !explicit_out,
+                legacy_impossible,
+            })
+        } else {
+            None
+        };
+        match crate::composition::arrange_bounded(&mut plan, ctx, tonality, budget, |bars| {
             ranking::blend_duration_reward(bars, key, rank_clash) / 1.4
-        });
-        composed = composed_metrics.is_some();
+        }) {
+            crate::composition::Outcome::Best(m) => {
+                composed_metrics = Some(m);
+                composed = true;
+            }
+            crate::composition::Outcome::ExceededBudget => {
+                return miss!();
+            }
+            crate::composition::Outcome::Infeasible => {
+                composed = false;
+            }
+        }
         if !composed {
             // A failed fit leaves the original lanes intact. Restore their
             // normal level checks before evaluating a legacy arrangement.
@@ -1470,7 +1673,9 @@ pub(super) fn direct(
             return miss!();
         }
         if !crate::vocals::safe_entry(b, bin)
-            || ((!detailed || (!blend && !loop_roll)) && !crate::vocals::safe_exit(a, end))
+            || ((!detailed || (!blend && !loop_roll))
+                && !fade_out_exit
+                && !crate::vocals::safe_exit(a, end))
             || (!blend
                 && !loop_roll
                 && !explicit_out
@@ -1479,6 +1684,9 @@ pub(super) fn direct(
         {
             return miss!();
         }
+    }
+    if !composed && needs_energy_fit {
+        return miss!();
     }
     // Longer cross-key layers need a measured, strictly separated part fit;
     // the legacy fixed envelope remains limited to its validated span.
@@ -1603,6 +1811,9 @@ pub(super) fn direct(
     };
     if let Some(summary) = &mut plan.summary {
         summary.score = (summary.score - uncertain - arrival).max(0.);
+        if summary.score <= minimum_score {
+            return miss!();
+        }
     }
     if plan.summary.as_ref().is_some_and(|s| s.length_bars < 2)
         && !explicit_in
@@ -1618,6 +1829,9 @@ pub(super) fn direct(
             .unwrap_or_else(|| crate::energy::loss_cost(&plan, a, b));
         if let Some(summary) = &mut plan.summary {
             summary.score = (summary.score - loss).max(0.);
+            if summary.score <= minimum_score {
+                return miss!();
+            }
         }
         // The stem that identifies the track may leave well before the last
         // residual lane. Charge that lost residence, not just nominal time.
@@ -1626,7 +1840,34 @@ pub(super) fn direct(
             - crate::drops::brief(a, end, options.outgoing_entry_sec);
         if let Some(summary) = &mut plan.summary {
             summary.score = (summary.score - lost.max(0.) / 1.4).max(0.);
+            if summary.score <= minimum_score {
+                return miss!();
+            }
         }
+    }
+    crate::drum_build::arrange(&mut plan, ctx, options);
+    if plan.summary.as_ref()?.score <= minimum_score {
+        return miss!();
+    }
+    let known_groove = ((blend || loop_roll)
+        && plan.t_in_a == start
+        && plan.t_out_a.max(plan.t_in_a + 0.1) == end
+        && plan.t_in_b == bin
+        && plan.t_end_b.max(plan.t_in_b + 0.1) == b_end)
+        .then_some(groove);
+    let known_overlap = composed_metrics
+        .filter(|_| {
+            plan.summary.as_ref().is_some_and(|s| s.length_bars >= 4)
+                && !plan.outgoing_source.nodes.is_empty()
+                && !plan.incoming_source.nodes.is_empty()
+                && plan.lanes.loop_a.is_none()
+                && plan.lanes.loop_b.is_none()
+        })
+        .map(|m| m.overlap);
+    let nat_cost =
+        crate::naturalness::discontinuity_cost_with_known(&plan, a, b, known_groove, known_overlap);
+    if let Some(summary) = &mut plan.summary {
+        summary.score = (summary.score - nat_cost).max(0.);
     }
     // The earlier score is only an upper bound. In particular, a vocal ride
     // must still beat the ordinary fit after its actual routing, energy and

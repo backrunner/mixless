@@ -59,8 +59,14 @@ impl Drop for Scope<'_> {
 
 pub(crate) fn at(t: &TrackAnalysis, sec: f32) -> Option<VocalPattern> {
     let stems = t.stems.as_ref()?;
-    let i = stems.frames.partition_point(|f| f.end_sec <= sec);
+    let i = crate::level::evidence::frame_index(t, sec)
+        .unwrap_or_else(|| stems.frames.partition_point(|f| f.end_sec <= sec));
     let frame = stems.frames.get(i).filter(|f| f.start_sec <= sec)?;
+    if let Some(hit) = crate::level::evidence::with_vocal_index(t, |idx| {
+        Some(idx.pattern_at(t, i, (frame.start_sec + frame.end_sec) * 0.5))
+    }) {
+        return hit;
+    }
     let key = (t as *const _ as usize, i);
     if let Some(value) = CACHE.with(|c| c.borrow_mut().as_mut().and_then(|c| c.get(key))) {
         return value;

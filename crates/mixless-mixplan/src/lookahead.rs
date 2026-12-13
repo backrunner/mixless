@@ -138,17 +138,17 @@ impl Planner {
             },
         );
         if best.failure_reason.is_some() {
-            // Exhaust the already-computed native/held alternatives before
-            // resorting to a terminal handoff.
-            if let Some(prepared) = self.prepared_handoff(ctx, next) {
-                return prepared;
-            }
-            if self.options.smooth {
+            // Exhaust the supplemental whole-bar smooth search before
+            // resorting to a terminal EOF handoff.
+            if self.options.smooth && self.options.strategy.is_none() {
                 let mut expanded = self.expanded_plan(ctx);
                 if expanded.failure_reason.is_none() {
                     crate::tempo_recovery::arrange(self, ctx, Some(next), exit_cues, &mut expanded);
                     return expanded;
                 }
+            }
+            if let Some(prepared) = self.prepared_handoff(ctx, next) {
+                return prepared;
             }
             return best;
         }
@@ -334,6 +334,141 @@ mod tests {
             assert_eq!(p.incoming_offset_end.pitch_semitones, 0.);
             let far = crate::tests::track(4, 210. * scale, "3B", S::Intro, 64, 0.8, 0.1);
             assert!(Planner::new().prepared_handoff(&ctx, &far).is_none());
+        }
+    }
+
+    #[test]
+    fn anticipate_exhausts_supplemental_smooth_search_before_terminal_prepared_handoff() {
+        for scale in [0.8, 1.0, 1.2] {
+            let bpm_a = 128. * scale;
+            let bar_a = 240. / bpm_a;
+            let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+                1,
+                bpm_a,
+                "8A",
+                S::Outro,
+                32,
+                0.35,
+                0.25,
+            ));
+            a.mix_regions.clear();
+            a.phrase_boundaries = vec![mixless_protocol::PhraseBoundary {
+                time_sec: 31.0 * bar_a,
+                confidence: 0.9,
+                novelty: 0.5,
+            }];
+            for f in &mut a.stems.as_mut().unwrap().frames {
+                if (f.end_sec > 22.5 * bar_a && f.start_sec < 28.2 * bar_a)
+                    || f.start_sec >= 31.02 * bar_a
+                {
+                    f.vocal_activity = 0.95;
+                    f.rms[0] = 0.18;
+                } else {
+                    f.vocal_activity = 0.0;
+                    f.rms[0] = 0.0;
+                    f.band_db[0] = [-120.0; 3];
+                }
+            }
+            for (idx, bar) in a.bars.iter_mut().enumerate() {
+                let sung = (23..=28).contains(&idx) || idx == 31;
+                bar.vocal_presence = if sung { 0.9 } else { 0.0 };
+                bar.vocal_confidence = Some(bar.vocal_presence);
+            }
+
+            let bpm_b = 128. * scale;
+            let bar_b = 240. / bpm_b;
+            let mut b = crate::stem_regressions::with_stems(crate::tests::track(
+                2,
+                bpm_b,
+                "1A",
+                S::Chorus,
+                64,
+                0.75,
+                0.25,
+            ));
+            b.phrase_boundaries.clear();
+            b.mix_regions.clear();
+            for f in &mut b.stems.as_mut().unwrap().frames {
+                if f.end_sec <= 1.5 * bar_b {
+                    f.vocal_activity = 0.0;
+                    f.rms = [0.0; 3];
+                    f.band_db = [[-120.0; 3]; 3];
+                } else if f.start_sec < 8.5 * bar_b || f.end_sec > 10.5 * bar_b {
+                    f.vocal_activity = 0.95;
+                    f.rms[0] = 0.18;
+                } else {
+                    f.vocal_activity = 0.0;
+                    f.rms[0] = 0.0;
+                    f.band_db[0] = [-120.0; 3];
+                }
+                // G#-minor / B-major ("1A", +1 semitone from A-minor "8A")
+                f.note_chroma = std::array::from_fn(|p| if p == 11 { 1.0 } else { 0.0 });
+            }
+            for (idx, bar) in b.bars.iter_mut().enumerate() {
+                let sung = (1..=8).contains(&idx) || idx >= 10;
+                bar.vocal_presence = if sung { 0.9 } else { 0.0 };
+                bar.vocal_confidence = Some(bar.vocal_presence);
+            }
+            let c = crate::tests::track(3, 146. * scale, "1A", S::Intro, 64, 0.35, 0.22);
+            let opts = crate::PlannerOptions {
+                earliest_outgoing_sec: 21.0 * bar_a,
+                stem_playback: true,
+                ..Default::default()
+            };
+            let ctx = PlanContext {
+                outgoing: &a,
+                incoming: &b,
+                cues_out: &[],
+                cues_in: &[],
+                offset_a: Default::default(),
+                offset_b: Default::default(),
+            };
+            let planner = Planner::with_options(opts);
+            let direct = planner.plan_next(&ctx);
+            assert!(
+                direct.failure_reason.is_some(),
+                "ordinary bounded search [4] lands mid-word on B at scale={scale}: got {:?}",
+                direct.summary
+            );
+            assert!(
+                planner.prepared_handoff(&ctx, &c).is_some(),
+                "prepared_handoff must be available for faster following track"
+            );
+            let plan = planner.plan_with_following(&ctx, Some(&c));
+            assert!(
+                plan.failure_reason.is_none(),
+                "scale={scale}: {:?}",
+                plan.failure_reason
+            );
+            assert_ne!(
+                plan.summary.as_ref().unwrap().strategy,
+                mixless_protocol::StrategyId::DryCut,
+                "must choose supplemental smooth blend before terminal DryCut"
+            );
+            assert!(plan.summary.as_ref().unwrap().length_bars >= 5);
+
+            // Counterexample: when the outgoing tail is sung right up to EOF
+            // so supplemental search also has no valid smooth blend, prepared_handoff remains.
+            let mut sung_all = a.clone();
+            for f in &mut sung_all.stems.as_mut().unwrap().frames {
+                f.vocal_activity = 0.95;
+                f.rms[0] = 0.18;
+                f.band_db[0] = [-20.0; 3];
+            }
+            for bar in &mut sung_all.bars {
+                bar.vocal_presence = 0.9;
+                bar.vocal_confidence = Some(0.9);
+            }
+            let fallback_ctx = PlanContext {
+                outgoing: &sung_all,
+                incoming: &b,
+                ..ctx
+            };
+            let handoff = planner.plan_with_following(&fallback_ctx, Some(&c));
+            assert_eq!(
+                handoff.summary.as_ref().unwrap().strategy,
+                mixless_protocol::StrategyId::DryCut
+            );
         }
     }
 }

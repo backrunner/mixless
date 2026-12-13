@@ -106,7 +106,10 @@ fn compatibility(a: (i32, bool), b: (i32, bool)) -> f32 {
 }
 
 mod tonal;
-pub(crate) use tonal::{measured_shift, overlap_dissonance, overlap_key_match, tonality, Tonality};
+pub(crate) use tonal::{
+    dissonance as tonal_dissonance, measured_shift, overlap_dissonance, overlap_key_match,
+    tonal_tail_supported, tonality, Tonality,
+};
 
 #[cfg(test)]
 pub(crate) fn key_match(a: &TrackAnalysis, b: &TrackAnalysis, pa: f32, pb: f32) -> (f32, f32) {
@@ -152,7 +155,7 @@ pub(super) fn match_keys(a: &str, b: &str, pa: f32, pb: f32) -> Option<(f32, f32
     let shift = (-6..=6)
         .filter_map(|semitones| {
             let pitch = semitones as f32 + detune;
-            (pitch.abs() <= MAX_KEY_SHIFT + 0.5
+            (pitch.abs() <= MAX_KEY_SHIFT
                 && shifted_camelot(b, semitones as f32)
                     .is_some_and(|k| compatibility(ka, k) >= 0.85))
             .then_some(pitch - pb)

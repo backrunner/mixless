@@ -18,11 +18,14 @@ pub(crate) fn terminal_handoff(
     a: &mixless_protocol::TrackAnalysis,
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
-    let (exit, overlap) = continuity(p, a, b).map_or_else(
-        || (p.t_out_a, overlap_bars(p, a, b)),
-        |c| (c.last_out_sec, c.overlap_bars),
+    let (exit, overlap, sung_takeover) = continuity(p, a, b).map_or_else(
+        || (p.t_out_a, overlap_bars(p, a, b), false),
+        |c| (c.last_out_sec, c.overlap_bars, c.sung_takeover),
     );
-    exit >= (a.duration_sec * 0.92).min(a.duration_sec - 8.) && overlap < 4.
+    let audible_end = crate::regime::audible_end_and_usual(a)
+        .0
+        .min(a.duration_sec);
+    !sung_takeover && exit >= (audible_end * 0.92).min(audible_end - 8.) && overlap < 4.
 }
 
 /// Order repair must see a missing foreground even when occasional attacks
@@ -35,6 +38,10 @@ pub(crate) fn needs_repair(
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
     terminal_handoff(p, a, b)
+        || p.summary.as_ref().is_some_and(|s| {
+            (s.length_bars as f32 - p.incoming_start_bar) < 2.
+                && s.strategy == mixless_protocol::StrategyId::DryCut
+        })
         || continuity(p, a, b).is_some_and(|c| {
             c.longest_foreground_gap_bars >= 1.
                 || (c.foreground_gap_bars >= 1.
@@ -72,10 +79,17 @@ pub(crate) fn merit(
     let Some(s) = &p.summary else {
         return f32::NEG_INFINITY;
     };
+    let active_bars = (s.length_bars as f32 - p.incoming_start_bar).max(0.);
     s.score
-        - if terminal_handoff(p, a, b) { 0.15 } else { 0. }
-        - if s.length_bars < 2 && s.strategy == mixless_protocol::StrategyId::DryCut {
-            0.1
+        - if terminal_handoff(p, a, b) { 0.22 } else { 0. }
+        - if p.lanes.loop_a.is_some() { 0.04 } else { 0. }
+        - if active_bars < 2. && s.strategy == mixless_protocol::StrategyId::DryCut {
+            0.20 + 0.35 * crate::naturalness::discontinuity_cost(p, a, b)
+        } else if active_bars < 2.
+            && p.transition_mode == Some(mixless_protocol::TransitionMode::PhraseBridge)
+            && s.strategy != mixless_protocol::StrategyId::DropCut
+        {
+            0.10 + 0.25 * crate::naturalness::discontinuity_cost(p, a, b)
         } else {
             0.
         }

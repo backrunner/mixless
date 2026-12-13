@@ -97,9 +97,9 @@ pub(crate) fn choose(e: Evidence) -> Decision {
         && e.outgoing_vocal < 0.5
         && (e.requested.is_some()
             || if e.drop {
-                e.variety % 5 < 2
+                e.variety % 8 == 0
             } else {
-                e.variety % 10 < 7
+                e.variety % 5 < 2
             })
     {
         // Rotate the transport accents so a set does not repeat one move.
@@ -107,8 +107,9 @@ pub(crate) fn choose(e: Evidence) -> Decision {
             (Some(Technique::BuildRoll), _) if !e.roll => Technique::DryCut,
             (Some(technique), _) => technique,
             (None, 0) => Technique::Spinback,
-            (None, 2) if e.roll => Technique::BuildRoll,
-            _ => Technique::TapeStop,
+            (None, 1) => Technique::TapeStop,
+            (None, _) if e.roll => Technique::BuildRoll,
+            _ => Technique::Spinback,
         };
         return Decision {
             technique,
@@ -122,12 +123,6 @@ pub(crate) fn choose(e: Evidence) -> Decision {
         && e.incoming_kick >= 0.5
         && e.incoming_vocal < 0.75
     {
-        if e.roll && e.requested.is_none() && e.outgoing_vocal < 0.35 && e.incoming_kick >= 0.55 {
-            return Decision {
-                technique: Technique::BuildRoll,
-                confidence: 0.87,
-            };
-        }
         return Decision {
             technique: Technique::DropCut,
             confidence: 0.88,

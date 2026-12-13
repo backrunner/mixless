@@ -21,16 +21,16 @@ use evidence::{frames, voice_windows, Frame};
 use mixless_protocol::{MixPlan, Polyline};
 
 #[derive(Clone, Copy, Debug)]
-struct Fade {
-    start: f32,
-    end: f32,
+pub(crate) struct Fade {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
 }
 fn ease(x: f32) -> f32 {
     let x = x.clamp(0., 1.);
     x * x * x * (10. + x * (-15. + 6. * x))
 }
 impl Fade {
-    fn at(self, u: f32) -> f32 {
+    pub(crate) fn at(self, u: f32) -> f32 {
         if self.end <= self.start {
             return f32::from(u >= self.end);
         }
@@ -163,25 +163,70 @@ pub(crate) fn voice_release_after(
         .map(|f| f.start)
 }
 
-pub(crate) use evaluation::Metrics;
+pub(crate) use evaluation::{Budget, Metrics, Outcome};
+
+/// Deficit cost when a multi-bar blend (`n >= 4`) collapses below 4 audible
+/// overlap bars after part routing. Monotone non-increasing in `bars` so
+/// `short_blend_deficit(upper) <= short_blend_deficit(overlap)` holds for
+/// branch-and-bound pruning.
+#[inline]
+pub(super) fn short_blend_deficit(bars: f32, n: f32, manual: bool) -> f32 {
+    if manual || n < 4. {
+        0.
+    } else {
+        0.14 * ((4. - bars).max(0.) / 3.).clamp(0., 1.)
+    }
+}
 
 /// Return a measured arrangement when a feasible part schedule exists. Other
 /// candidate arrangements still pass the same final foreground/voice checks.
+#[cfg(test)]
 pub(crate) fn arrange(
     p: &mut MixPlan,
     ctx: &PlanContext<'_>,
     tonality: Tonality,
     duration_reward: impl Fn(f32) -> f32 + Sync,
 ) -> Option<Metrics> {
-    let n = p.summary.as_ref()?.length_bars as f32;
-    if n < 4. {
-        return None;
+    match arrange_bounded(p, ctx, tonality, None, duration_reward) {
+        Outcome::Best(m) => Some(m),
+        Outcome::ExceededBudget | Outcome::Infeasible => None,
     }
-    let frames = frames(p, ctx)?;
-    let reference = [
-        crate::level::reference_power(ctx.outgoing)?,
-        crate::level::reference_power(ctx.incoming)?,
-    ];
+}
+
+pub(crate) fn arrange_bounded(
+    p: &mut MixPlan,
+    ctx: &PlanContext<'_>,
+    tonality: Tonality,
+    budget: Option<Budget>,
+    duration_reward: impl Fn(f32) -> f32 + Sync,
+) -> Outcome<Metrics> {
+    let Some(summary) = p.summary.as_ref() else {
+        return Outcome::Infeasible;
+    };
+    let n = summary.length_bars as f32;
+    if n < 4. {
+        return Outcome::Infeasible;
+    }
+    let Some((ra, rb)) = crate::level::reference_power(ctx.outgoing)
+        .zip(crate::level::reference_power(ctx.incoming))
+    else {
+        return Outcome::Infeasible;
+    };
+    let reference = [ra, rb];
+    let manual = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
+    let arrival_loss = if manual {
+        0.
+    } else {
+        crate::energy::arrival_loss_cost(p, ctx.outgoing, ctx.incoming, reference)
+    };
+    if let Some(b) = budget {
+        if b.merit_deducted && b.legacy_impossible && arrival_loss >= b.limit {
+            return Outcome::ExceededBudget;
+        }
+    }
+    let Some(frames) = frames(p, ctx) else {
+        return Outcome::Infeasible;
+    };
     let participation = participation::samples(p, ctx, n);
     let mut voices = [
         voice_windows(&p.outgoing_source, ctx.outgoing, n, 0.125),
@@ -198,7 +243,6 @@ pub(crate) fn arrange(
         });
         voices[1].sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
     }
-    let manual = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
     let protected = if manual {
         0.
     } else {
@@ -208,7 +252,9 @@ pub(crate) fn arrange(
             .map(|p0| bar_at(&p.outgoing_source, p0.1))
             .fold(0f32, f32::max)
     };
-    let handoff = p.handoff_bar?.clamp(0.5, n - 0.25);
+    let Some(handoff) = p.handoff_bar.map(|h| h.clamp(0.5, n - 0.25)) else {
+        return Outcome::Infeasible;
+    };
     let candidates = seeds::candidates(
         p,
         ctx,
@@ -223,19 +269,28 @@ pub(crate) fn arrange(
         participation.as_deref(),
         &duration_reward,
     );
-    let (best, best_cost, metrics) = evaluation::choose(
+    match evaluation::choose(
         p,
         ctx,
         &frames,
         reference,
         n,
         manual,
+        arrival_loss,
+        budget,
         &candidates,
         &duration_reward,
-    )?;
-    *p = best;
-    // This is a deduction, so the caller's cheap score upper-bound remains
-    // valid. An attractive nominal overlap cannot outrank its audible fit.
-    p.summary.as_mut()?.score -= best_cost;
-    Some(metrics)
+    ) {
+        Outcome::Best((best, best_cost, metrics)) => {
+            *p = best;
+            // This is a deduction, so the caller's cheap score upper-bound remains
+            // valid. An attractive nominal overlap cannot outrank its audible fit.
+            if let Some(s) = p.summary.as_mut() {
+                s.score -= best_cost;
+            }
+            Outcome::Best(metrics)
+        }
+        Outcome::ExceededBudget => Outcome::ExceededBudget,
+        Outcome::Infeasible => Outcome::Infeasible,
+    }
 }

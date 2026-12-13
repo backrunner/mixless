@@ -41,6 +41,35 @@ fn harmonic_correction_is_prepared_and_held_without_an_audible_pitch_ramp() {
 }
 
 #[test]
+fn all_camelot_pairs_use_the_nearest_compatible_shift() {
+    // Moving one semitone advances seven slots around the wheel.
+    for i in 1..=12i32 {
+        for j in 1..=12i32 {
+            for ma in ["A", "B"] {
+                for mb in ["A", "B"] {
+                    let a = format!("{i}{ma}");
+                    let b = format!("{j}{mb}");
+                    let fits = |shift: i32| {
+                        let distance = (j + 7 * shift - i).rem_euclid(12);
+                        distance == 0 || (ma == mb && matches!(distance, 1 | 11))
+                    };
+                    let expected = (-2i32..=2).filter(|n| fits(*n)).map(i32::abs).min();
+                    let (score, shift) = score::match_keys(&a, &b, 0., 0.).unwrap();
+                    assert_eq!(
+                        (score > 0.).then_some(shift.abs()),
+                        expected.map(|n| n as f32),
+                        "{a} → {b}"
+                    );
+                    if score > 0. {
+                        assert!(fits(shift as i32));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
     let (mut matched_pairs, mut conflicts, mut second) = (0, 0, 0);
     for ma in ["A", "B"] {
@@ -49,7 +78,7 @@ fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
                 for kb in 1..=12 {
                     let a = track(1, 120., &format!("{ka}{ma}"), S::Outro, 64, 0.9, 0.2);
                     let b = track(2, 120., &format!("{kb}{mb}"), S::Intro, 64, 0.9, 0.2);
-                    for pa in [-1., 0., 1., 0.35] {
+                    for pa in [-1., 0., 1., 0.35, -0.4, 0.4] {
                         for pb in [-1., 0., 1., -0.2] {
                             let (score, shift, reliable) =
                                 score::window_key_match(&a, &b, 128., 0., pa, pb);
@@ -64,7 +93,7 @@ fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
                             matched_pairs += 1;
                             // Pitch never accumulates beyond the limit.
                             let target = pb + shift;
-                            assert!(target.abs() <= score::MAX_KEY_SHIFT + 0.5);
+                            assert!(target.abs() <= score::MAX_KEY_SHIFT);
                             let fits = |pitch: f32| {
                                 let (matched, extra, _) =
                                     score::window_key_match(&a, &b, 128., 0., pa, pitch);

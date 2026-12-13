@@ -4,9 +4,8 @@ use super::Fade;
 pub(super) fn pairs(
     voices: &[Vec<Fade>; 2],
     tonal: f32,
-    handoff: f32,
+    _handoff: f32,
     harmonic: bool,
-    manual: bool,
 ) -> Vec<(Fade, Fade)> {
     let mut selected: Vec<(Fade, Fade)> = Vec::new();
     let v1 = &voices[1];
@@ -42,13 +41,7 @@ pub(super) fn pairs(
             start: f32::INFINITY,
             end: f32::INFINITY,
         };
-        let fixed_in = if !harmonic && !manual {
-            Some(v1.first().copied().unwrap_or(held))
-        } else if interleaved {
-            best_from_zero
-        } else {
-            None
-        };
+        let fixed_in = if interleaved { best_from_zero } else { None };
         let mut push = |pair: (Fade, Fade)| {
             let d = (pair.0.start - tonal).abs() + (pair.1.start - tonal).abs();
             // Insert into sorted top-4 array preserving original order on ties
@@ -66,34 +59,33 @@ pub(super) fn pairs(
             }
             top[pos] = (d, pair);
         };
-        if !harmonic && !manual {
-            let input = fixed_in.unwrap();
-            for &out in &voices[0] {
-                push((out, input));
-            }
-        } else if interleaved {
+        if interleaved {
             if let Some(input) = fixed_in {
                 for &out in &voices[0] {
                     push((out, input));
                 }
             }
         } else {
-            let mut first_hint = 0usize;
-            for &out in &voices[0] {
-                let threshold = if harmonic {
-                    out.end
-                } else {
-                    out.end.max(tonal).max(handoff)
-                };
-                let limit = threshold - 0.001;
-                if first_hint > 0 && !(v1[first_hint - 1].start < limit) {
-                    first_hint = v1.partition_point(|f| f.start < limit);
-                } else {
-                    while first_hint < v1.len() && v1[first_hint].start < limit {
-                        first_hint += 1;
-                    }
+            for tonal_gated in [false, true] {
+                if tonal_gated && harmonic {
+                    continue;
                 }
-                if let Some(input) = pick_from(first_hint) {
+                let mut first_hint = 0usize;
+                for &out in &voices[0] {
+                    let threshold = if tonal_gated {
+                        out.end.max(tonal)
+                    } else {
+                        out.end
+                    };
+                    let limit = threshold - 0.001;
+                    if first_hint > 0 && !(v1[first_hint - 1].start < limit) {
+                        first_hint = v1.partition_point(|f| f.start < limit);
+                    } else {
+                        while first_hint < v1.len() && v1[first_hint].start < limit {
+                            first_hint += 1;
+                        }
+                    }
+                    let input = pick_from(first_hint).unwrap_or(held);
                     push((out, input));
                 }
             }

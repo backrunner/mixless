@@ -16,6 +16,27 @@ pub(crate) struct Metrics {
     pub uncertainty: f32,
     pub arrival_debt: f32,
     pub loss_cost: Option<f32>,
+    pub overlap: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub limit: f32,
+    pub merit_deducted: bool,
+    pub legacy_impossible: bool,
+}
+
+pub(crate) enum Outcome<T> {
+    Best(T),
+    ExceededBudget,
+    Infeasible,
+}
+
+enum Eval {
+    Better(f32, f32, Metrics),
+    FeasibleOverBudget,
+    BudgetSkippedPreCheck,
+    Infeasible,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26,38 +47,108 @@ pub(super) fn choose(
     reference: [f32; 2],
     n: f32,
     manual: bool,
+    arrival_loss: f32,
+    budget: Option<Budget>,
     candidates: &[Candidate],
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
-) -> Option<(MixPlan, f32, Metrics)> {
+) -> Outcome<(MixPlan, f32, Metrics)> {
     let evidence = crate::evidence::Prepared::new(ctx, true);
     let prepared = super::render::Prepared::new(plan, ctx, frames, n);
     let sources = crate::level::routed::SourceGrid::new(plan, ctx.outgoing, ctx.incoming);
     let mut best: Option<(Shape, f32, Metrics)> = None;
     let mut best_merit = f32::INFINITY;
+    let bar_sec = (prepared.clock_n / n.max(1.)).max(0.25);
+    let cost_cap = budget.map_or(f32::INFINITY, |b| b.limit);
+    let merit_cap = budget
+        .filter(|b| b.merit_deducted)
+        .map_or(f32::INFINITY, |b| b.limit);
+    let track_legacy_fallback = budget.is_some_and(|b| !b.legacy_impossible);
+    let mut any_feasible = false;
+    let mut budget_skipped: Vec<usize> = Vec::new();
+    let solo_mute = |shape: &Shape| -> Option<f32> {
+        if manual {
+            return Some(0.);
+        }
+        let out_done = shape[0].iter().map(|f| f.end).fold(0.0f32, f32::max);
+        let voice_open = shape[1][0].start.min(n);
+        let solo_muted_voice_bars = if voice_open > out_done + 0.25 {
+            let lo_bound = out_done + 0.25;
+            let lo = prepared.voices[1].partition_point(|&(u, _)| u <= lo_bound);
+            let muted_frames = prepared.voices[1][lo..].partition_point(|&(u, _)| u < voice_open);
+            (muted_frames as f32 * 0.05) / bar_sec
+        } else {
+            0.
+        };
+        if solo_muted_voice_bars > 2.0 {
+            return None;
+        }
+        Some(0.06 * (solo_muted_voice_bars - 0.5).max(0.))
+    };
+    let check_feasible =
+        |scratch: &mut MixPlan, buffers: &mut super::render::Scratch, shape: &Shape| -> bool {
+            if !crate::melody::preserved_for_shape(shape, plan, ctx, n) {
+                return false;
+            }
+            if super::render::apply_prepared_compact(scratch, frames, shape, &prepared, buffers)
+                .is_none()
+            {
+                return false;
+            }
+            crate::level::routed::with_plan_sources(
+                scratch,
+                ctx.outgoing,
+                ctx.incoming,
+                Some(std::sync::Arc::clone(&sources)),
+                || {
+                    let overlap = crate::experience::overlap_with_reference(
+                        scratch,
+                        ctx.outgoing,
+                        ctx.incoming,
+                        reference,
+                    );
+                    if !manual && overlap < 1. {
+                        return false;
+                    }
+                    if !super::arrival::preserved(scratch, ctx, reference)
+                        || !crate::foreground::preserved_without_melody(scratch, ctx)
+                    {
+                        return false;
+                    }
+                    if (scratch.lanes.loop_a.is_some() || scratch.lanes.loop_b.is_some())
+                        && !crate::experience::genuine(scratch, ctx)
+                    {
+                        return false;
+                    }
+                    true
+                },
+            )
+        };
     let evaluate_into = |scratch: &mut MixPlan,
                          buffers: &mut super::render::Scratch,
                          candidate: &Candidate,
+                         solo_mute_cost: f32,
                          cutoff: f32|
-     -> Option<(f32, f32, Metrics)> {
-        super::render::apply_prepared_compact(
+     -> Eval {
+        if !crate::melody::preserved_for_shape(&candidate.shape, plan, ctx, n) {
+            return Eval::Infeasible;
+        }
+        if super::render::apply_prepared_compact(
             scratch,
             frames,
             &candidate.shape,
             &prepared,
             buffers,
-        )?;
+        )
+        .is_none()
+        {
+            return Eval::Infeasible;
+        }
         crate::level::routed::with_plan_sources(
             scratch,
             ctx.outgoing,
             ctx.incoming,
             Some(std::sync::Arc::clone(&sources)),
             || {
-                if !super::arrival::preserved(scratch, ctx, reference)
-                    || !crate::foreground::preserved(scratch, ctx)
-                    || !crate::experience::genuine(scratch, ctx)
-                {
-                    return None;
-                }
                 let overlap = crate::experience::overlap_with_reference(
                     scratch,
                     ctx.outgoing,
@@ -65,64 +156,111 @@ pub(super) fn choose(
                     reference,
                 );
                 if !manual && overlap < 1. {
-                    return None;
+                    return Eval::Infeasible;
                 }
                 let deduction = duration_reward(n) - duration_reward(overlap);
-                let cost = candidate.base + deduction.max(0.);
-                // `uncertainty`, `arrival_debt`, and `loss_cost` are all
-                // nonnegative finite terms; prune once the running sum already
-                // cannot beat the resolved prefix bound.
-                if cost >= cutoff {
-                    return None;
+                let short_cost = super::short_blend_deficit(overlap, n, manual);
+                let cost = candidate.base + deduction.max(0.) + short_cost + solo_mute_cost;
+                // `uncertainty`, `arrival_debt`, and `loss_cost - arrival_loss`
+                // are all nonnegative finite terms; prune before the expensive
+                // `arrival`/`foreground` scans once the running sum cannot win.
+                if cost >= cost_cap || cost + arrival_loss >= cutoff {
+                    return Eval::BudgetSkippedPreCheck;
+                }
+                if !super::arrival::preserved(scratch, ctx, reference)
+                    || !crate::foreground::preserved_without_melody(scratch, ctx)
+                {
+                    return Eval::Infeasible;
+                }
+                if (scratch.lanes.loop_a.is_some() || scratch.lanes.loop_b.is_some())
+                    && !crate::experience::genuine(scratch, ctx)
+                {
+                    return Eval::Infeasible;
                 }
                 let uncertainty = crate::foreground::uncertainty(scratch, ctx);
-                if cost + uncertainty >= cutoff {
-                    return None;
+                if cost + uncertainty + arrival_loss >= cutoff {
+                    return Eval::FeasibleOverBudget;
                 }
                 let arrival_debt = crate::experience::arrival_debt(scratch, ctx.incoming);
-                if cost + uncertainty + arrival_debt >= cutoff {
-                    return None;
+                if cost + uncertainty + arrival_debt + arrival_loss >= cutoff {
+                    return Eval::FeasibleOverBudget;
                 }
                 let loss = if manual {
                     None
                 } else {
-                    Some(crate::energy::loss_cost(
+                    match crate::energy::loss_cost_bounded(
                         scratch,
                         ctx.outgoing,
                         ctx.incoming,
-                    ))
+                        reference,
+                        arrival_loss,
+                        cost + uncertainty + arrival_debt,
+                        cutoff,
+                    ) {
+                        Some(v) => Some(v),
+                        None => return Eval::FeasibleOverBudget,
+                    }
                 };
                 let merit = cost + uncertainty + arrival_debt + loss.unwrap_or(0.);
                 if merit >= cutoff {
-                    return None;
+                    return Eval::FeasibleOverBudget;
                 }
-                Some((
+                Eval::Better(
                     merit,
                     cost,
                     Metrics {
                         uncertainty,
                         arrival_debt,
                         loss_cost: loss,
+                        overlap,
                     },
-                ))
+                )
             },
         )
     };
     // When outer parallelism already keeps workers busy, serial evaluation
     // avoids speculative waste and Rayon contention while keeping identical order.
     let mut final_buffers = super::render::Scratch::default();
+    let mut serial_scratch: Option<MixPlan> = None;
     if cfg!(feature = "trace") || crate::order::parallel::busy() || candidates.len() <= 8 {
-        let mut scratch = plan.clone();
-        for c in candidates {
-            let cutoff = best_merit - 1e-4;
-            if c.lower_cost >= cutoff {
+        let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
+        for (idx, c) in candidates.iter().enumerate() {
+            let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
+            if c.lower_cost >= cost_cap || c.lower_cost + arrival_loss >= eff_cutoff {
+                if track_legacy_fallback
+                    && best.is_none()
+                    && !any_feasible
+                    && solo_mute(&c.shape).is_some()
+                {
+                    budget_skipped.push(idx);
+                }
                 continue;
             }
-            if let Some((merit, cost, metrics)) =
-                evaluate_into(&mut scratch, &mut final_buffers, c, cutoff)
+            let Some(solo_mute_cost) = solo_mute(&c.shape) else {
+                continue;
+            };
+            if c.lower_cost + solo_mute_cost >= cost_cap
+                || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
             {
-                best_merit = merit;
-                best = Some((c.shape, cost, metrics));
+                if track_legacy_fallback && best.is_none() && !any_feasible {
+                    budget_skipped.push(idx);
+                }
+                continue;
+            }
+            match evaluate_into(scratch, &mut final_buffers, c, solo_mute_cost, eff_cutoff) {
+                Eval::Better(merit, cost, metrics) => {
+                    best_merit = merit;
+                    best = Some((c.shape, cost, metrics));
+                }
+                Eval::FeasibleOverBudget => {
+                    any_feasible = true;
+                }
+                Eval::BudgetSkippedPreCheck => {
+                    if track_legacy_fallback && best.is_none() && !any_feasible {
+                        budget_skipped.push(idx);
+                    }
+                }
+                Eval::Infeasible => {}
             }
         }
     } else {
@@ -130,26 +268,62 @@ pub(super) fn choose(
         let max_batch = 2 * workers;
         let mut start = 0;
         let mut batch = 1;
-        let mut serial_scratch: Option<MixPlan> = None;
         while start < candidates.len() {
             let end = (start + batch).min(candidates.len());
-            let cutoff = best_merit - 1e-4;
-            let pending: Vec<_> = candidates[start..end]
-                .iter()
-                .filter(|c| c.lower_cost < cutoff)
-                .collect();
+            let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
+            let mut pending: Vec<(usize, &Candidate, f32)> = Vec::new();
+            for (offset, c) in candidates[start..end].iter().enumerate() {
+                let idx = start + offset;
+                if c.lower_cost >= cost_cap || c.lower_cost + arrival_loss >= eff_cutoff {
+                    if track_legacy_fallback
+                        && best.is_none()
+                        && !any_feasible
+                        && solo_mute(&c.shape).is_some()
+                    {
+                        budget_skipped.push(idx);
+                    }
+                    continue;
+                }
+                let Some(solo_mute_cost) = solo_mute(&c.shape) else {
+                    continue;
+                };
+                if c.lower_cost + solo_mute_cost >= cost_cap
+                    || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
+                {
+                    if track_legacy_fallback && best.is_none() && !any_feasible {
+                        budget_skipped.push(idx);
+                    }
+                    continue;
+                }
+                pending.push((idx, c, solo_mute_cost));
+            }
             if pending.len() <= 8 || crate::order::parallel::busy() {
                 let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
-                for c in pending {
-                    let cutoff = best_merit - 1e-4;
-                    if c.lower_cost >= cutoff {
+                for (idx, c, solo_mute_cost) in pending {
+                    let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
+                    if c.lower_cost + solo_mute_cost >= cost_cap
+                        || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
+                    {
+                        if track_legacy_fallback && best.is_none() && !any_feasible {
+                            budget_skipped.push(idx);
+                        }
                         continue;
                     }
-                    if let Some((merit, cost, metrics)) =
-                        evaluate_into(scratch, &mut final_buffers, c, cutoff)
+                    match evaluate_into(scratch, &mut final_buffers, c, solo_mute_cost, eff_cutoff)
                     {
-                        best_merit = merit;
-                        best = Some((c.shape, cost, metrics));
+                        Eval::Better(merit, cost, metrics) => {
+                            best_merit = merit;
+                            best = Some((c.shape, cost, metrics));
+                        }
+                        Eval::FeasibleOverBudget => {
+                            any_feasible = true;
+                        }
+                        Eval::BudgetSkippedPreCheck => {
+                            if track_legacy_fallback && best.is_none() && !any_feasible {
+                                budget_skipped.push(idx);
+                            }
+                        }
+                        Eval::Infeasible => {}
                     }
                 }
             } else {
@@ -161,23 +335,52 @@ pub(super) fn choose(
                         let mut scratch = plan.clone();
                         let mut buffers = super::render::Scratch::default();
                         let mut out = Vec::new();
-                        for &c in part {
-                            if let Some((merit, cost, metrics)) =
-                                evaluate_into(&mut scratch, &mut buffers, c, cutoff)
-                            {
-                                out.push((c.lower_cost, merit, c.shape, cost, metrics));
+                        let mut feasible = false;
+                        let mut skipped = Vec::new();
+                        for &(idx, c, solo_mute_cost) in part {
+                            match evaluate_into(
+                                &mut scratch,
+                                &mut buffers,
+                                c,
+                                solo_mute_cost,
+                                eff_cutoff,
+                            ) {
+                                Eval::Better(merit, cost, metrics) => {
+                                    out.push((
+                                        c.lower_cost + solo_mute_cost + arrival_loss,
+                                        merit,
+                                        c.shape,
+                                        cost,
+                                        metrics,
+                                    ));
+                                }
+                                Eval::FeasibleOverBudget => {
+                                    feasible = true;
+                                }
+                                Eval::BudgetSkippedPreCheck => {
+                                    if track_legacy_fallback {
+                                        skipped.push(idx);
+                                    }
+                                }
+                                Eval::Infeasible => {}
                             }
                         }
-                        out
+                        (out, feasible, skipped)
                     })
                 });
-                for (lower_cost, merit, shape, cost, metrics) in results.into_iter().flatten() {
-                    if lower_cost >= best_merit - 1e-4 {
-                        continue;
+                for (out, feasible, skipped) in results {
+                    any_feasible |= feasible;
+                    if track_legacy_fallback && best.is_none() && !any_feasible {
+                        budget_skipped.extend(skipped);
                     }
-                    if merit < best_merit - 1e-4 {
-                        best = Some((shape, cost, metrics));
-                        best_merit = merit;
+                    for (lower_bound, merit, shape, cost, metrics) in out {
+                        if lower_bound >= best_merit - 1e-4 {
+                            continue;
+                        }
+                        if merit < best_merit - 1e-4 {
+                            best = Some((shape, cost, metrics));
+                            best_merit = merit;
+                        }
                     }
                 }
             }
@@ -185,9 +388,29 @@ pub(super) fn choose(
             batch = (batch * 2).min(max_batch);
         }
     }
-    let (shape, cost, metrics) = best?;
+    let Some((shape, cost, metrics)) = best else {
+        let Some(b) = budget else {
+            return Outcome::Infeasible;
+        };
+        if b.legacy_impossible || any_feasible {
+            return Outcome::ExceededBudget;
+        }
+        if !budget_skipped.is_empty() {
+            let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
+            for idx in budget_skipped {
+                if check_feasible(scratch, &mut final_buffers, &candidates[idx].shape) {
+                    return Outcome::ExceededBudget;
+                }
+            }
+        }
+        return Outcome::Infeasible;
+    };
     let mut rendered = plan.clone();
-    super::render::apply_prepared(&mut rendered, frames, &shape, &prepared, &mut final_buffers)?;
-    super::render::apply_description(&mut rendered, frames, &shape)?;
-    Some((rendered, cost, metrics))
+    if super::render::apply_prepared(&mut rendered, frames, &shape, &prepared, &mut final_buffers)
+        .is_none()
+        || super::render::apply_description(&mut rendered, frames, &shape).is_none()
+    {
+        return Outcome::Infeasible;
+    }
+    Outcome::Best((rendered, cost, metrics))
 }

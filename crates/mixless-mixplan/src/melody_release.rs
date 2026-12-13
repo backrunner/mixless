@@ -4,6 +4,7 @@
 //! crossfade. Retain the tail and reveal the new bed while the opposing tonal
 //! parts are closed. Source clocks and the other six parts stay fixed; this
 //! does not create new overlap between unrelated keys.
+mod counterline;
 use crate::PlanContext;
 use mixless_protocol::{MixPlan, TransitionMode};
 
@@ -56,6 +57,7 @@ pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
     for deck in 0..2 {
         search(p, ctx, deck);
     }
+    counterline::arrange(p, ctx);
 }
 
 fn refine(p: &MixPlan) -> Option<MixPlan> {

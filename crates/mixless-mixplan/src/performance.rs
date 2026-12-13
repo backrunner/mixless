@@ -29,13 +29,13 @@ pub struct PerformanceMove {
     pub label: &'static str,
 }
 
-// At Subtle the high-pass corner reaches 160 Hz (clear bass tension); Active
-// reaches 280 Hz for club-style pre-drop risers while keeping vocal intelligibility.
+// At Subtle the high-pass corner reaches 90 Hz (bass shading); Active can
+// reach 180 Hz. Neither removes the whole low midrange during solo playback.
 fn riser_depth(level: LiveMoves) -> f32 {
     let cutoff: f32 = if level == LiveMoves::Active {
-        280.
+        180.
     } else {
-        160.
+        90.
     };
     (cutoff / 30.).ln() / 600f32.ln()
 }
@@ -67,8 +67,8 @@ pub fn performance_moves(
     let mut moves = filter_risers(t, &grid, level, &fits);
     if stems_ready {
         moves.extend(drum_pulls(t, &grid, level, &fits));
-    } else {
-        moves.extend(pre_drop_low_cuts(t, &grid, level, &fits, &moves));
+    } else if level == LiveMoves::Active {
+        moves.extend(pre_drop_low_cuts(t, &grid, &fits, &moves));
     }
     moves.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     // One gesture per lane at a time; a crowded boundary keeps the earlier move.
@@ -149,10 +149,7 @@ fn filter_risers(
         let end_beat = grid.beat(p0);
         let start_beat = (end_beat - sweep_beats).max(grid.beat(section.start_sec));
         let start = grid.sec(start_beat);
-        // Hold filter tension until just before the drop downbeat (~1/12 beat,
-        // ~35 ms at 140 BPM), then snap cleanly open onto Beat 1 so tension
-        // releases directly into the drop impact.
-        let rise_end = grid.sec((end_beat - 0.08).max(start_beat + 0.25));
+        let rise_end = grid.sec(end_beat - 1.);
         if rise_end <= start + 0.05 {
             continue;
         }
@@ -165,13 +162,15 @@ fn filter_risers(
             .fold(0f32, f32::max);
         // Sustained vocals get at most half of the already restrained move.
         let depth = riser_depth(level) * if vocal >= 0.45 { 0.5 } else { 1. };
+        // Recover through the last beat, reaching neutral on the downbeat;
+        // do not snap a resonant high-pass open in 35 ms.
         let mut nodes = Vec::new();
         for k in 0..=32 {
             let f = k as f32 / 32.;
             nodes.push((start + (rise_end - start) * f, depth * ease(f)));
         }
-        for k in 1..=8 {
-            let f = k as f32 / 8.;
+        for k in 1..=16 {
+            let f = k as f32 / 16.;
             nodes.push((rise_end + (p0 - rise_end) * f, depth * (1. - ease(f))));
         }
         if !fits(start, p0) {
@@ -246,11 +245,11 @@ fn drum_pulls(
                 start_sec: start,
                 end_sec: b,
                 curve: Polyline {
-                    // -5 dB in Subtle, -9 dB in Active; audible pocket pull without muting.
+                    // -3 dB in Subtle, -6 dB in Active; never an automatic mute.
                     nodes: (0..=32)
                         .map(|i| {
                             let phase = i as f32 / 32.;
-                            let db = if level == LiveMoves::Active { -9. } else { -5. };
+                            let db = if level == LiveMoves::Active { -6. } else { -3. };
                             let depth = if phase < 0.5 {
                                 ease(phase * 2.)
                             } else {
@@ -267,13 +266,12 @@ fn drum_pulls(
     moves
 }
 
-/// Stemless pre-drop low-EQ cutout on short verified builds (2–4 bars) where a
-/// full filter riser did not trigger: scoop bass over the final 2 beats and
-/// restore cleanly on Beat 1 of the drop.
+/// Active-only stemless pre-drop low-EQ cutout on short verified builds (2–4
+/// bars) where a full filter riser did not trigger: gently shade bass and
+/// recover smoothly across the final half-beat onto Beat 1 of the drop.
 fn pre_drop_low_cuts(
     t: &TrackAnalysis,
     grid: &Grid,
-    level: LiveMoves,
     fits: &impl Fn(f32, f32) -> bool,
     existing: &[PerformanceMove],
 ) -> Vec<PerformanceMove> {
@@ -299,23 +297,19 @@ fn pre_drop_low_cuts(
         let end_beat = grid.beat(p0);
         let start_beat = (end_beat - 2.).max(grid.beat(section.start_sec));
         let start = grid.sec(start_beat);
-        let snap = grid.sec((end_beat - 0.08).max(start_beat + 0.25));
-        if snap <= start + 0.05 || !covered(t, start, p0) || !fits(start, p0) {
+        let release = grid.sec((end_beat - 0.5).max(start_beat + 0.5));
+        if release <= start + 0.05 || !covered(t, start, p0) || !fits(start, p0) {
             continue;
         }
-        let db = if level == LiveMoves::Active {
-            -10.
-        } else {
-            -6.
-        };
+        let db = -6.;
         let mut nodes = Vec::with_capacity(25);
         for k in 0..=16 {
             let f = k as f32 / 16.;
-            nodes.push((start + (snap - start) * f, db * ease(f)));
+            nodes.push((start + (release - start) * f, db * ease(f)));
         }
         for k in 1..=8 {
             let f = k as f32 / 8.;
-            nodes.push((snap + (p0 - snap) * f, db * (1. - ease(f))));
+            nodes.push((release + (p0 - release) * f, db * (1. - ease(f))));
         }
         moves.push(PerformanceMove {
             lane: PerformanceLane::Eq(mixless_protocol::EqBand::Low),
@@ -560,7 +554,11 @@ mod tests {
                 .find(|s| s.start_sec <= b.start_sec + 0.01 && b.end_sec <= s.end_sec + 0.01)
                 .map_or(S::Unknown, |s| s.label);
         }
-        let moves = performance_moves(&t, 0., 80., false, LiveMoves::Subtle);
+        assert!(
+            performance_moves(&t, 0., 80., false, LiveMoves::Subtle).is_empty(),
+            "Subtle mode must leave solo builds untouched"
+        );
+        let moves = performance_moves(&t, 0., 80., false, LiveMoves::Active);
         assert_eq!(moves.len(), 1, "{moves:?}");
         assert_eq!(
             moves[0].lane,

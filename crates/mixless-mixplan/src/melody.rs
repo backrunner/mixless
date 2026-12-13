@@ -1,9 +1,129 @@
 //! Sustained instruments need a musical release, independently of the singer.
 use mixless_protocol::{Polyline, TrackAnalysis};
+use std::sync::Arc;
 
 mod notes;
 mod search;
 pub(crate) use search::Search;
+
+#[derive(Clone, Copy)]
+struct CachedWindow {
+    lo: f32,
+    hi: f32,
+    at: f32,
+    sub_penalty: f32,
+    narrow: bool,
+}
+
+/// Per-track structural/sub-anchor beats and precomputed candidate windows so
+/// `melody::preserved` and `melody::windows` do not rebuild whole-track 2-bar
+/// grids on every candidate shape.
+pub(crate) struct MelodyCache {
+    section_start_beats: Vec<f32>,
+    edge_beats: Vec<f32>,
+    incoming_beats: Vec<f32>,
+    outgoing_windows: Vec<CachedWindow>,
+    incoming_windows: Vec<CachedWindow>,
+}
+
+impl MelodyCache {
+    fn new(t: &TrackAnalysis) -> Self {
+        let grid = crate::grid::Grid(t);
+        let meter = grid.meter();
+        let base_edges = edges(t);
+        let section_start_beats: Vec<f32> =
+            t.sections.iter().map(|s| grid.beat(s.start_sec)).collect();
+
+        let mut edge_beats: Vec<f32> = base_edges.iter().map(|&at| grid.beat(at)).collect();
+        edge_beats.sort_by(f32::total_cmp);
+
+        let mut incoming_points = base_edges.clone();
+        incoming_points.extend(
+            t.phrase_boundaries
+                .iter()
+                .filter(|p| p.confidence >= 0.5)
+                .map(|p| p.time_sec),
+        );
+        let mut incoming_anchors = incoming_points.clone();
+        let mut sub_anchors = Vec::new();
+        for s in &t.sections {
+            let mut beat = grid.ceil_bar(s.start_sec);
+            while grid.sec(beat) <= s.end_sec + 0.05 {
+                let sec = grid.sec(beat);
+                incoming_points.push(sec);
+                if !incoming_anchors.iter().any(|a| (*a - sec).abs() < 0.08) {
+                    sub_anchors.push(sec);
+                }
+                beat += 2. * meter;
+            }
+        }
+        let mut incoming_beats: Vec<f32> =
+            incoming_points.iter().map(|&at| grid.beat(at)).collect();
+        incoming_beats.sort_by(f32::total_cmp);
+
+        let mut outgoing_windows = Vec::with_capacity(base_edges.len() * 3);
+        for &at in &base_edges {
+            let beat = grid.beat(at);
+            for width in [4., 2., 1.25] {
+                let lo = grid.sec(beat - width * meter);
+                if at > lo {
+                    outgoing_windows.push(CachedWindow {
+                        lo,
+                        hi: at,
+                        at,
+                        sub_penalty: 0.,
+                        narrow: width < 4.,
+                    });
+                }
+            }
+        }
+
+        let mut incoming_windows =
+            Vec::with_capacity((incoming_anchors.len() + sub_anchors.len()) * 3);
+        for (at, sub_penalty) in incoming_anchors
+            .drain(..)
+            .map(|a| (a, 0.))
+            .chain(sub_anchors.into_iter().map(|a| (a, 0.25)))
+        {
+            let beat = grid.beat(at);
+            for width in [4., 2., 1.25] {
+                let hi = grid.sec(beat + width * meter);
+                if hi > at {
+                    incoming_windows.push(CachedWindow {
+                        lo: at,
+                        hi,
+                        at,
+                        sub_penalty,
+                        narrow: width < 4.,
+                    });
+                }
+            }
+        }
+
+        Self {
+            section_start_beats,
+            edge_beats,
+            incoming_beats,
+            outgoing_windows,
+            incoming_windows,
+        }
+    }
+
+    #[inline]
+    fn has_beat_near(sorted_beats: &[f32], target: f32, tol: f32) -> bool {
+        let idx = sorted_beats.partition_point(|&b| b < target);
+        sorted_beats
+            .get(idx)
+            .is_some_and(|&b| (b - target).abs() <= tol)
+            || idx
+                .checked_sub(1)
+                .is_some_and(|i| (sorted_beats[i] - target).abs() <= tol)
+    }
+}
+
+fn cached_melody(t: &TrackAnalysis) -> Arc<MelodyCache> {
+    crate::memo::melody_cache(t, MelodyCache::new)
+}
 
 fn coordinate(source: &Polyline, sec: f32) -> f32 {
     let i = source.nodes.partition_point(|p| p.1 < sec);
@@ -70,6 +190,135 @@ fn quiet(t: &TrackAnalysis, start: f32, end: f32) -> bool {
             .sum();
         melody <= total * 0.001
     })
+}
+
+/// Exact bit-for-bit equivalent of `preserved` evaluated directly from a
+/// composition `Shape` before materializing 19 polylines in `apply_prepared_compact`.
+pub(crate) fn preserved_for_shape(
+    shape: &[[crate::composition::Fade; 4]; 2],
+    p: &mixless_protocol::MixPlan,
+    ctx: &crate::PlanContext<'_>,
+    n: f32,
+) -> bool {
+    if n < 4. {
+        return true;
+    }
+    let mut min_start = f32::INFINITY;
+    let mut max_end = f32::NEG_INFINITY;
+    for deck in shape {
+        for f in deck {
+            min_start = min_start.min(f.start).min(f.end);
+            max_end = max_end.max(f.start).max(f.end);
+        }
+    }
+    let raw_gains = |u: f32| -> [[f32; 4]; 2] {
+        if u < min_start {
+            [[1.; 4], [0.; 4]]
+        } else if u >= max_end {
+            [[0.; 4], [1.; 4]]
+        } else {
+            [
+                std::array::from_fn(|s| 1. - shape[0][s].at(u)),
+                std::array::from_fn(|s| shape[1][s].at(u)),
+            ]
+        }
+    };
+    for (d, t, source) in [
+        (0, ctx.outgoing, &p.outgoing_source),
+        (1, ctx.incoming, &p.incoming_source),
+    ] {
+        if d == 0
+            && (p.lanes.loop_a.is_some()
+                || crate::constraints::user_range(ctx.cues_out, t.sample_rate).is_some())
+        {
+            continue;
+        }
+        let ref_db = if d == 0 {
+            crate::part_routing::route(raw_gains(0.)).gain_db
+        } else {
+            crate::part_routing::route(raw_gains(n)).gain_db
+        };
+        let reference = 10f32.powf(ref_db / 20.);
+        let ref_denom = reference.max(1e-6);
+        let gain_at = |u: f32| -> f32 {
+            let r = crate::part_routing::route(raw_gains(u));
+            let x = (r.crossfader + 1.) * 0.5;
+            let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
+            let s = if d == 0 {
+                r.stems[0][2]
+            } else {
+                r.stems[1][2].max(f32::from(u >= n))
+            };
+            if s == 0. || fader == 0. {
+                return 0.;
+            }
+            let db = r.gain_db;
+            let lv = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+            fader.sqrt() * s * lv / ref_denom
+        };
+        let count = (n * 32.) as usize;
+        let skip_prefix = if min_start > 0. && (d == 1 || 1. / ref_denom >= 0.9) {
+            ((min_start * 32.).floor() as usize).min(count)
+        } else {
+            0
+        };
+        let mut low = n;
+        let mut low_idx = count + 1;
+        for i in skip_prefix..=count {
+            let u = i as f32 / 32.;
+            let g = gain_at(u);
+            if if d == 0 { g < 0.9 } else { g > 0.01 } {
+                low = u;
+                low_idx = i;
+                break;
+            }
+        }
+        let mut high = n;
+        for i in low_idx..=count {
+            let u = i as f32 / 32.;
+            let g = gain_at(u);
+            if if d == 0 { g < 0.01 } else { g > 0.9 } {
+                high = u;
+                break;
+            }
+        }
+        let (start, end) = (source.sample(low), source.sample(high));
+        if quiet(t, start, end) {
+            continue;
+        }
+        let grid = crate::grid::Grid(t);
+        let cache = cached_melody(t);
+        let start_beat = grid.beat(start);
+        if d == 1
+            && cache
+                .section_start_beats
+                .iter()
+                .any(|&sb| (sb - start_beat).abs() <= grid.meter() * 0.0625)
+            && !crate::vocals::continues(t, start)
+        {
+            continue;
+        }
+        let end_beat = grid.beat(end);
+        let bars = (end_beat - start_beat) / grid.meter();
+        if bars < 0.75 {
+            return false;
+        }
+        if notes::supports(t, start, end) {
+            continue;
+        }
+        if !(t.phrase_boundaries.is_empty() && t.sections.len() <= 1) {
+            let anchor_beat = if d == 0 { end_beat } else { start_beat };
+            let beats = if d == 0 {
+                &cache.edge_beats
+            } else {
+                &cache.incoming_beats
+            };
+            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Verify the audible envelope after crossfader routing and gain compensation,
@@ -146,17 +395,21 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
             continue;
         }
         let grid = crate::grid::Grid(t);
+        let cache = cached_melody(t);
+        let start_beat = grid.beat(start);
         // A new section's arrangement starts its own notes on that downbeat;
         // revealing it there, at once, cannot expose a note already sounding.
         if d == 1
-            && t.sections
+            && cache
+                .section_start_beats
                 .iter()
-                .any(|s| (grid.beat(s.start_sec) - grid.beat(start)).abs() <= grid.meter() * 0.0625)
+                .any(|&sb| (sb - start_beat).abs() <= grid.meter() * 0.0625)
             && !crate::vocals::continues(t, start)
         {
             continue;
         }
-        let bars = (grid.beat(end) - grid.beat(start)) / grid.meter();
+        let end_beat = grid.beat(end);
+        let bars = (end_beat - start_beat) / grid.meter();
         if bars < 0.75 {
             return false;
         }
@@ -165,22 +418,16 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
         if notes::supports(t, start, end) {
             continue;
         }
-        let anchor = if d == 0 { end } else { start };
-        let mut points = edges(t);
-        if d == 1 {
-            points.extend(
-                t.phrase_boundaries
-                    .iter()
-                    .filter(|p| p.confidence >= 0.5)
-                    .map(|p| p.time_sec),
-            );
-        }
-        if !(t.phrase_boundaries.is_empty() && t.sections.len() <= 1)
-            && !points
-                .iter()
-                .any(|at| (grid.beat(*at) - grid.beat(anchor)).abs() <= grid.meter() * 0.5)
-        {
-            return false;
+        if !(t.phrase_boundaries.is_empty() && t.sections.len() <= 1) {
+            let anchor_beat = if d == 0 { end_beat } else { start_beat };
+            let beats = if d == 0 {
+                &cache.edge_beats
+            } else {
+                &cache.incoming_beats
+            };
+            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5) {
+                return false;
+            }
         }
     }
     true
@@ -196,45 +443,52 @@ pub(crate) fn windows(
     outgoing: bool,
 ) -> Vec<(f32, f32)> {
     let (start, end) = (source.sample(desired.0), source.sample(desired.1));
-    let grid = crate::grid::Grid(t);
     let lower = source.sample(0.);
     let upper = source.sample(n);
     let anchor = if outgoing { end } else { start };
-    let mut anchors = edges(t);
-    if !outgoing {
-        // A gradual layer can be introduced on a metrical phrase entrance;
-        // outgoing releases still require observed arrangement changes.
-        anchors.extend(
-            t.phrase_boundaries
-                .iter()
-                .filter(|p| p.confidence >= 0.5)
-                .map(|p| p.time_sec),
-        );
+    let mut choices = Vec::new();
+    if quiet(t, start, end) {
+        choices.push((desired, 0.));
     }
     if t.phrase_boundaries.is_empty() && t.sections.len() <= 1 {
+        let grid = crate::grid::Grid(t);
+        let mut anchors = edges(t);
         anchors.push(anchor);
         let mut beat = grid.ceil_bar(lower);
         while grid.sec(beat) <= upper + 0.01 {
             anchors.push(grid.sec(beat));
             beat += grid.meter();
         }
-    }
-    let mut choices = Vec::new();
-    if quiet(t, start, end) {
-        choices.push((desired, 0.));
-    }
-    for at in anchors {
-        for width in [4., 2., 1.25] {
-            let beat = grid.beat(at);
-            let (lo, hi) = if outgoing {
-                (grid.sec(beat - width * grid.meter()), at)
-            } else {
-                (at, grid.sec(beat + width * grid.meter()))
-            };
-            if lo >= lower - 0.05 && hi <= upper + 0.05 && hi > lo {
+        for at in anchors {
+            for width in [4., 2., 1.25] {
+                let beat = grid.beat(at);
+                let (lo, hi) = if outgoing {
+                    (grid.sec(beat - width * grid.meter()), at)
+                } else {
+                    (at, grid.sec(beat + width * grid.meter()))
+                };
+                if lo >= lower - 0.05 && hi <= upper + 0.05 && hi > lo {
+                    choices.push((
+                        (coordinate(source, lo), coordinate(source, hi)),
+                        (at - anchor).abs() + if width < 4. { 0.01 } else { 0. },
+                    ));
+                }
+            }
+        }
+    } else {
+        let cache = cached_melody(t);
+        let list = if outgoing {
+            &cache.outgoing_windows
+        } else {
+            &cache.incoming_windows
+        };
+        let lo_min = lower - 0.05;
+        let hi_max = upper + 0.05;
+        for w in list {
+            if w.lo >= lo_min && w.hi <= hi_max {
                 choices.push((
-                    (coordinate(source, lo), coordinate(source, hi)),
-                    (at - anchor).abs() + if width < 4. { 0.01 } else { 0. },
+                    (coordinate(source, w.lo), coordinate(source, w.hi)),
+                    (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. },
                 ));
             }
         }

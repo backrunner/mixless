@@ -134,7 +134,7 @@ pub(super) fn arrange(
             best = Some((merit, target, window));
         }
     }
-    let Some((merit, target, window)) = best else {
+    let Some((merit, target, window)) = best.filter(|(m, _, _)| *m > 0.35) else {
         return;
     };
     if let Some(c) = following {

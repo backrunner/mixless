@@ -86,7 +86,7 @@ fn fingerprint<'a>(
         outgoing_entry_sec,
         stem_playback,
         live_moves,
-        recent_strategies,
+        recent_strategies: _,
         set_arc,
     } = options;
     serde_json::to_writer(
@@ -104,7 +104,6 @@ fn fingerprint<'a>(
             outgoing_entry_sec,
             stem_playback,
             live_moves,
-            recent_strategies,
             set_arc,
         ),
     )?;

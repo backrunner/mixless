@@ -8,6 +8,10 @@ pub(crate) fn supports_grid(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     let first = t.moments.partition_point(|m| m.end_sec <= start);
     let last = t.moments.partition_point(|m| m.start_sec < end);
     let mut evidence = [0f32; 3];
+    let mut eighth_evidence = 0f32;
+    let mut sub16_on = 0f32;
+    let mut sub16_off = 0f32;
+    let sub_tol = (0.10 * period).clamp(0.02, 0.045);
     let mut hits = 0;
     let mut covered = [false; 4];
     let mut error = 0.;
@@ -27,6 +31,12 @@ pub(crate) fn supports_grid(t: &TrackAnalysis, start: f32, end: f32) -> bool {
                 (offset - shift * period + period * 0.5).rem_euclid(period) - period * 0.5;
             evidence[i] += m.low_onset * (1. - distance.abs() / 0.05).max(0.);
         }
+        let eighth_dist = ((beat - 0.5) - (beat - 0.5).round()).abs() * period;
+        eighth_evidence += m.low_onset * (1. - eighth_dist / 0.05).max(0.);
+        let on16_dist = ((beat * 4.) - (beat * 4.).round()).abs() * (period * 0.25);
+        let off16_dist = ((beat * 4. - 0.5) - (beat * 4. - 0.5).round()).abs() * (period * 0.25);
+        sub16_on += m.low_onset * (1. - on16_dist / sub_tol).max(0.);
+        sub16_off += m.low_onset * (1. - off16_dist / sub_tol).max(0.);
         if offset.abs() <= 0.045 {
             hits += 1;
             error += offset.abs() * m.low_onset;
@@ -34,10 +44,14 @@ pub(crate) fn supports_grid(t: &TrackAnalysis, start: f32, end: f32) -> bool {
             covered[(((m.attack_sec - start) / (end - start) * 4.) as usize).min(3)] = true;
         }
     }
+    let quarter_dominant = evidence[0] > 1.4 * evidence[1].max(evidence[2]).max(0.1);
+    let sixteenth_locked = evidence[0] >= 0.75 * evidence[1].max(evidence[2]).max(0.1)
+        && eighth_evidence >= 0.35 * evidence[0]
+        && sub16_on > 2.0 * sub16_off.max(0.15);
     hits >= 4
         && covered.iter().filter(|x| **x).count() >= 3
         && error / weight.max(1e-6) < 0.03
-        && evidence[0] > 1.4 * evidence[1].max(evidence[2]).max(0.1)
+        && (quarter_dominant || sixteenth_locked)
 }
 
 /// Cross-track 16th-note groove compatibility in `[0, 1]`.
@@ -234,5 +248,48 @@ mod tests {
             beatless, 1.0,
             "sparse/beatless passages must not be penalized"
         );
+    }
+
+    #[test]
+    fn rolling_sixteenth_low_onsets_support_grid_only_when_aligned() {
+        for bpm in [95., 145., 174.] {
+            let period = 60. / bpm;
+            let mut t = crate::tests::track(
+                1,
+                bpm,
+                "5A",
+                mixless_protocol::SectionLabel::Drop,
+                16,
+                0.8,
+                0.1,
+            );
+            for (phase_shift, expected) in [(0.0, true), (0.125, false)] {
+                let mut moments = Vec::new();
+                for beat in 0..24 {
+                    for sub in [0.0, 0.25, 0.5, 0.75] {
+                        let sec = (beat as f32 + sub + phase_shift) * period + 0.03;
+                        moments.push(mixless_protocol::MusicalMoment {
+                            start_sec: sec,
+                            end_sec: sec + 0.04,
+                            rms: 0.25,
+                            band_db: [-18.; 3],
+                            chroma: [0.; 12],
+                            onset: 0.9,
+                            attack_sec: sec,
+                            low_onset: 0.85,
+                            sustain: 0.,
+                            pitch_midi: None,
+                            vocal_confidence: Some(0.),
+                        });
+                    }
+                }
+                t.moments = moments;
+                assert_eq!(
+                    supports_grid(&t, 0., 24. * period),
+                    expected,
+                    "bpm={bpm} phase_shift={phase_shift}"
+                );
+            }
+        }
     }
 }

@@ -147,10 +147,20 @@ impl Evidence {
                             | mixless_protocol::SectionLabel::Break
                             | mixless_protocol::SectionLabel::Breakdown
                     )));
+        let skipped_major = crate::drops::skipped(b, bin);
+        let extra_peaks_skipped = crate::drops::peaks(b)
+            .iter()
+            .filter(|p| p.1 <= bin + 0.05)
+            .count()
+            .saturating_sub(skipped_major);
+        let late_entry_excess = (bin / b.duration_sec.max(1.) - 0.45).max(0.);
         let position = (if recovery_overlap { 0.12 } else { 0. })
-            - 0.03 * bin / b.duration_sec
-            // Each major peak skipped by a late entry is music never heard.
-            - 0.08 * crate::drops::skipped(b, bin) as f32
+            - 0.03 * bin / b.duration_sec.max(1.)
+            - 0.14 * late_entry_excess
+            // Each major peak skipped by a late entry is music never heard;
+            // earlier lighter choruses/drops skipped past the intro also count.
+            - 0.08 * skipped_major as f32
+            - 0.035 * extra_peaks_skipped as f32
             - if explicit_out {
                 0.
             } else {
@@ -182,24 +192,31 @@ impl Evidence {
             _ => 0.35,
         };
         let quality = if blend {
-            // A looped-out handoff is a genuine improvement on the same blend
-            // window, so it scores a touch above a plain swap.
             0.57 + 0.10 * key + 0.10 * structural_score - 0.10 * clash
-                + if loop_out { 0.05 } else { 0. }
-                + if loop_out && stem_pair { 0.04 } else { 0. }
         } else if loop_roll {
-            0.50 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
+            0.42 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
         } else {
+            let active_drop_cut = drop_cut
+                && (options.live_moves == crate::LiveMoves::Active
+                    || options.strategy == Some(S::DropCut));
             0.35 + 0.10 * structural_score
                 + 0.02 * fx_decision.confidence
                 + 0.08 * (1. - vocal_a.min(vocal_b))
-                + if drop_cut { 0.22 } else { 0. }
-                + if spinback { 0.08 } else { 0. }
+                + if active_drop_cut {
+                    0.20
+                } else if drop_cut {
+                    0.10
+                } else {
+                    0.
+                }
+                + if spinback { 0.06 } else { 0. }
                 // A handoff that has passed every safety gate as a real
                 // overlap is smoother than a dry boundary cut at the same
                 // place. Performance cuts carry their own accent reward.
                 + if n >= 2. && !drop_cut && !spinback && !scratch_cut {
                     0.05 * (1. - (-n / 4.).exp())
+                } else if n < 2. && !drop_cut && !spinback && !scratch_cut {
+                    -0.16
                 } else {
                     0.
                 }
@@ -250,11 +267,30 @@ impl Evidence {
         // A short bridge is a fallback. A complete, compatible recovery overlap
         // earns useful duration even while preserving a vocal foreground.
         let length_fit = if blend {
-            // Judge sustained compatibility across the whole interval. A useful
-            // long blend earns room to develop, with no penalty beyond 24/32 bars.
-            blend_duration_reward(n, key, clash)
+            // Progressive instrumental Outro/Break -> Intro overlaps earn room
+            // up to 32–64 bars; vocal-bearing or compact arrangements peak at an
+            // 8–16 bar club sweet spot instead of dragging two songs together.
+            let progressive_bed = vocal_a.max(vocal_b) < 0.35
+                && matches!(
+                    sb,
+                    mixless_protocol::SectionLabel::Intro
+                        | mixless_protocol::SectionLabel::Break
+                        | mixless_protocol::SectionLabel::Breakdown
+                );
+            let max_natural = (a.bars.len().min(b.bars.len()) as f32 * 0.5).max(16.);
+            if progressive_bed && n <= max_natural {
+                blend_duration_reward(n, key, clash)
+            } else {
+                let sweet_bars = if progressive_bed {
+                    n.min(max_natural)
+                } else {
+                    n.min(16.)
+                };
+                let excess = (n - sweet_bars).max(0.);
+                blend_duration_reward(sweet_bars, key, clash) - 0.0025 * excess
+            }
         } else if loop_roll {
-            0.14 * (1. - (-n / 16.).exp()) * (0.6 + 0.4 * key)
+            0.08 * (1. - (-n / 16.).exp()) * (0.6 + 0.4 * key)
         } else if recovery_overlap && !drop_cut && !scratch_cut && n >= 4. {
             0.10 * (1. - (-n / 16.).exp())
         } else {
@@ -268,9 +304,8 @@ impl Evidence {
         } else {
             0.0
         };
-        // Gentle transition-history variety: cool down repeating a headline accent
-        // or loop move back-to-back, and nudge complementary valid moves when the
-        // last two pairs used the exact same flat blend/cut family.
+        // Cool down repeating a headline accent or loop move back-to-back;
+        // consecutive clean blends are normal DJ craft and never penalized.
         let history_delta = if options.strategy.is_none() && !options.recent_strategies.is_empty() {
             let last = options.recent_strategies.last().copied();
             let is_accent = drop_cut || spinback || scratch_cut;
@@ -284,18 +319,6 @@ impl Evidence {
                 -0.06
             } else if is_loop && last_was_loop {
                 -0.04
-            } else if options.recent_strategies.len() >= 2 {
-                let prev2 = &options.recent_strategies[options.recent_strategies.len() - 2..];
-                let repeated_plain = prev2[0] == prev2[1]
-                    && matches!(
-                        prev2[0],
-                        S::PhraseBlend | S::BassSwap | S::StemSwap | S::DryCut
-                    );
-                if repeated_plain && (is_accent || is_loop) {
-                    0.025
-                } else {
-                    0.0
-                }
             } else {
                 0.0
             }

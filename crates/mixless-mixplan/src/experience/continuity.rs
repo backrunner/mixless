@@ -7,6 +7,7 @@ pub(crate) struct Continuity {
     pub foreground_gap_bars: f32,
     pub longest_foreground_gap_bars: f32,
     pub last_out_sec: f32,
+    pub sung_takeover: bool,
 }
 
 impl Continuity {
@@ -28,6 +29,7 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
         foreground_gap_bars: 0.,
         longest_foreground_gap_bars: 0.,
         last_out_sec: p.t_in_a,
+        sung_takeover: false,
     };
     if n == 0. {
         return Some(result);
@@ -39,6 +41,7 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
     let steps = (n * 32.).max(p.clock.sample(n) / 0.05).ceil() as usize;
     let du = n / steps.max(1) as f32;
     let mut gap_run = 0.;
+    let (mut lead, mut singing, mut backing, mut under_voice) = (0., 0., 0., 0.);
     let mut sampler = signal::Sampler::new(p);
     for i in 0..steps {
         let u = (i as f32 + 0.5) * du;
@@ -54,6 +57,37 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
         let raw = (decks[0].raw[0] + decks[0].raw[2]) / reference[0];
         let voice: f32 = (0..2).map(|d| decks[d].heard[0] / reference[d]).sum();
         let melody: f32 = (0..2).map(|d| decks[d].heard[2] / reference[d]).sum();
+        // A planned melody release can shorten simultaneous overlap even
+        // though B has already taken ownership of a complete sung phrase.
+        // Require a real lead on A first, and B's *heard* voice and backing
+        // during the final four bars. Drum-only pre-roll cannot qualify.
+        if u < n - 4. {
+            if decks[0].heard[2] > reference[0] * 0.02 {
+                lead += du;
+            }
+        } else {
+            let vocal = decks[1].voice && decks[1].heard[0] > reference[1] * 0.02;
+            if vocal {
+                singing += du;
+                // Count a quieter ongoing line, never a solo B passage after
+                // a cut. A must remain audible but clearly behind the singer.
+                let old = decks[0].heard[2] / reference[0];
+                let new = decks[1].heard[0] / reference[1];
+                // An ordinary channel crossfade also gets quiet near its end.
+                // Only a deliberate instrument-lane reduction counts here.
+                if (0.001..0.02).contains(&old)
+                    && old < new * 0.25
+                    && p.stem_mix
+                        .as_ref()
+                        .is_some_and(|m| m.outgoing[2].sample(u) <= 0.5)
+                {
+                    under_voice += du;
+                }
+            }
+            if vocal || decks[1].heard[2] > reference[1] * 0.02 {
+                backing += du;
+            }
+        }
         // An authored break remains available. Only removal of A's continuing
         // foreground counts; an incoming singer can own the passage instead.
         if raw > 0.02 && voice <= 0.02 && melody + voice < raw * 0.125 {
@@ -64,6 +98,13 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
             gap_run = 0.;
         }
     }
+    result.sung_takeover = p.requires_stems
+        && lead >= 1.
+        && singing >= 1.
+        && under_voice >= 0.5
+        && backing >= 3.
+        && result.overlap_bars >= 1.
+        && result.longest_foreground_gap_bars < 0.25;
     Some(result)
 }
 

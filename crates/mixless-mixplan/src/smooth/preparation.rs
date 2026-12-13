@@ -1,6 +1,30 @@
 //! Source-clock preparation before the incoming deck becomes audible.
 use super::*;
 
+/// Fast necessary condition for `candidate(...)` to return `Some`, used by
+/// `smooth::search` to know whether pruning a `direct` plan could ever open
+/// a fallback prepared plan.
+pub(super) fn could_apply(
+    ctx: &PlanContext<'_>,
+    options: &PlannerOptions,
+    out: f32,
+    input: f32,
+    mode: TransitionMode,
+    length: u16,
+) -> bool {
+    if mode != TransitionMode::BeatBlend || options.strategy.is_some() || length < 4 {
+        return false;
+    }
+    let ga = Grid(ctx.outgoing);
+    let gb = Grid(ctx.incoming);
+    let join = out - length as f32 * ga.meter();
+    let a_bpm = ga.bpm(join) * ctx.offset_a.rate;
+    let b_bpm = gb.bpm(input) * ctx.offset_b.rate;
+    let ratio = a_bpm / b_bpm;
+    let factor = crate::grid::tempo_factor(ratio);
+    (ratio * factor - 1.).abs() > 0.08
+}
+
 pub(super) fn candidate(
     ctx: &PlanContext<'_>,
     options: &PlannerOptions,
@@ -69,14 +93,11 @@ pub(super) fn candidate(
         return miss!();
     }
     let change = (rate / ctx.offset_a.rate).ln().abs();
-    // Quintic easing has maximum derivative 1.875; integrate and check again.
-    let join_sec = ga.sec(join);
-    let est_start = (join_sec - 1.875 * change / MAX_LOG_TEMPO_BEATLESS * 1.1).max(0.);
-    let prep_slope = tempo_slope_limit(crate::musical::beatless(ctx.outgoing, est_start, join_sec));
-    let seconds = 1.875 * change / prep_slope * 1.1;
-    let needed = (seconds * a_bpm.max(target) / (60. * ga.meter()))
-        .ceil()
-        .max(1.);
+    let Some(needed) =
+        crate::tempo_masking::needed_prep_bars(ctx.outgoing, join, ctx.offset_a.rate, rate)
+    else {
+        return miss!();
+    };
     // Start at an evidenced phrase where possible, rather than an arbitrary bar.
     let begin = if ctx.outgoing.phrase_boundaries.is_empty() {
         join - needed * ga.meter()
@@ -102,6 +123,8 @@ pub(super) fn candidate(
     {
         return miss!();
     }
+    let prep_bars = bars.round();
+    let prep = build_prep(ctx, begin, prep_bars, rate)?;
     let prepared = PlanContext {
         outgoing: ctx.outgoing,
         incoming: ctx.incoming,
@@ -120,6 +143,11 @@ pub(super) fn candidate(
         strategy: Some(S::EnergyHold),
         ..options.clone()
     };
+    let direct_floor = if minimum_score.is_finite() {
+        (minimum_score + change * 0.1) - 1e-5
+    } else {
+        minimum_score
+    };
     let mut plan = super::candidate::direct(
         &prepared,
         &held,
@@ -127,7 +155,7 @@ pub(super) fn candidate(
         input,
         mode,
         length,
-        minimum_score,
+        direct_floor,
         false,
     )?;
     if (rate - 1.).abs().max((prepared.offset_b.rate - 1.).abs()) > 0.08 && !plan.requires_stems {
@@ -138,7 +166,7 @@ pub(super) fn candidate(
     if plan.summary.as_ref()?.score <= minimum_score {
         return miss!();
     }
-    prepend(ctx, &mut plan, begin, bars.round(), rate)?;
+    prepend_curves(ctx, &mut plan, prep, start, prep_bars)?;
     Some(plan)
 }
 
@@ -152,35 +180,42 @@ fn shift(line: &mut Polyline, bars: f32, hold: bool) {
     }
 }
 
-fn prepend(
-    ctx: &PlanContext<'_>,
-    p: &mut MixPlan,
-    begin: f32,
-    bars: f32,
-    target: f32,
-) -> Option<()> {
+struct PrepCurves {
+    clock: Vec<(f32, f32)>,
+    source: Vec<(f32, f32)>,
+    rates: Vec<(f32, f32)>,
+    master: Vec<(f32, f32)>,
+    wall: f32,
+}
+
+fn build_prep(ctx: &PlanContext<'_>, begin: f32, bars: f32, target: f32) -> Option<PrepCurves> {
     let ga = Grid(ctx.outgoing);
-    let mut clock = vec![(0., 0.)];
-    let mut source = vec![(0., ga.sec(begin))];
-    let mut rates = vec![(0., ctx.offset_a.rate)];
-    let mut master = vec![(0., ga.bpm(begin) * ctx.offset_a.rate)];
+    let steps = bars as usize * 64;
+    let mut clock = Vec::with_capacity(steps + 1);
+    let mut source = Vec::with_capacity(steps + 1);
+    let mut rates = Vec::with_capacity(steps + 1);
+    let mut master = Vec::with_capacity(steps + 1);
+    clock.push((0., 0.));
+    source.push((0., ga.sec(begin)));
+    rates.push((0., ctx.offset_a.rate));
+    master.push((0., ga.bpm(begin) * ctx.offset_a.rate));
     let mut wall = 0.;
     let mut prev_sec = ga.sec(begin);
     let mut prev_rate = ctx.offset_a.rate;
     let mut prev_bpm = ga.bpm(begin) * prev_rate;
-    let prep_slope = tempo_slope_limit(crate::musical::beatless(
-        ctx.outgoing,
-        ga.sec(begin),
-        ga.sec(begin + bars * ga.meter()),
-    ));
-    for j in 1..=bars as usize * 64 {
+    let curve =
+        crate::tempo_masking::prep_curve(ctx.outgoing, begin, bars, ctx.offset_a.rate, target)?;
+    let log_delta = (target / ctx.offset_a.rate).ln();
+    let mut lim_hint = 0usize;
+    for j in 1..=steps {
         let u = j as f32 / 64.;
         let beat = begin + u * ga.meter();
         let sec = ga.sec(beat);
-        let rate = ctx.offset_a.rate * ((target / ctx.offset_a.rate).ln() * ease(u / bars)).exp();
+        let rate = ctx.offset_a.rate * (log_delta * curve.progress_at(j)).exp();
         let dt = 2. * (sec - prev_sec) / (rate + prev_rate);
         let bpm = ga.bpm(beat) * rate;
-        if dt <= 0. || (bpm / prev_bpm).ln().abs() / dt > prep_slope * 1.02 {
+        let limit = curve.limit_at(&mut lim_hint, sec);
+        if dt <= 0. || (bpm / prev_bpm).ln().abs() / dt > limit * 1.06 {
             return miss!();
         }
         wall += dt;
@@ -192,6 +227,29 @@ fn prepend(
         prev_rate = rate;
         prev_bpm = bpm;
     }
+    Some(PrepCurves {
+        clock,
+        source,
+        rates,
+        master,
+        wall,
+    })
+}
+
+fn prepend_curves(
+    ctx: &PlanContext<'_>,
+    p: &mut MixPlan,
+    prep: PrepCurves,
+    start: f32,
+    bars: f32,
+) -> Option<()> {
+    let PrepCurves {
+        clock,
+        source,
+        rates,
+        master,
+        wall,
+    } = prep;
     let l = &mut p.lanes;
     for line in [
         &mut l.xfader,
@@ -255,7 +313,7 @@ fn prepend(
     p.incoming_start_bar += bars;
     p.handoff_bar = p.handoff_bar.map(|u| u + bars);
     p.summary.as_mut()?.length_bars += bars as u16;
-    p.t_in_a = ga.sec(begin);
+    p.t_in_a = start;
     p.outgoing_offset = ctx.offset_a;
     Some(())
 }

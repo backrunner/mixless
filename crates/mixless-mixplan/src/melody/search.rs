@@ -1,9 +1,9 @@
 //! Reuse phrase-window searches while fitting one immutable pair of clocks.
 use crate::PlanContext;
 use mixless_protocol::{MixPlan, Polyline, TrackAnalysis};
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
-type Windows = Vec<(f32, f32)>;
+type Windows = Rc<[(f32, f32)]>;
 pub(crate) struct Search<'a> {
     tracks: [&'a TrackAnalysis; 2],
     sources: [&'a Polyline; 2],
@@ -31,7 +31,7 @@ impl<'a> Search<'a> {
     fn get(&mut self, outgoing: bool, desired: (f32, f32), notes: bool) -> Windows {
         let key = (outgoing, notes, desired.0.to_bits(), desired.1.to_bits());
         if let Some(value) = self.values.get(&key) {
-            return value.clone();
+            return Rc::clone(value);
         }
         let d = usize::from(!outgoing);
         let compute = if notes {
@@ -39,11 +39,12 @@ impl<'a> Search<'a> {
         } else {
             super::windows
         };
-        let value = compute(self.tracks[d], self.sources[d], self.n, desired, outgoing);
+        let value: Windows =
+            compute(self.tracks[d], self.sources[d], self.n, desired, outgoing).into();
         if self.values.len() >= 1024 {
             self.values.clear();
         }
-        self.values.insert(key, value.clone());
+        self.values.insert(key, Rc::clone(&value));
         value
     }
 }

@@ -91,10 +91,46 @@ pub fn established_entry(p: &MixPlan, b: &TrackAnalysis) -> f32 {
     entry.clamp(p.t_in_b, p.t_end_b)
 }
 
-/// Use the existing skipped-peak cost for peaks hidden by the arrangement too.
+fn first_audible_entry(p: &MixPlan, b: &TrackAnalysis) -> Option<f32> {
+    let n = p.summary.as_ref()?.length_bars as f32;
+    if n < 1. || p.incoming_source.nodes.is_empty() || p.lanes.loop_b.is_some() {
+        return None;
+    }
+    let reference = signal::reference(b)?;
+    let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
+    let mut sampler = signal::Sampler::new(p);
+    for i in 0..(n * 16.) as usize {
+        let u = (i as f32 + 0.5) / 16.;
+        let f = sampler.sample_incoming(b, u)?;
+        let heard_total: f32 = f.heard.iter().map(|v| *v / trim).sum();
+        if heard_total > reference * 0.01 {
+            return Some(
+                p.source_seconds_at(true, i as f32 / 16.)
+                    .clamp(p.t_in_b, p.t_end_b),
+            );
+        }
+    }
+    Some(p.t_end_b)
+}
+
+/// Use the existing skipped-peak cost for peaks hidden by the arrangement too,
+/// and claw back nominal `Intro` / early-position credit when the incoming
+/// playhead rolls completely muted past its nominal entrance section.
 /// This is a preference, never permission to expose an incomplete vocal line.
 pub(crate) fn arrival_debt(p: &MixPlan, b: &TrackAnalysis) -> f32 {
     let entry = established_entry(p, b);
-    0.08 / 1.4
-        * crate::drops::skipped(b, entry).saturating_sub(crate::drops::skipped(b, p.t_in_b)) as f32
+    let mut debt = 0.08 / 1.4
+        * crate::drops::skipped(b, entry).saturating_sub(crate::drops::skipped(b, p.t_in_b)) as f32;
+    if let Some(first) = first_audible_entry(p, b) {
+        let muted_sec = (first - p.t_in_b).max(0.);
+        if muted_sec > 0.25 {
+            debt += 0.03 / 1.4 * (muted_sec / b.duration_sec.max(1.));
+            if crate::score::section(b, p.t_in_b + 0.001) == mixless_protocol::SectionLabel::Intro
+                && crate::score::section(b, first + 0.01) != mixless_protocol::SectionLabel::Intro
+            {
+                debt += 0.065 / 1.4;
+            }
+        }
+    }
+    debt
 }

@@ -57,10 +57,18 @@ fn search_candidates(
         .floor()
         .clamp(0., 128.) as u16;
     if mode == M::PhraseBridge {
-        return [0, 2, 4, 8, 16, 24, 1]
-            .into_iter()
-            .filter(|n| *n <= max)
-            .collect();
+        let mut out_spans = vec![4, 6, 8, 12, 16, 2, 24];
+        for s in &a.sections {
+            let len = (out - ga.ceil_bar(s.start_sec)) / ga.meter();
+            if (4. ..=16.).contains(&len) && (len - len.round()).abs() < 0.02 {
+                let bars = len.round() as u16;
+                if !out_spans.contains(&bars) {
+                    out_spans.push(bars);
+                }
+            }
+        }
+        out_spans.extend([1, 0]);
+        return out_spans.into_iter().filter(|n| *n <= max).collect();
     }
     let ratio = ga.bpm(out) * ctx.offset_a.rate / (gb.bpm(input) * ctx.offset_b.rate);
     let factor = crate::grid::tempo_factor(ratio);

@@ -1136,3 +1136,29 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
         assert!(count > 10, "exercise distinct viable schedules");
     });
 }
+
+#[test]
+fn short_blend_deficit_preserves_pruning_lower_bound_and_exempts_manual_or_four_bar_overlaps() {
+    for n in [4., 8., 16.] {
+        // Counterexamples: >=4 audible bars or manual cues incur zero deficit.
+        assert_eq!(short_blend_deficit(4.0, n, false), 0.0);
+        assert_eq!(short_blend_deficit(8.0, n, false), 0.0);
+        assert_eq!(short_blend_deficit(1.5, n, true), 0.0);
+
+        // Positive cases: <4 audible bars incurs nonnegative deficit, monotonically
+        // non-increasing in audible bars so `upper >= overlap` => `deficit(upper) <= deficit(overlap)`.
+        assert!(short_blend_deficit(1.5, n, false) > short_blend_deficit(3.0, n, false));
+        assert!(short_blend_deficit(3.0, n, false) > 0.0);
+        for step in 0..=40 {
+            let overlap = step as f32 * 0.1;
+            for extra in 0..=20 {
+                let upper = overlap + extra as f32 * 0.1;
+                assert!(
+                    short_blend_deficit(upper, n, false)
+                        <= short_blend_deficit(overlap, n, false) + 1e-7
+                );
+            }
+        }
+    }
+    assert_eq!(short_blend_deficit(1.0, 2.0, false), 0.0);
+}

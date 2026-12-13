@@ -21,6 +21,7 @@ pub(super) fn entrances(
             let job = |out_index: usize, floor: Option<f32>| {
                 let out = outs[out_index];
                 let mut selected: Option<((usize, usize, usize, usize), f32, MixPlan)> = None;
+                let mut prep_blocked = false;
                 for (mode_index, mode) in [
                     TransitionMode::BeatBlend,
                     TransitionMode::LoopRoll,
@@ -35,7 +36,7 @@ pub(super) fn entrances(
                             .enumerate()
                     {
                         let bound = selected.as_ref().map(|p| p.1).or(floor);
-                        if let Some(plan) = super::pair(
+                        let (plan, blocked) = super::candidate::pair_tracked(
                             ctx,
                             options,
                             out,
@@ -43,7 +44,9 @@ pub(super) fn entrances(
                             mode,
                             length,
                             bound.unwrap_or(-1.),
-                        ) {
+                        );
+                        prep_blocked |= blocked;
+                        if let Some(plan) = plan {
                             let merit = crate::experience::merit(&plan, ctx.outgoing, ctx.incoming);
                             if bound.is_none_or(|old| merit > old) {
                                 selected = Some((
@@ -55,7 +58,7 @@ pub(super) fn entrances(
                         }
                     }
                 }
-                selected
+                (selected, prep_blocked)
             };
             let mut best: Option<((usize, usize, usize, usize), f32, MixPlan)> = None;
             let mut start = 0;
@@ -75,13 +78,14 @@ pub(super) fn entrances(
                         evidence.run(|| job(start + i, floor))
                     })
                 };
-                for (i, result) in batch_results.into_iter().enumerate() {
+                for (i, (result, prep_blocked)) in batch_results.into_iter().enumerate() {
                     let current = best.as_ref().map(|p| p.1);
-                    let result = if current.map(f32::to_bits) == floor.map(f32::to_bits) {
-                        result
-                    } else {
-                        job(start + i, current)
-                    };
+                    let result =
+                        if !prep_blocked || current.map(f32::to_bits) == floor.map(f32::to_bits) {
+                            result
+                        } else {
+                            job(start + i, current).0
+                        };
                     if let Some((order_key, merit, plan)) = result {
                         if best.as_ref().is_none_or(|old| merit > old.1) {
                             best = Some((order_key, merit, plan));
@@ -161,6 +165,7 @@ fn single_with_batch(
             let out = outs[index / ins.len()];
             let input = ins[index % ins.len()];
             let mut selected: Scored = None;
+            let mut prep_blocked = false;
             for mode in [
                 TransitionMode::BeatBlend,
                 TransitionMode::LoopRoll,
@@ -168,9 +173,17 @@ fn single_with_batch(
             ] {
                 for length in crate::duration::candidates(ctx, options, out, input, mode) {
                     let bound = selected.as_ref().map(|p| p.0).or(floor);
-                    if let Some(plan) =
-                        super::pair(ctx, options, out, input, mode, length, bound.unwrap_or(-1.))
-                    {
+                    let (plan, blocked) = super::candidate::pair_tracked(
+                        ctx,
+                        options,
+                        out,
+                        input,
+                        mode,
+                        length,
+                        bound.unwrap_or(-1.),
+                    );
+                    prep_blocked |= blocked;
+                    if let Some(plan) = plan {
                         let merit = crate::experience::merit(&plan, ctx.outgoing, ctx.incoming);
                         if bound.is_none_or(|old| merit > old) {
                             selected = Some((merit, plan));
@@ -178,19 +191,19 @@ fn single_with_batch(
                     }
                 }
             }
-            selected
+            (selected, prep_blocked)
         };
         let results = if end - start == 1 {
             vec![job(start, floor)]
         } else {
             crate::order::parallel::map(end - start, |i| evidence.run(|| job(start + i, floor)))
         };
-        for (i, result) in results.into_iter().enumerate() {
+        for (i, (result, prep_blocked)) in results.into_iter().enumerate() {
             let current = best.as_ref().map(|p| p.0);
-            let result = if current.map(f32::to_bits) == floor.map(f32::to_bits) {
+            let result = if !prep_blocked || current.map(f32::to_bits) == floor.map(f32::to_bits) {
                 result
             } else {
-                job(start + i, current)
+                job(start + i, current).0
             };
             if let Some((merit, plan)) = result {
                 if best.as_ref().is_none_or(|old| merit > old.0) {

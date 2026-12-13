@@ -11,7 +11,9 @@ fn db(x: f32) -> f32 {
     if x < 0.00002 {
         KILL
     } else {
-        (20. * x.log10()).clamp(KILL, 6.)
+        // Compensate at most the -3.01 dB equal-power center dip so net band
+        // gain never boosts above unity (0 dB).
+        (20. * x.log10()).clamp(KILL, 3.1)
     }
 }
 fn stage(start: f32, end: f32, label: &str) -> MixStage {
@@ -165,9 +167,10 @@ pub(super) fn arrange(
         ));
         lanes.gain_b.nodes.push((u, routing.gain_db + trim));
         previous_x = routing.crossfader;
-        let bass_width = 0.5 / meter;
+        // Exchange bass across the final beat before `bass` so Beat 1 lands at full punch.
+        let bass_span = (1.0 / meter).max(0.05);
         let phases = [
-            ease((u - (bass - bass_width)) / (2. * bass_width)),
+            ease((u - (bass - bass_span)) / bass_span),
             ease((u - mid_start) / (mid_end - mid_start)),
             ease((u - high_start) / (high_end - high_start)),
         ];

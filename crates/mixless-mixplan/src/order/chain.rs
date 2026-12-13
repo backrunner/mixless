@@ -60,15 +60,20 @@ fn step(
         emergency: unavailable
             || plan.failure_reason.is_some()
             || crate::experience::needs_repair(&plan, a, b)
-            || plan.summary.as_ref().is_none_or(|s| {
-                s.used_fallback && s.strategy == StrategyId::DryCut && s.length_bars <= 1
-            }),
+            || plan
+                .summary
+                .as_ref()
+                .is_none_or(|s| s.strategy == StrategyId::DryCut && s.length_bars <= 1),
         cost: super::audible_cost(
             &plan,
             a,
             b,
             super::transition_cost(a, b),
-            super::energy_cost(a, b),
+            super::energy_distance_arc(
+                mixless_protocol::track_energy(a),
+                mixless_protocol::track_energy(b),
+                options.set_arc,
+            ),
         ),
         offset: plan.incoming_offset_end,
         entry: crate::established_entry(&plan, b),
@@ -81,17 +86,16 @@ pub(super) fn repair(
     options: &PlannerOptions,
     costs: &mut [Vec<f32>],
     mut order: Vec<usize>,
+    rounds: usize,
     advance: &(impl Fn() + Sync),
     active: &impl Fn() -> bool,
 ) -> Option<Vec<usize>> {
     let mut best: Option<(usize, f32, Vec<usize>)> = None;
     // Repair rounds often keep part of the chain. Reuse a forecast only when
     // all three tracks and every bit of its carried entry/rate/key match.
-    // This cache lives for this immutable request and is bounded by 4*(n+1).
+    // This cache lives for this immutable request and is bounded by rounds*(n+1).
     let mut cache = std::collections::HashMap::new();
-    // Bounded background work: at most four complete simulations for small
-    // sets. Large-library ordering keeps its existing candidate budget.
-    for round in 0..4 {
+    for round in 0..rounds {
         let _ = round;
         let mut offset = PerformanceOffset::identity();
         let (mut entry, mut earliest) = (0f32, 0f32);

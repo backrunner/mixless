@@ -106,8 +106,11 @@ pub(super) fn shapes(
         .fold(n, f32::min);
     let arrival_safe = crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(arrival));
     let target = p.handoff_bar.unwrap_or(n * 0.5);
-    let mut outgoing = windows.windows(true, (target - 2., target));
-    outgoing.extend(windows.note_windows(true, (target - 2., target)));
+    let out_w = windows.windows(true, (target - 2., target));
+    let out_n = windows.note_windows(true, (target - 2., target));
+    let mut outgoing: Vec<(f32, f32)> = Vec::with_capacity(out_w.len() + out_n.len());
+    outgoing.extend_from_slice(&out_w);
+    outgoing.extend_from_slice(&out_n);
     // Retain different phrase endings; the final routed peak and phrase guards
     // decide whether one can exchange before a coarse section has finished.
     let mut ends: Vec<f32> = Vec::new();
@@ -131,22 +134,27 @@ pub(super) fn shapes(
             } else {
                 end.max(voice_out.end)
             };
-            let mut incoming = windows.windows(false, (gate - 1., gate + 1.));
-            incoming.extend(windows.note_windows(false, (gate - 1., gate + 1.)));
-            incoming.retain(|f| {
-                f.0 >= p.incoming_start_bar - 0.001
-                    && f.1 <= n + 0.01
-                    && (harmonic || f.0 >= gate - 1.5)
-            });
-            incoming.truncate(8);
+            let in_w = windows.windows(false, (gate - 1., gate + 1.));
+            let in_n = windows.note_windows(false, (gate - 1., gate + 1.));
+            let mut incoming: Vec<(f32, f32)> = in_w
+                .iter()
+                .chain(in_n.iter())
+                .copied()
+                .filter(|f| {
+                    f.0 >= p.incoming_start_bar - 0.001
+                        && f.1 <= n + 0.01
+                        && (harmonic || f.0 >= gate - 1.5)
+                })
+                .take(8)
+                .collect();
             // A foreground opening can precede the nearest exchange rest.
             // Preserve distinct entrances that finish before B's first peak,
             // instead of considering only fades centred on A's melodic gate.
             if arrival < n {
-                let mut before_peak = windows.windows(false, (arrival - 2., arrival));
-                before_peak.extend(windows.note_windows(false, (arrival - 2., arrival)));
+                let bp_w = windows.windows(false, (arrival - 2., arrival));
+                let bp_n = windows.note_windows(false, (arrival - 2., arrival));
                 let mut starts = Vec::<f32>::new();
-                for f in before_peak {
+                for f in bp_w.iter().chain(bp_n.iter()).copied() {
                     if f.0 < p.incoming_start_bar - 0.001
                         || f.1 > arrival + 0.001
                         || (!harmonic && f.0 < gate - 1.5)

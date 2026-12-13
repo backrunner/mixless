@@ -5,9 +5,9 @@ use mixless_protocol::{MixPlan, Polyline, StemMix};
 
 /// Source-clock observations shared by every shape of one arrangement.
 pub(super) struct Prepared {
-    voices: [Vec<(f32, f32)>; 2],
+    pub(super) voices: [Vec<(f32, f32)>; 2],
     points: Vec<(f32, f32)>,
-    clock_n: f32,
+    pub(super) clock_n: f32,
     /// Number of leading grid points whose pure-outgoing (`g=[[1;4],[0;4]]`)
     /// `power_with_filters` satisfies `band[0][1..=2] * 0.125 >= 1e-12`,
     /// guaranteeing `eq == 0` throughout the prefix `u < min_start`.
@@ -258,12 +258,49 @@ pub(super) fn apply_prepared_compact(
     let mut prev_g_bits: Option<[[u32; 4]; 2]> = None;
     let mut prev_cutoff = [20f32; 2];
     let mut prev_routing = crate::part_routing::route([[1.; 4], [0.; 4]]);
+    let mut prev_gain_a = 0f32;
+    let mut prev_end_floor = 0f32;
+    let mut g_run_end: Option<f32> = None;
+    let mut prev_eq_bits: Option<[u32; 6]> = None;
+    let mut prev_eq_vals = [0f32; 6];
+    let mut eq_run_end: Option<f32> = None;
     let mut prev_f_idx = usize::MAX;
     let mut prev_owner = 0usize;
     let mut prev_target1 = 0f32;
     let mut prev_target2 = 0f32;
     let last_pt_u = points.last().map_or(n, |&(u, _)| u);
     let last_pt_sec = points.last().map_or(clock_n, |&(_, s)| s);
+    macro_rules! emit_route {
+        ($u:expr, $cutoff:expr, $routing:expr, $gain_a:expr, $end_floor:expr) => {{
+            let u_v = $u;
+            let cut = $cutoff;
+            let r = $routing;
+            push_compact(&mut l.filter_a.hp_hz.nodes, u_v, cut[0]);
+            push_compact(&mut l.filter_b.hp_hz.nodes, u_v, cut[1]);
+            push_compact(&mut l.xfader.nodes, u_v, r.crossfader);
+            push_compact(&mut l.gain_a.nodes, u_v, $gain_a);
+            push_compact(&mut l.gain_b.nodes, u_v, r.gain_db);
+            for s in 0..4 {
+                push_compact(&mut mix.outgoing[s].nodes, u_v, r.stems[0][s]);
+            }
+            let ef = $end_floor;
+            for s in 0..4 {
+                push_compact(&mut mix.incoming[s].nodes, u_v, r.stems[1][s].max(ef));
+            }
+        }};
+    }
+    macro_rules! emit_eq {
+        ($u:expr, $vals:expr) => {{
+            let u_v = $u;
+            let v = $vals;
+            push_compact(&mut l.eq_a.low.nodes, u_v, v[0]);
+            push_compact(&mut l.eq_a.mid.nodes, u_v, v[1]);
+            push_compact(&mut l.eq_a.high.nodes, u_v, v[2]);
+            push_compact(&mut l.eq_b.low.nodes, u_v, v[3]);
+            push_compact(&mut l.eq_b.mid.nodes, u_v, v[4]);
+            push_compact(&mut l.eq_b.high.nodes, u_v, v[5]);
+        }};
+    }
     for (pt_idx, &(u, sec)) in points.iter().enumerate() {
         let f_idx = ((u / n * 128.).round() as usize).min(128);
         let f = &frames[f_idx];
@@ -314,14 +351,38 @@ pub(super) fn apply_prepared_compact(
         } else {
             let cutoff = [highpass(g[0], g[1]), highpass(g[1], g[0])];
             let routing = crate::part_routing::route(g);
-            prev_g_bits = Some(g_bits);
-            prev_cutoff = cutoff;
-            prev_routing = routing;
             prev_f_idx = usize::MAX;
             (cutoff, routing)
         };
-        push_compact(&mut l.filter_a.hp_hz.nodes, u, cutoff[0]);
-        push_compact(&mut l.filter_b.hp_hz.nodes, u, cutoff[1]);
+        let x = routing.crossfader;
+        let gain_a = if x == 1. && (previous_x == 1. || u >= n) {
+            -96.
+        } else {
+            routing.gain_db
+        };
+        let end_floor = f32::from(u >= n);
+        if g_same
+            && gain_a.to_bits() == prev_gain_a.to_bits()
+            && end_floor.to_bits() == prev_end_floor.to_bits()
+        {
+            g_run_end = Some(u);
+        } else {
+            if let Some(end_u) = g_run_end.take() {
+                emit_route!(
+                    end_u,
+                    prev_cutoff,
+                    prev_routing,
+                    prev_gain_a,
+                    prev_end_floor
+                );
+            }
+            emit_route!(u, cutoff, routing, gain_a, end_floor);
+            prev_g_bits = Some(g_bits);
+            prev_cutoff = cutoff;
+            prev_routing = routing;
+            prev_gain_a = gain_a;
+            prev_end_floor = end_floor;
+        }
         let mut voice_cap = [-12f32; 2];
         for d in 0..2 {
             let vt = &voice_times[d];
@@ -371,61 +432,47 @@ pub(super) fn apply_prepared_compact(
             .clamp(previous[0][0] - dt, previous[0][0] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.low.nodes, u, c00);
         previous[0][0] = c00;
         let c10 = 0f32
             .clamp(previous[1][0] - dt, previous[1][0] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.low.nodes, u, c10);
         previous[1][0] = c10;
         let req01 = if background == 0 { target1 } else { 0. };
         let c01 = req01
             .clamp(previous[0][1] - dt, previous[0][1] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.mid.nodes, u, c01);
         previous[0][1] = c01;
         let req11 = if background == 1 { target1 } else { 0. };
         let c11 = req11
             .clamp(previous[1][1] - dt, previous[1][1] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.mid.nodes, u, c11);
         previous[1][1] = c11;
         let req02 = if background == 0 { target2 } else { 0. };
         let c02 = req02
             .clamp(previous[0][2] - dt, previous[0][2] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.high.nodes, u, c02);
         previous[0][2] = c02;
         let req12 = if background == 1 { target2 } else { 0. };
         let c12 = req12
             .clamp(previous[1][2] - dt, previous[1][2] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.high.nodes, u, c12);
         previous[1][2] = c12;
-        let x = routing.crossfader;
-        push_compact(&mut l.xfader.nodes, u, x);
-        let gain_a = if x == 1. && (previous_x == 1. || u >= n) {
-            -96.
+        let eq_vals = [c00, c01, c02, c10, c11, c12];
+        let eq_bits = eq_vals.map(f32::to_bits);
+        if prev_eq_bits == Some(eq_bits) {
+            eq_run_end = Some(u);
         } else {
-            routing.gain_db
-        };
-        push_compact(&mut l.gain_a.nodes, u, gain_a);
-        push_compact(&mut l.gain_b.nodes, u, routing.gain_db);
-        for s in 0..4 {
-            push_compact(&mut mix.outgoing[s].nodes, u, routing.stems[0][s]);
-        }
-        let end_floor = f32::from(u >= n);
-        for s in 0..4 {
-            push_compact(
-                &mut mix.incoming[s].nodes,
-                u,
-                routing.stems[1][s].max(end_floor),
-            );
+            if let Some(end_u) = eq_run_end.take() {
+                emit_eq!(end_u, prev_eq_vals);
+            }
+            emit_eq!(u, eq_vals);
+            prev_eq_bits = Some(eq_bits);
+            prev_eq_vals = eq_vals;
         }
         prev_sec = sec;
         previous_x = x;
@@ -441,6 +488,18 @@ pub(super) fn apply_prepared_compact(
             && previous[1][1] == 0.
             && previous[1][2] == 0.
         {
+            if let Some(end_u) = g_run_end.take() {
+                emit_route!(
+                    end_u,
+                    prev_cutoff,
+                    prev_routing,
+                    prev_gain_a,
+                    prev_end_floor
+                );
+            }
+            if let Some(end_u) = eq_run_end.take() {
+                emit_eq!(end_u, prev_eq_vals);
+            }
             push_compact(&mut l.filter_a.hp_hz.nodes, last_pt_u, 20.);
             push_compact(&mut l.filter_b.hp_hz.nodes, last_pt_u, 20.);
             push_compact(&mut l.eq_a.low.nodes, last_pt_u, c00);
@@ -458,6 +517,18 @@ pub(super) fn apply_prepared_compact(
             }
             break;
         }
+    }
+    if let Some(end_u) = g_run_end.take() {
+        emit_route!(
+            end_u,
+            prev_cutoff,
+            prev_routing,
+            prev_gain_a,
+            prev_end_floor
+        );
+    }
+    if let Some(end_u) = eq_run_end.take() {
+        emit_eq!(end_u, prev_eq_vals);
     }
     l.fx_send_a.nodes.clear();
     l.fx_send_a.nodes.push((0.0, 0.));

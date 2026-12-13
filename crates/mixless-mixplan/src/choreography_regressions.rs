@@ -41,6 +41,19 @@ fn long_blend_holds_the_mixer_and_exchanges_high_bass_mid_in_separate_phases() {
     assert!(lanes.eq_b.high.sample(23.) > 0. && lanes.eq_b.mid.sample(23.) < -80.);
     assert!(lanes.eq_b.low.sample(25.) > 0. && lanes.eq_a.mid.sample(25.) > 0.);
     assert!(lanes.eq_a.high.sample(23.) < -80. && lanes.eq_a.low.sample(25.) < -80.);
+    for lane in [
+        &lanes.eq_a.low,
+        &lanes.eq_a.mid,
+        &lanes.eq_a.high,
+        &lanes.eq_b.low,
+        &lanes.eq_b.mid,
+        &lanes.eq_b.high,
+    ] {
+        assert!(
+            lane.nodes.iter().all(|(_, db)| *db <= 3.15),
+            "isolator EQ never boosts beyond crossfader center compensation"
+        );
+    }
     assert_eq!(lanes.xfader.sample(0.), -1.);
     assert!(lanes.gain_b.sample(4.) > -0.01);
     assert!(lanes.gain_a.sample(48.) <= -90.);

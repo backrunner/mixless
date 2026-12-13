@@ -107,6 +107,20 @@ fn plan() -> MixPlan {
 }
 
 #[test]
+fn neutral_filter_constants_match_formula_bit_for_bit() {
+    for (band, c) in CENTRES.into_iter().enumerate() {
+        let lp = 1. / (1. + (c / 20000.0f32).powi(4)).sqrt();
+        let hp = 1. / (1. + (20.0f32 / c).powi(4)).sqrt();
+        assert_eq!(crate::level::NEUTRAL_LP[band].to_bits(), lp.to_bits());
+        assert_eq!(crate::level::NEUTRAL_HP[band].to_bits(), hp.to_bits());
+        assert_eq!(
+            crate::level::NEUTRAL_FILTER_GAIN[band].to_bits(),
+            (lp * hp).to_bits()
+        );
+    }
+}
+
+#[test]
 fn routed_checks_match_original_bits_with_filters_launch_gaps_and_missing_stems() {
     for stems in [true, false] {
         let mut a = track();

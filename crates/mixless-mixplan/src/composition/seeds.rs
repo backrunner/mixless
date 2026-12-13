@@ -54,6 +54,11 @@ pub(super) fn generate(
     let harmonic = tonality == Tonality::Compatible;
     let costs = search::Costs::new(frames, tonality);
     let evidence = crate::evidence::Prepared::new(ctx, true);
+    let arrival = crate::drops::peaks(ctx.incoming)
+        .iter()
+        .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
+        .map(|peak| bar_at(&p.incoming_source, peak.0))
+        .fold(n, f32::min);
     let job = |index: usize| {
         let mut windows = crate::melody::Search::new(ctx, p, n);
         let mut candidates = Vec::new();
@@ -70,7 +75,9 @@ pub(super) fn generate(
                 let upper = participation.as_ref().map_or(n, |samples| {
                     participation::upper(samples, &shape, reference)
                 });
-                let lower_cost = base + (duration_reward(n) - duration_reward(upper)).max(0.);
+                let lower_cost = base
+                    + (duration_reward(n) - duration_reward(upper)).max(0.)
+                    + super::short_blend_deficit(upper, n, manual);
                 candidates.push(evaluation::Candidate {
                     shape,
                     base,
@@ -93,13 +100,15 @@ pub(super) fn generate(
             ] {
                 let drums = drums.clamp(0.5, n - 0.25);
                 let mut shape = [[Fade { start: 0., end: n }; 4]; 2];
-                for (part, anchor, width) in [(1, drums, 1.), (2, tonal, 2.), (3, handoff, 0.25)] {
+                let bass_anchor = (handoff - 0.0625).max(0.25);
+                for (part, anchor, width) in
+                    [(1, drums, 1.), (2, tonal, 2.), (3, bass_anchor, 0.0625)]
+                {
                     let end = (anchor + width).min(n);
                     shape[0][part] = Fade { start: anchor, end };
                     shape[1][part] = shape[0][part];
                 }
-                for (voice_out, voice_in) in voices::pairs(voices, tonal, handoff, harmonic, manual)
-                {
+                for (voice_out, voice_in) in voices::pairs(voices, tonal, handoff, harmonic) {
                     let mut shape = shape;
                     shape[0][0] = voice_out;
                     shape[1][0] = voice_in;
@@ -151,7 +160,7 @@ pub(super) fn generate(
                     let shapes = if manual {
                         vec![shape]
                     } else {
-                        phrasing::shapes(
+                        phrasing::shapes_with_arrival(
                             &mut windows,
                             p,
                             ctx,
@@ -159,6 +168,7 @@ pub(super) fn generate(
                             &voices[1],
                             tonality,
                             protected,
+                            arrival,
                             n,
                         )
                     };

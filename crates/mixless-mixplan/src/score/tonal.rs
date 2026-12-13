@@ -64,11 +64,14 @@ pub(crate) fn measured_shift(
         .filter_map(|n| {
             let target = n as f32 + detune;
             let shift = target - pb;
-            (shift.abs() > 0.5 && target.abs() <= super::MAX_KEY_SHIFT + 0.5)
+            (shift.abs() > 0.5 && target.abs() <= super::MAX_KEY_SHIFT)
                 .then(|| overlap_dissonance(a, b, ra, rb, pa, target).map(|d| (shift, d)))
                 .flatten()
         })
-        .filter(|(_, d)| *d <= DISSONANT - 0.02 && native - *d >= 0.03)
+        .filter(|(_, d)| {
+            (*d <= DISSONANT - 0.02 && native - *d >= 0.03)
+                || (native >= 0.20 && *d <= DISSONANT && native - *d >= 0.06)
+        })
         .min_by(|x, y| (x.1 + 0.005 * x.0.abs()).total_cmp(&(y.1 + 0.005 * y.0.abs())))
         .map(|(shift, _)| shift)
 }
@@ -130,6 +133,28 @@ pub(crate) fn overlap_dissonance(
     }
     // Half the window must be observed; silence cannot certify a blend.
     (count >= 16).then(|| sum / count as f32)
+}
+
+/// Allow a quiet pitched release only with measured support at the actual
+/// sounding offsets. A missing frame is not a low dissonance measurement.
+/// A confident local key conflict cannot be excused by a shared chord.
+pub(crate) fn tonal_tail_supported(
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    ra: (f32, f32),
+    rb: (f32, f32),
+    pa: f32,
+    pb: f32,
+) -> bool {
+    if crate::musical::percussion_only(a, ra.0, ra.1)
+        || crate::musical::percussion_only(b, rb.0, rb.1)
+    {
+        return true;
+    }
+    if !overlap_dissonance(a, b, ra, rb, pa, pb).is_some_and(|d| d <= DISSONANT) {
+        return false;
+    }
+    !matches!(overlap_key_match(a,b,ra,rb,pa,pb), Some((key,shift,true)) if key < 0.85 || shift != 0.)
 }
 
 /// Compare simultaneous local contexts, splitting at boundaries on either
@@ -221,7 +246,7 @@ pub(crate) fn overlap_key_match(
     let shift = (-6..=6)
         .filter_map(|n| {
             let target = n as f32 + detune;
-            (target.abs() <= super::MAX_KEY_SHIFT + 0.5 && fit(target).1).then_some(target - pb)
+            (target.abs() <= super::MAX_KEY_SHIFT && fit(target).1).then_some(target - pb)
         })
         .min_by(|a, b| a.abs().total_cmp(&b.abs()));
     Some(match shift {
@@ -354,5 +379,41 @@ mod tests {
         let exact = tonal_profile(&t, 8.1, 15.9);
         assert_eq!(exact.candidates[0].camelot, "2B");
         assert_eq!(exact.candidates.len(), 3);
+    }
+
+    #[test]
+    fn measured_shift_rescues_severe_carried_pitch_clash_within_dissonant_ceiling() {
+        // Energy-domain diatonic chroma (realistic sparse scale energy, where
+        // compatible keys measure ~0.14 — between 0.13 and DISSONANT=0.15 — and
+        // a carried-pitch tritone collision measures >0.25).
+        let diatonic = [
+            6.0, 0.45, 2.4, 0.45, 4.2, 3.1, 0.4, 5.1, 0.45, 2.6, 0.45, 1.9,
+        ];
+        let rot =
+            |root: usize| -> [f32; 12] { std::array::from_fn(|i| diatonic[(i + 12 - root) % 12]) };
+        let mut a = track(&[0, 0]);
+        let mut b = track(&[7, 7]);
+        for f in &mut a.tonal_frames {
+            f.chroma = rot(0); // +1 carried => sounding C#/Db (root 1)
+        }
+        for f in &mut b.tonal_frames {
+            f.chroma = rot(7); // native G (root 7, tritone against C#/Db)
+        }
+        let native_d = overlap_dissonance(&a, &b, (0., 16.), (0., 16.), 1., 0.).unwrap();
+        assert!(
+            native_d >= 0.20,
+            "expected severe tritone clash, got {native_d}"
+        );
+        let shift = measured_shift(&a, &b, (0., 16.), (0., 16.), 1., 0.);
+        assert!(
+            shift.is_some(),
+            "expected measured_shift to rescue clash (native={native_d})"
+        );
+        let target = shift.unwrap();
+        let shifted_d = overlap_dissonance(&a, &b, (0., 16.), (0., 16.), 1., target).unwrap();
+        assert!(
+            shifted_d > DISSONANT - 0.02 && shifted_d <= DISSONANT && native_d - shifted_d >= 0.06,
+            "expected rescue inside (0.13, 0.15], got shifted_d={shifted_d} from native_d={native_d}"
+        );
     }
 }

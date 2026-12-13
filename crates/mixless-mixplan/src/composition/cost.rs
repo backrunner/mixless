@@ -503,13 +503,14 @@ impl Prepared {
         // gains for pass 2. Any `Shared` failure makes every drum variant
         // infeasible, so returning `Err(Rejection::Shared)` immediately skips
         // all `power`, `highpass`, and `log10f` work on rejected shapes.
-        let mut stack_gains = [[[0f32; 4]; 2]; 130];
+        // Avoid zeroing 4 KB of stack on every call when Pass 1 may reject early.
+        let mut stack_gains = [std::mem::MaybeUninit::<[[f32; 4]; 2]>::uninit(); 130];
         let mut heap_gains = if len > stack_gains.len() {
-            vec![[[0f32; 4]; 2]; len]
+            vec![std::mem::MaybeUninit::<[[f32; 4]; 2]>::uninit(); len]
         } else {
             Vec::new()
         };
-        let all_gains: &mut [[[f32; 4]; 2]] = if len <= stack_gains.len() {
+        let all_gains: &mut [std::mem::MaybeUninit<[[f32; 4]; 2]>] = if len <= stack_gains.len() {
             &mut stack_gains[..len]
         } else {
             &mut heap_gains
@@ -527,12 +528,12 @@ impl Prepared {
                 }
                 previous = f.u;
                 if f.u >= min_start {
-                    all_gains[i] = [
+                    all_gains[i].write([
                         [1., eval_fade_exact(shape[0][1], f.u, true), 1., 1.],
                         [0., eval_fade_exact(shape[1][1], f.u, false), 0., 0.],
-                    ];
+                    ]);
                 } else {
-                    all_gains[i] = [[1.; 4], [0.; 4]];
+                    all_gains[i].write([[1.; 4], [0.; 4]]);
                 }
                 continue;
             }
@@ -547,12 +548,12 @@ impl Prepared {
                 }
                 previous = f.u;
                 if f.u < max_end {
-                    all_gains[i] = [
+                    all_gains[i].write([
                         [0., eval_fade_exact(shape[0][1], f.u, true), 0., 0.],
                         [1., eval_fade_exact(shape[1][1], f.u, false), 1., 1.],
-                    ];
+                    ]);
                 } else {
-                    all_gains[i] = [[0.; 4], [1.; 4]];
+                    all_gains[i].write([[0.; 4], [1.; 4]]);
                 }
                 continue;
             }
@@ -633,8 +634,11 @@ impl Prepared {
                 absent = 0.;
             }
             previous = f.u;
-            all_gains[i] = g;
+            all_gains[i].write(g);
         }
+        // SAFETY: Pass 1 wrote every element `0..len` before reaching Pass 2.
+        let all_gains: &[[[f32; 4]; 2]] =
+            unsafe { std::slice::from_raw_parts(all_gains.as_ptr().cast(), len) };
         // Pass 2: routed power, level gate, and masking cost.
         let mut cost = 0.;
         for (i, data) in self.data.iter().enumerate() {

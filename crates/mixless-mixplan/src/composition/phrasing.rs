@@ -1,8 +1,12 @@
 //! Choose the nearest phrase exchange that fits key, voice and peak constraints.
-use super::{bar_at, Fade, Shape};
+#[cfg(test)]
+use super::bar_at;
+use super::{Fade, Shape};
 use crate::{score::Tonality, PlanContext};
 use mixless_protocol::MixPlan;
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shapes(
     windows: &mut crate::melody::Search<'_>,
     p: &MixPlan,
@@ -13,6 +17,28 @@ pub(super) fn shapes(
     protected: f32,
     n: f32,
 ) -> Vec<Shape> {
+    let arrival = crate::drops::peaks(ctx.incoming)
+        .iter()
+        .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
+        .map(|peak| bar_at(&p.incoming_source, peak.0))
+        .fold(n, f32::min);
+    shapes_with_arrival(
+        windows, p, ctx, shape, voices, tonality, protected, arrival, n,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shapes_with_arrival(
+    windows: &mut crate::melody::Search<'_>,
+    p: &MixPlan,
+    ctx: &PlanContext<'_>,
+    shape: Shape,
+    voices: &[Fade],
+    tonality: Tonality,
+    protected: f32,
+    arrival: f32,
+    n: f32,
+) -> Vec<Shape> {
     let harmonic = tonality == Tonality::Compatible;
     // Without a confirmed key the incoming melody may start under the last
     // outgoing bars; the fitted cost limits their shared audible time.
@@ -21,18 +47,22 @@ pub(super) fn shapes(
     } else {
         1.
     };
-    let arrival = crate::drops::peaks(ctx.incoming)
-        .iter()
-        .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
-        .map(|peak| bar_at(&p.incoming_source, peak.0))
-        .fold(n, f32::min);
     let out = shape[0][2];
     let mut result = Vec::new();
     let structural = windows.windows(true, (out.start, out.end));
     let notes = windows.note_windows(true, (out.start, out.end));
-    for (start, end) in [structural, notes]
-        .into_iter()
-        .flat_map(|fs| fs.into_iter().filter(|f| f.1 >= protected - 0.05).take(4))
+    for (start, end) in structural
+        .iter()
+        .copied()
+        .filter(|f| f.1 >= protected - 0.05)
+        .take(4)
+        .chain(
+            notes
+                .iter()
+                .copied()
+                .filter(|f| f.1 >= protected - 0.05)
+                .take(4),
+        )
     {
         let gate = if harmonic {
             0.
@@ -57,15 +87,20 @@ pub(super) fn shapes(
             .then_some((arrival, arrival));
         // Compatible keys may reveal B anywhere; otherwise B waits for the lead.
         let earliest = if harmonic { gate } else { arrival_start };
-        for (input_start, input_end) in [incoming, notes]
-            .into_iter()
-            .flat_map(|fs| {
-                fs.into_iter()
-                    .filter(|f| {
-                        f.0 >= earliest.max(p.incoming_start_bar) - 0.001 && f.1 <= arrival + 0.01
-                    })
-                    .take(4)
-            })
+        let min_in = earliest.max(p.incoming_start_bar) - 0.001;
+        let max_in = arrival + 0.01;
+        for (input_start, input_end) in incoming
+            .iter()
+            .copied()
+            .filter(|f| f.0 >= min_in && f.1 <= max_in)
+            .take(4)
+            .chain(
+                notes
+                    .iter()
+                    .copied()
+                    .filter(|f| f.0 >= min_in && f.1 <= max_in)
+                    .take(4),
+            )
             .chain(landing)
         {
             let mut candidate = shape;

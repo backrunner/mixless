@@ -8,13 +8,13 @@ mod regressions;
 
 use crate::cursor::PolylineCursor;
 
+// Exact `((1. + (600. / 20000.0f32).powi(4)) * (1. + (20.0f32 / 600.).powi(4))).sqrt()`.
+const NEUTRAL_MID_DENOM: f32 = f32::from_bits(0x3f800008);
+
 #[inline]
 fn mid_filter_denom(lp: f32, hp: f32) -> f32 {
     if lp == 20000. && hp == 20. {
-        static NEUTRAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        return *NEUTRAL.get_or_init(|| {
-            ((1. + (600. / 20000.0f32).powi(4)) * (1. + (20.0f32 / 600.).powi(4))).sqrt()
-        });
+        return NEUTRAL_MID_DENOM;
     }
     let lp = lp.max(20.);
     let hp = hp.max(20.);
@@ -108,6 +108,14 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
 }
 
 pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
+    preserved_inner(p, ctx, true)
+}
+
+pub(crate) fn preserved_without_melody(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
+    preserved_inner(p, ctx, false)
+}
+
+fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bool {
     let outgoing_override = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate)
         .is_some()
         || p.lanes.loop_a.is_some();
@@ -120,7 +128,7 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
             && (crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_some()
                 || !crate::vocals::continues(ctx.incoming, p.t_in_b));
     }
-    if !crate::melody::preserved(p, ctx) {
+    if check_melody && !crate::melody::preserved(p, ctx) {
         return false;
     }
     // The incoming singer must enter at a complete breath too. A safe source
@@ -312,8 +320,12 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
             .iter()
             .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05)
         {
-            let reference = 10f32.powf(crate::level::unmixed(a, sec) / 10.);
-            let heard = 10f32.powf(crate::level::at(p, a, ctx.incoming, u) / 10.);
+            let reference = crate::level::routed::source_unmixed_a_power(p, a, ctx.incoming, u)
+                .unwrap_or_else(|| 10f32.powf(crate::level::unmixed(a, sec) / 10.));
+            let heard: f32 = crate::level::deck_power(p, a, ctx.incoming, u)
+                .iter()
+                .sum::<f32>()
+                .max(1e-12);
             power_window[count % 16] = [reference, heard];
             count += 1;
             // A single kick or one short pause is not sustained energy loss.
@@ -336,6 +348,12 @@ pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
 mod tests {
     use super::*;
     use mixless_protocol::{MixPlanSummary, Polyline, Section, SectionLabel as S, StrategyId};
+    #[test]
+    fn neutral_mid_denom_matches_formula_bit_for_bit() {
+        let exact = ((1. + (600. / 20000.0f32).powi(4)) * (1. + (20.0f32 / 600.).powi(4))).sqrt();
+        assert_eq!(NEUTRAL_MID_DENOM.to_bits(), exact.to_bits());
+    }
+
     #[test]
     fn a_peak_can_exchange_for_equal_energy_but_cannot_fade_into_a_quiet_intro() {
         let mut a = crate::tests::track(1, 120., "8A", S::Drop, 64, 0.9, 0.2);

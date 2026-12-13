@@ -19,6 +19,7 @@ pub mod constraints;
 mod continuity;
 mod cursor;
 mod drops;
+mod drum_build;
 mod duration;
 mod energy;
 mod experience;
@@ -33,6 +34,7 @@ mod melody;
 mod melody_release;
 mod memo;
 mod musical;
+mod naturalness;
 pub mod order;
 mod part_routing;
 pub mod performance;
@@ -40,6 +42,7 @@ mod phrasing;
 mod pitch_recovery;
 mod policy;
 mod recovery;
+mod regime;
 mod rhythm;
 mod ride;
 mod scheduling;
@@ -49,6 +52,7 @@ mod send_fx;
 mod smooth;
 mod spectrum;
 mod stem_mix;
+mod tempo_masking;
 mod tempo_recovery;
 mod varispeed;
 mod vocals;
@@ -190,6 +194,8 @@ impl Planner {
     }
 
     pub fn plan_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
         self.plan_choices(ctx, false).remove(0)
     }
 
@@ -215,6 +221,8 @@ impl Planner {
     /// Called only after the complete bounded policy failed. Keep its cache
     /// separate by not writing supplemental results into bounded plan memo.
     fn expanded_plan(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
         with_evidence(ctx, self.options.stem_playback, || {
             self.finish_plan(ctx, self.plan_next_base(ctx, None, true))
         })

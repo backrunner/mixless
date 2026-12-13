@@ -82,8 +82,13 @@ pub(super) fn find(
             // A quiet vocal leak is harmless; an active foreground voice is
             // not. Ratio and level comparisons share the source's gain.
             if frames.iter().any(|f| {
-                f.vocal_activity > 0.2 && f.rms[0] > 0.063 * (f.rms[1] + f.rms[2]).max(1e-8)
-            }) {
+                f.vocal_activity > 0.15 && f.rms[0] > 0.05 * (f.rms[1] + f.rms[2]).max(1e-8)
+            }) || t
+                .bars
+                .iter()
+                .filter(|b| b.start_sec < end - 0.02 && b.end_sec > start + 0.02)
+                .any(|b| b.vocal_confidence.is_some_and(|v| v >= 0.35))
+            {
                 continue;
             }
             let move_start = start + (end - start) * 0.2;
@@ -118,9 +123,8 @@ pub(super) fn find(
                     sustained = 0.;
                 }
             }
-            if (held_note || held(StemKind::Instruments) || held(StemKind::Bass))
-                && (shift > 1. || seconds * 0.6 < shift * 7.5)
-            {
+            let sustained_bed = held_note || held(StemKind::Instruments) || held(StemKind::Bass);
+            if sustained_bed && (shift > 1. || seconds * 0.6 < shift * 7.5) {
                 continue;
             }
             let mut context: Vec<_> = t
@@ -158,7 +162,10 @@ pub(super) fn find(
             if mean > reference * std::f32::consts::FRAC_1_SQRT_2 {
                 continue;
             }
-            let risk = mean / reference + 0.01 * seconds + 0.002 * (start - from) / rate;
+            let risk = mean / reference
+                + 0.01 * seconds
+                + 0.002 * (start - from) / rate
+                + if sustained_bed { 0.9 } else { 0. };
             let candidate = Window { start, end, risk };
             if best.is_none_or(|old| risk < old.risk) {
                 best = Some(candidate);

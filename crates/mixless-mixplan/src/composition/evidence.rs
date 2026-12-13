@@ -10,56 +10,61 @@ pub(super) struct Frame {
 
 pub(super) fn frames(p: &MixPlan, ctx: &PlanContext<'_>) -> Option<Vec<Frame>> {
     let n = p.summary.as_ref()?.length_bars as f32;
-    (0..=128)
-        .map(|i| {
-            let u = n * i as f32 / 128.;
-            let mut bands = [[[0.; 3]; 4]; 2];
-            let mut voice = [0f32; 2];
-            for (d, t, source) in [
-                (0, ctx.outgoing, &p.outgoing_source),
-                (1, ctx.incoming, &p.incoming_source),
-            ] {
-                // A delayed deck has no audible power before its source clock
-                // starts. Sampling its parked source position would invent a
-                // replacement bed and reward a gap that playback cannot fill.
-                if d == 1 && u + 0.0001 < p.incoming_start_bar {
-                    continue;
-                }
-                t.stems.as_ref()?;
-                for j in 0..5 {
-                    let sec = (source.sample(u) + (j as f32 - 2.) * 0.05)
-                        .clamp(0., t.duration_sec - 0.001);
-                    let (f, power) = crate::level::evidence::frame(t, sec)?;
-                    voice[d] = voice[d].max(f.vocal_activity);
-                    if let Some(bass_db) = f.bass_band_db {
-                        // True 4-stem measurement: separate bass from upper instruments.
+    ctx.outgoing.stems.as_ref()?;
+    let mut out_c = crate::cursor::PolylineCursor::new(&p.outgoing_source);
+    let mut in_c = crate::cursor::PolylineCursor::new(&p.incoming_source);
+    let mut clk_c = crate::cursor::PolylineCursor::new(&p.clock);
+    let mut result = Vec::with_capacity(129);
+    for i in 0..=128 {
+        let u = n * i as f32 / 128.;
+        let mut bands = [[[0.; 3]; 4]; 2];
+        let mut voice = [0f32; 2];
+        for d in 0..2 {
+            // A delayed deck has no audible power before its source clock
+            // starts. Sampling its parked source position would invent a
+            // replacement bed and reward a gap that playback cannot fill.
+            if d == 1 && u + 0.0001 < p.incoming_start_bar {
+                continue;
+            }
+            let (t, base_sec) = if d == 0 {
+                (ctx.outgoing, out_c.sample(u))
+            } else {
+                (ctx.incoming, in_c.sample(u))
+            };
+            t.stems.as_ref()?;
+            let max_sec = t.duration_sec - 0.001;
+            for j in 0..5 {
+                let sec = (base_sec + (j as f32 - 2.) * 0.05).clamp(0., max_sec);
+                let (f, power, bass) = crate::level::evidence::frame_with_bass(t, sec)?;
+                voice[d] = voice[d].max(f.vocal_activity);
+                if let Some(bass_p) = bass {
+                    // True 4-stem measurement: separate bass from upper instruments.
+                    for band in 0..3 {
+                        bands[d][0][band] += power[0][band] / 5.;
+                        bands[d][1][band] += power[1][band] / 5.;
+                        let inst_p = (power[2][band] - bass_p[band]).max(0.);
+                        bands[d][2][band] += inst_p / 5.;
+                        bands[d][3][band] += bass_p[band] / 5.;
+                    }
+                } else {
+                    for part in 0..3 {
                         for band in 0..3 {
-                            bands[d][0][band] += power[0][band] / 5.;
-                            bands[d][1][band] += power[1][band] / 5.;
-                            let bass_p = 10f32.powf(bass_db[band] / 10.);
-                            let inst_p = (power[2][band] - bass_p).max(0.);
-                            bands[d][2][band] += inst_p / 5.;
-                            bands[d][3][band] += bass_p / 5.;
-                        }
-                    } else {
-                        for part in 0..3 {
-                            for band in 0..3 {
-                                // Legacy 3-group payload: low instruments act as bass proxy.
-                                let s = if part == 2 && band == 0 { 3 } else { part };
-                                bands[d][s][band] += power[part][band] / 5.;
-                            }
+                            // Legacy 3-group payload: low instruments act as bass proxy.
+                            let s = if part == 2 && band == 0 { 3 } else { part };
+                            bands[d][s][band] += power[part][band] / 5.;
                         }
                     }
                 }
             }
-            Some(Frame {
-                u,
-                sec: p.clock.sample(u),
-                bands,
-                voice,
-            })
-        })
-        .collect()
+        }
+        result.push(Frame {
+            u,
+            sec: clk_c.sample(u),
+            bands,
+            voice,
+        });
+    }
+    Some(result)
 }
 
 /// Fade only while the singer is resting. A low frame between consonants or
