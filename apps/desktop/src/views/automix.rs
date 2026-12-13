@@ -47,6 +47,7 @@ pub(crate) struct Transition {
     name: &'static str,
     status: String,
     paused: bool,
+    modified: bool,
     phase: String,
     windows: [String; 2],
     parameters: [String; 3],
@@ -154,6 +155,7 @@ impl Transition {
             name,
             status,
             paused: snapshot.automix_paused,
+            modified: snapshot.automix_modified,
             phase,
             windows,
             parameters,
@@ -225,11 +227,12 @@ impl UiState {
                 .tooltip(move |_, cx| cx.new(|_| TextTip(status.clone())).into())
                 .into_any_element();
         };
-        let live = if transition.paused {
+        let live = if transition.paused || transition.modified {
             theme::WARN
         } else {
             theme::LED_GREEN
         };
+        let manual_restore = transition.modified && !transition.paused;
         let segment = |color, text: &'static str| div().flex_none().text_color(color).child(text);
         let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
         let measured_anchor = anchor.clone();
@@ -253,6 +256,14 @@ impl UiState {
             .border_color(theme::with_alpha(live, 0.3))
             .bg(theme::with_alpha(live, 0.06))
             .text_size(px(if compact { 8. } else { 10. }))
+            .when(transition.modified, |el| {
+                el.block_mouse_except_scroll()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.restore_automix();
+                        cx.notify();
+                    }))
+            })
             .hover(|s| {
                 s.border_color(theme::with_alpha(live, 0.55))
                     .bg(theme::with_alpha(live, 0.12))
@@ -281,6 +292,14 @@ impl UiState {
                                     .text_color(theme::TEXT)
                                     .child(transition.status.clone()),
                             ),
+                        )
+                    })
+                    .when(manual_restore, |row| {
+                        row.child(
+                            gpui::svg()
+                                .path("icons/restore.svg")
+                                .size(px(if compact { 9. } else { 10. }))
+                                .text_color(live),
                         )
                     }),
             )

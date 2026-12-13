@@ -179,6 +179,7 @@ fn tooltip_wraps_stages_inside_its_surface(cx: &mut TestAppContext) {
         transition,
         gap: 12.,
         stale: false,
+        state: None,
         _subscription: None,
     });
     cx.simulate_resize(size(px(1180.), px(760.)));
@@ -448,4 +449,156 @@ fn loading_status_fits_its_content_and_keeps_toolbar_controls_visible(cx: &mut T
     // GPUI retains old debug selectors across frames; measure the current row.
     assert!(cx.debug_bounds("automix-status").unwrap().size.width < px(45.));
     assert!(cx.debug_bounds("automix-status").unwrap().size.width < long - px(50.));
+}
+
+#[gpui::test]
+fn manual_transition_chip_and_tooltip_button_restore_automix(cx: &mut TestAppContext) {
+    use mixless_protocol::Command;
+    struct Surface {
+        state: gpui::Entity<UiState>,
+        tip: gpui::Entity<AutomixTip>,
+    }
+    impl gpui::Render for Surface {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .child(self.state.update(cx, |s, cx| {
+                    s.render_topbar(window.viewport_size().width.into(), cx)
+                }))
+                .child(self.tip.clone())
+        }
+    }
+
+    let (_temp, core, ids) = crate::automix::tests::fixture();
+    for (deck, id) in [(DeckId::A, ids[0]), (DeckId::B, ids[1])] {
+        crate::analysis::load(&core, deck, id, &|| true).unwrap();
+    }
+    core.engine
+        .dispatch(Command::SetCrossfader { value: -1. })
+        .unwrap();
+    core.engine
+        .dispatch(Command::PlayPause { deck: DeckId::A })
+        .unwrap();
+    let mut armed = plan();
+    armed.summary.as_mut().unwrap().pair = (ids[0], ids[1]);
+    armed.stages.truncate(2);
+    armed.t_in_a = 1.0;
+    armed.t_out_a = 3.0;
+    armed.t_in_b = 0.0;
+    armed.t_end_b = 2.0;
+    armed.clock.nodes = vec![(0.0, 0.0), (8.0, 2.0)];
+    armed.outgoing_source.nodes = vec![(0.0, 1.0), (8.0, 3.0)];
+    armed.incoming_source.nodes = vec![(0.0, 0.0), (8.0, 2.0)];
+    armed.lanes.xfader.nodes = vec![(0.0, -1.0), (8.0, 1.0)];
+    armed.lanes.gain_a.nodes = vec![(0.0, 0.0), (7.9, 0.0), (8.0, -96.0)];
+    armed.lanes.gain_b = Polyline::constant(0.0);
+    armed.lanes.rate_a = Polyline::constant(1.0);
+    armed.lanes.rate_b = Polyline::constant(1.0);
+    for lane in [
+        &mut armed.lanes.eq_a.low,
+        &mut armed.lanes.eq_a.mid,
+        &mut armed.lanes.eq_a.high,
+        &mut armed.lanes.eq_b.low,
+        &mut armed.lanes.eq_b.mid,
+        &mut armed.lanes.eq_b.high,
+        &mut armed.lanes.pitch_a,
+        &mut armed.lanes.pitch_b,
+        &mut armed.lanes.fx_send_a,
+        &mut armed.lanes.fx_send_b,
+    ] {
+        *lane = Polyline::constant(0.0);
+    }
+    armed.lanes.filter_a.lp_hz = Polyline::constant(20_000.0);
+    armed.lanes.filter_b.lp_hz = Polyline::constant(20_000.0);
+    armed.lanes.filter_a.hp_hz = Polyline::constant(20.0);
+    armed.lanes.filter_b.hp_hz = Polyline::constant(20.0);
+    core.engine.load_plan_on(armed, DeckId::A).unwrap();
+
+    // Master adjustments must never flip AutoMix into Manual.
+    core.engine
+        .dispatch(Command::SetMaster { value: 0.5 })
+        .unwrap();
+    core.engine
+        .dispatch(Command::SetMasterGain { db: -2.0 })
+        .unwrap();
+    assert!(!core.engine.snapshot().automix_modified);
+
+    // Take over a planned lane -> Manual mode.
+    core.engine
+        .dispatch(Command::SetChannelFader {
+            deck: DeckId::A,
+            value: 0.4,
+        })
+        .unwrap();
+    assert!(core.engine.snapshot().automix_modified);
+
+    let state = cx.new(|cx| {
+        let mut s = UiState::new(core.clone(), cx);
+        s.automix_active = true;
+        s.snapshot = core.engine.snapshot();
+        s.automix_plan = core.engine.automix_plan(s.snapshot.automix_plan_id);
+        s
+    });
+    let tip = cx.new(|cx| {
+        AutomixTip::new(
+            state.read(cx).transition().unwrap(),
+            12.,
+            state.downgrade(),
+            cx,
+        )
+    });
+    let (surface, cx) = cx.add_window_view(|_, _| Surface {
+        state: state.clone(),
+        tip: tip.clone(),
+    });
+    cx.simulate_resize(size(px(1280.), px(900.)));
+    cx.run_until_parked();
+
+    assert_eq!(
+        state.read_with(cx, |s, _| s.transition().unwrap().status),
+        "Manual"
+    );
+    let detail = cx.debug_bounds("automix-detail").unwrap();
+    let resume_btn = cx.debug_bounds("automix-resume-auto").unwrap();
+    assert!(resume_btn.right() <= detail.right() - px(12.));
+
+    // 1. Clicking the toolbar Manual chip restores AutoMix directly.
+    let chip = cx.debug_bounds("automix-transition").unwrap();
+    cx.simulate_click(chip.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!core.engine.snapshot().automix_modified);
+    assert!(state.read_with(cx, |s, _| !s.snapshot.automix_modified
+        && s.transition_window(DeckId::A).is_some()));
+    assert_ne!(
+        tip.read_with(cx, |t, _| t.transition.status.clone()),
+        "Manual"
+    );
+
+    // 2. Taking over again and clicking Resume Auto in the tooltip also restores AutoMix.
+    core.engine
+        .dispatch(Command::SetCrossfader { value: 0.2 })
+        .unwrap();
+    state.update(cx, |s, cx| {
+        s.snapshot = core.engine.snapshot();
+        cx.notify();
+    });
+    surface.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(
+        tip.read_with(cx, |t, _| t.transition.status.clone()),
+        "Manual"
+    );
+    let resume_btn = cx.debug_bounds("automix-resume-auto").unwrap();
+    cx.simulate_click(resume_btn.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(!core.engine.snapshot().automix_modified);
+    assert_ne!(
+        tip.read_with(cx, |t, _| t.transition.status.clone()),
+        "Manual"
+    );
 }

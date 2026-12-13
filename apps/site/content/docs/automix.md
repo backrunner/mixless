@@ -32,13 +32,13 @@ mixless compares entry and exit regions using local tempo, phrase boundaries, ke
 
 For overlaps, AutoMix checks the sounding keys in the transition windows, including carried pitch and effect tails. When the evidence supports a match, it transposes the incoming track before it becomes audible, choosing the nearest compatible key within two semitones of the recording and preferring a single semitone. The pitch stays fixed through the overlap. Vocal rides also compare the transposed notes. Keys further apart are not transposed; these and uncertain harmony use a separated drum layer, filtered transition, or cut instead.
 
-A track played faster with **KEY LOCK** off also sounds higher; about 6% is one semitone. When the tempo an overlap holds the incoming track at is itself the transposition the keys need, within 10 cents, AutoMix plays that track with KEY LOCK off instead of stretching and shifting it. The deck's key badge shows the sounding key.
+A track played faster with **KEY LOCK** off also sounds higher; about 6% is one semitone. AutoMix can turn KEY LOCK off when a steady overlap tempo gives the incoming track the required pitch within 10 cents and leaves enough time for a full return to its recorded speed. The deck's key badge shows the sounding key.
 
 During solo playback, AutoMix can move the track back toward its original pitch in a measured, quieter passage. It considers the following track's key and departure window, then chooses a full or partial restoration with a smooth pitch curve, filter, EQ and available stems. Active vocals, held vocal notes, peaks and insufficient time prevent the move; sustained instrumental beds allow only a smaller, slower adjustment. Without a suitable window, the current pitch carries forward. Manual tuning stays authoritative. Taking over a masking control or pressing SKIP holds the pitch actually reached, which is used when planning the next handoff.
 
 Beat-matching can leave the incoming track faster or slower than recorded. Once it plays alone, AutoMix glides it back to its own tempo at the slow rate used inside transitions; a 12% change takes about a minute. It keeps part of the change, up to 6%, only when the following track needs a move in the same direction. A short remaining track gets a partial correction. Changing the tempo yourself takes over, and SKIP moves straight to the tempo the glide was heading for.
 
-A track playing with KEY LOCK off returns all the way to its own tempo, and its pitch returns with it at no more than about 6 cents a second. KEY LOCK switches back on once the track is at its recorded speed. SKIP during this glide holds the tempo and pitch reached, with KEY LOCK left off.
+When AutoMix turns KEY LOCK off, the track glides back to its recorded speed and pitch at about 6 cents a second or less. If the track is too short for that glide, AutoMix keeps KEY LOCK on from the start and adjusts tempo independently of the matched pitch. KEY LOCK switches back on once the track is at its recorded speed. SKIP during this glide holds the tempo and pitch reached, with KEY LOCK left off.
 
 | Technique | Musical purpose |
 | --- | --- |
@@ -74,7 +74,7 @@ When tempos are too far apart to beat-match, prepared stems let AutoMix fit sepa
 
 ## Take control
 
-**PAUSE**, **RESUME**, and **SKIP** are available while a plan runs. Adjusting a fader, EQ, or filter takes over that lane only. Loading a track manually takes over from AutoMix.
+**PAUSE**, **RESUME**, and **SKIP** are available while a plan runs. Adjusting a fader, EQ, or filter takes over that lane only; click the **Manual** transition status or **Resume Auto** in its detail popover to glide overridden lanes back to AutoMix. Master volume, gain, and master processing do not interrupt AutoMix. Loading a track manually takes over from AutoMix.
 
 AutoMix can add temporary gain during a sustained overlap that loses energy. The deck's **AUTO +…** display shows this compensation; manual changes take control and compensation returns to zero after the mix.
 

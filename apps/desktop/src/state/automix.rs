@@ -311,6 +311,14 @@ impl UiState {
         });
     }
 
+    pub fn restore_automix(&mut self) {
+        let current = self.core.engine.snapshot();
+        if current.automix_on && current.automix_modified {
+            self.dispatch(Command::RestoreAutomix);
+            self.snapshot = self.core.engine.snapshot();
+        }
+    }
+
     pub fn stop_automix(&mut self) {
         let core = self.core.clone();
         let _commit = core.automix_commit.lock().expect("automix commit");
