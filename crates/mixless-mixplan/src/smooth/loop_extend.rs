@@ -265,7 +265,7 @@ pub(super) fn rescue(ctx: &PlanContext<'_>, options: &PlannerOptions) -> Option<
                     .saturating_sub(skipped_major);
                 let late_excess = (bin / b.duration_sec.max(1.0) - 0.45).max(0.0);
                 let rank_score = (if forward_progression { 0.38 } else { 0.32 })
-                    + 0.05 * key
+                    + 0.05 * crate::score::applied_key_score(key, shift, 0.)
                     + 0.03 * (blend_bars / 8.0)
                     - crate::drops::penalty(a, exit_sec, options.outgoing_entry_sec) * 0.5
                     - 0.06 * skipped_major as f32

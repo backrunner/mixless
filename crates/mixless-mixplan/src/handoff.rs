@@ -3,7 +3,11 @@ use crate::PlanContext;
 use mixless_protocol::*;
 
 pub fn short_handoff(ctx: &PlanContext<'_>, earliest: f32) -> MixPlan {
-    let mut plan = handoff(ctx, earliest, None);
+    short_with_pitch(ctx, earliest, true)
+}
+
+pub(crate) fn short_with_pitch(ctx: &PlanContext<'_>, earliest: f32, allow_shift: bool) -> MixPlan {
+    let mut plan = handoff(ctx, earliest, None, allow_shift);
     plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
     plan
 }
@@ -91,9 +95,10 @@ pub fn quick_mix_out(
         },
         earliest,
         Some(target_out),
+        options.harmonic_key_shift,
     );
     if plan.failure_reason.is_some() {
-        plan = handoff(ctx, earliest, None);
+        plan = handoff(ctx, earliest, None, options.harmonic_key_shift);
     }
     plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
     plan
@@ -143,7 +148,12 @@ pub(crate) fn phrase_handoff(
                 && crate::drops::allows(a, *out, *out, options.outgoing_entry_sec, true)
         })
         .filter_map(|out| {
-            let mut plan = handoff(ctx, options.earliest_outgoing_sec, Some(out));
+            let mut plan = handoff(
+                ctx,
+                options.earliest_outgoing_sec,
+                Some(out),
+                options.harmonic_key_shift,
+            );
             let anchor_out = if plan.outgoing_source.nodes.is_empty() {
                 plan.t_out_a
             } else {
@@ -169,11 +179,6 @@ pub(crate) fn phrase_handoff(
                 {
                     return None;
                 }
-            }
-            if !options.harmonic_key_shift
-                && plan.incoming_offset_end.pitch_semitones != ctx.offset_b.pitch_semitones
-            {
-                return None;
             }
             plan.source_sample_rates = [a.sample_rate, ctx.incoming.sample_rate];
             let is_dry = plan
@@ -211,7 +216,12 @@ pub(crate) fn terminal_cut(plan: &MixPlan, track: &TrackAnalysis) -> bool {
     plan.summary.as_ref().is_some_and(|s| s.length_bars <= 1) && plan.t_out_a >= end - 0.05
 }
 
-fn handoff(ctx: &PlanContext<'_>, earliest: f32, internal_exit: Option<f32>) -> MixPlan {
+fn handoff(
+    ctx: &PlanContext<'_>,
+    earliest: f32,
+    internal_exit: Option<f32>,
+    allow_shift: bool,
+) -> MixPlan {
     let fail = || MixPlan {
         failure_reason: Some("No transition fits the remaining audio and mix cues".into()),
         ..Default::default()
@@ -513,10 +523,13 @@ fn handoff(ctx: &PlanContext<'_>, earliest: f32, internal_exit: Option<f32>) -> 
         },
         ..Default::default()
     };
+    // With unrelated tempos B joins only for the last beat. The earlier
+    // solo filter sweep carries no evidence about simultaneous harmony.
+    let overlap_start = plan.source_seconds_at(false, lead);
     let (key, shift, reliable) = crate::score::overlap_key_match(
         a,
         b,
-        (start, out),
+        (overlap_start, out),
         (input, plan.t_end_b),
         ctx.offset_a.pitch_semitones,
         ctx.offset_b.pitch_semitones,
@@ -531,8 +544,8 @@ fn handoff(ctx: &PlanContext<'_>, earliest: f32, internal_exit: Option<f32>) -> 
             ctx.offset_b.pitch_semitones,
         )
     });
-    let harmonic = reliable && key > 0.;
-    let tonal = !crate::musical::percussion_only(a, start, out)
+    let harmonic = reliable && key > 0. && (allow_shift || shift == 0.);
+    let tonal = !crate::musical::percussion_only(a, overlap_start, out)
         && !crate::musical::percussion_only(b, input, plan.t_end_b);
     if harmonic && tonal {
         plan.lanes.pitch_b = Polyline::constant(ctx.offset_b.pitch_semitones + shift);
@@ -806,7 +819,7 @@ mod tests {
                 offset_b: Default::default(),
             };
             ctx.offset_b.pitch_semitones = pitch;
-            let p = handoff(&ctx, 0., Some(32.));
+            let p = handoff(&ctx, 0., Some(32.), true);
             assert!(p.failure_reason.is_none());
             assert_eq!(p.t_out_a > 32., expected);
             assert_eq!(p.overlap_end_bar() > p.incoming_start_bar, expected);

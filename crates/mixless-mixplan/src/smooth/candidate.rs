@@ -236,36 +236,19 @@ pub(super) fn direct(
         (h ^ (h >> 29)) as u32
     };
     let resolve_tonal = |hold: bool| {
-        let (key, shift, key_reliable) = crate::score::overlap_key_match(
-            a,
-            b,
-            (start, end),
-            (bin, incoming_end.min(b.duration_sec)),
-            ctx.offset_a.pitch_semitones,
-            ctx.offset_b.pitch_semitones,
-        )
-        .unwrap_or_else(|| {
-            window_key_match(
-                a,
-                b,
-                end,
-                bin,
-                ctx.offset_a.pitch_semitones,
-                ctx.offset_b.pitch_semitones,
-            )
-        });
-        let measured = (options.harmonic_key_shift && !key_reliable && blend)
-            .then(|| {
-                crate::score::measured_shift(
-                    a,
-                    b,
-                    (start, end),
-                    (bin, incoming_end.min(b.duration_sec)),
-                    ctx.offset_a.pitch_semitones,
-                    ctx.offset_b.pitch_semitones,
-                )
-            })
-            .flatten();
+        let ra = (start, end);
+        let rb = (bin, incoming_end.min(b.duration_sec));
+        let pa = ctx.offset_a.pitch_semitones;
+        let pb = ctx.offset_b.pitch_semitones;
+        let local = crate::score::local_keys(a, b, ra, rb);
+        let (key, shift, key_reliable) = local.as_ref().map_or_else(
+            || window_key_match(a, b, end, bin, pa, pb),
+            |keys| keys.match_at(pa, pb),
+        );
+        let measured = local
+            .as_ref()
+            .filter(|_| options.harmonic_key_shift && !key_reliable && blend)
+            .and_then(|_| crate::score::measured_shift(a, b, ra, rb, pa, pb));
         let key_shift = if options.harmonic_key_shift && key_reliable && key > 0. {
             shift
         } else {
@@ -293,7 +276,15 @@ pub(super) fn direct(
             })
             .flatten();
         let harmonic = key_reliable && ((shift == 0. && key >= 0.85) || key_shift != 0.);
-        (key, key_shift, key_reliable, unlocked, harmonic)
+        let key = crate::score::applied_key_score(key, shift, key_shift);
+        (
+            key,
+            key_shift,
+            key_reliable,
+            unlocked,
+            harmonic,
+            measured.and(local),
+        )
     };
     let mut cached_tonal = None;
     if carry {
@@ -587,7 +578,7 @@ pub(super) fn direct(
     } else {
         (false, None)
     };
-    let (key, key_shift, key_reliable, unlocked, harmonic) =
+    let (key, key_shift, key_reliable, unlocked, harmonic, measured_keys) =
         cached_tonal.unwrap_or_else(|| resolve_tonal(hold));
     let timing::Timing {
         mut lanes,
@@ -1847,6 +1838,11 @@ pub(super) fn direct(
     }
     crate::drum_build::arrange(&mut plan, ctx, options);
     if plan.summary.as_ref()?.score <= minimum_score {
+        return miss!();
+    }
+    if measured_keys.is_some_and(|keys| {
+        !keys.permits_mix(&plan, a, b, plan.incoming_pitch_at(plan.incoming_start_bar))
+    }) {
         return miss!();
     }
     let known_groove = ((blend || loop_roll)

@@ -21,6 +21,21 @@ impl Planner {
         incoming_exit_cues: &[Cue],
         following_entry_cues: &[Cue],
     ) -> MixPlan {
+        Self::for_playback(self.ranked_with_following(
+            ctx,
+            following,
+            incoming_exit_cues,
+            following_entry_cues,
+        ))
+    }
+
+    pub(super) fn ranked_with_following(
+        &self,
+        ctx: &PlanContext<'_>,
+        following: Option<&TrackAnalysis>,
+        incoming_exit_cues: &[Cue],
+        following_entry_cues: &[Cue],
+    ) -> MixPlan {
         let tracks: Vec<_> = [Some(ctx.outgoing), Some(ctx.incoming), following]
             .into_iter()
             .flatten()
@@ -49,7 +64,7 @@ impl Planner {
         let Some(next) =
             following.filter(|t| t.tempo.global_bpm.is_finite() && t.tempo.global_bpm > 0.)
         else {
-            let mut plan = self.plan_next(ctx);
+            let mut plan = self.ranked_next(ctx);
             if plan.failure_reason.is_some()
                 && self.options.smooth
                 && self.options.strategy.is_none()
@@ -63,7 +78,7 @@ impl Planner {
             return plan;
         };
         if self.options.strategy.is_some() {
-            return self.plan_next(ctx);
+            return self.ranked_next(ctx);
         }
         let mut native = self.options.clone();
         native.harmonic_key_shift = false;
@@ -89,12 +104,12 @@ impl Planner {
             (
                 self.plan_choices(ctx, true),
                 if native_needed {
-                    native.plan_next(ctx)
+                    native.ranked_next(ctx)
                 } else {
                     empty()
                 },
                 if held_needed {
-                    held.plan_next(ctx)
+                    held.ranked_next(ctx)
                 } else {
                     empty()
                 },
@@ -103,12 +118,12 @@ impl Planner {
             let mut results = crate::order::parallel::map(3, |i| match i {
                 0 => self.plan_choices(ctx, true),
                 1 => vec![if native_needed {
-                    native.plan_next(ctx)
+                    native.ranked_next(ctx)
                 } else {
                     empty()
                 }],
                 _ => vec![if held_needed {
-                    held.plan_next(ctx)
+                    held.ranked_next(ctx)
                 } else {
                     empty()
                 }],
@@ -247,7 +262,11 @@ impl Planner {
             },
             ..*ctx
         };
-        let mut plan = crate::short_handoff(&prepared, self.options.earliest_outgoing_sec);
+        let mut plan = crate::handoff::short_with_pitch(
+            &prepared,
+            self.options.earliest_outgoing_sec,
+            self.options.harmonic_key_shift,
+        );
         // Only an actual boundary cut has a silent incoming deck throughout
         // the outgoing phrase. Never change an overlapping fallback's clock.
         if plan.failure_reason.is_some()

@@ -165,6 +165,88 @@ fn harmonic_matching_covers_blends_loops_and_tempo_gap_tails() {
 }
 
 #[test]
+fn a_dry_boundary_keeps_the_requested_tuning_after_the_tail_is_rejected() {
+    let a = track(1, 120., "8A", S::Outro, 64, 0.9, 0.2);
+    let b = track(2, 120., "3A", S::Intro, 64, 0.9, 0.2);
+    let ctx = PlanContext {
+        outgoing: &a,
+        incoming: &b,
+        cues_out: &[],
+        cues_in: &[],
+        offset_a: Default::default(),
+        offset_b: PerformanceOffset {
+            rate: 1.,
+            pitch_semitones: 0.25,
+        },
+    };
+    let planner = Planner::with_options(PlannerOptions {
+        harmonic_key_shift: true,
+        ..Default::default()
+    });
+    let mut p = planner.plan_next(&ctx);
+    assert_eq!(p.incoming_offset_end.pitch_semitones, -1.);
+    p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+    p.summary.as_mut().unwrap().length_bars = 0;
+    p.incoming_start_bar = 0.;
+    p.lanes.fx_send_a = mixless_protocol::Polyline::constant(0.3);
+    p.send_fx = Some(crate::send_fx::reverb(2.5));
+    // While a real effect tail is present the pitch match must survive.
+    let wet = planner.finish_plan(&ctx, p.clone());
+    assert!(wet.send_fx.is_some());
+    assert_eq!(wet.incoming_offset_end.pitch_semitones, -1.);
+    let mut incompatible = b.clone();
+    incompatible.camelot = Some("7B".into());
+    let dry = planner.finish_plan(
+        &PlanContext {
+            incoming: &incompatible,
+            ..ctx
+        },
+        p,
+    );
+    assert!(dry.send_fx.is_none());
+    assert_eq!(dry.incoming_offset_end.pitch_semitones, 0.25);
+    assert_eq!(dry.lanes.pitch_b.nodes, vec![(0., 0.25)]);
+}
+
+#[test]
+fn a_short_unsynced_handoff_only_matches_the_last_playing_beat() {
+    let mut a = track(1, 120., "8B", S::Outro, 64, 0.9, 0.2);
+    let mut b = track(2, 94., "3B", S::Intro, 64, 0.9, 0.2);
+    let major = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    let frame = |start_sec, end_sec, root: usize| mixless_protocol::TonalFrame {
+        start_sec,
+        end_sec,
+        chroma: std::array::from_fn(|i| major[(i + 12 - root) % 12]),
+    };
+    a.tonal_frames = vec![frame(0., 127.5, 1), frame(127.5, 128., 0)];
+    b.tonal_frames = vec![frame(0., b.duration_sec, 1)];
+    let out = [Cue {
+        index: 0,
+        frame: 128 * 48000,
+        kind: CueKind::Out,
+        user_set: true,
+    }];
+    let ctx = PlanContext {
+        outgoing: &a,
+        incoming: &b,
+        cues_out: &out,
+        cues_in: &[],
+        offset_a: Default::default(),
+        offset_b: Default::default(),
+    };
+    let p = short_handoff(&ctx, 124.);
+    assert!(p.failure_reason.is_none(), "{:?}", p.failure_reason);
+    assert_eq!(p.incoming_start_bar, 0.875);
+    assert_eq!(p.incoming_offset_end.pitch_semitones, -1.);
+    let disabled = crate::handoff::short_with_pitch(&ctx, 124., false);
+    assert!(disabled.failure_reason.is_none());
+    assert_eq!(disabled.incoming_start_bar, 1.);
+    assert_eq!(disabled.incoming_offset_end.pitch_semitones, 0.);
+}
+
+#[test]
 fn uncertain_emergency_handoff_never_crossfades_conflicting_keys() {
     let a = track(1, 120., "10A", S::Outro, 64, 0.9, 0.2);
     let mut b = track(2, 120., "7B", S::Intro, 64, 0.9, 0.2);

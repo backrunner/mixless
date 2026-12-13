@@ -4,19 +4,23 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 41;
+pub const ORDER_VERSION: u32 = 42;
 
 pub use mixless_protocol::SetArc;
 
-use crate::{Planner, PlannerOptions};
+use crate::{score::audible_tonal_clash_cost, Planner, PlannerOptions};
 use mixless_protocol::TrackAnalysis;
 
 /// Rough cost of mixing `a` into `b` from tempo, key and level alone; 0 is
 /// an ideal pair, about 1 needs a native-rate handoff. It breaks ties
 /// between planned transitions and picks which pairs are worth planning.
 pub fn transition_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
+    transition_cost_with_pitch(a, b, true)
+}
+
+fn transition_cost_with_pitch(a: &TrackAnalysis, b: &TrackAnalysis, allow_shift: bool) -> f32 {
     tempo_cost(a, b)
-        + key_cost(a, b)
+        + key_cost(a, b, allow_shift)
         + energy_cost(a, b)
         + if same_recording(a, b) { 3. } else { 0. }
 }
@@ -40,7 +44,14 @@ fn planned_cost(
     rough: f32,
     energy: f32,
 ) -> f32 {
-    let plan = planner.plan_pair(a, b, &[], &[], Default::default(), Default::default());
+    let plan = planner.ranked_next(&crate::PlanContext {
+        outgoing: a,
+        incoming: b,
+        cues_out: &[],
+        cues_in: &[],
+        offset_a: Default::default(),
+        offset_b: Default::default(),
+    });
     let cost = audible_cost(&plan, a, b, rough, energy);
     #[cfg(feature = "audit")]
     audit::write(
@@ -48,133 +59,6 @@ fn planned_cost(
         || serde_json::json!({"plan":plan,"cost":cost,"rough":rough,"energy":energy}),
     );
     cost
-}
-
-pub(crate) fn audible_tonal_clash_cost(
-    plan: &mixless_protocol::MixPlan,
-    a: &TrackAnalysis,
-    b: &TrackAnalysis,
-) -> f32 {
-    let n = plan.overlap_end_bar();
-    if n < 1.
-        || a.tonal_frames.is_empty()
-        || b.tonal_frames.is_empty()
-        || plan.outgoing_source.nodes.is_empty()
-        || plan.incoming_source.nodes.is_empty()
-        || plan.clock.nodes.is_empty()
-    {
-        return 0.;
-    }
-    let ref_db_a = plan.lanes.gain_a.sample(0.);
-    let ref_db_b = plan.lanes.gain_b.sample(n);
-    let lin_db = |db: f32| {
-        if db <= -90. {
-            0.
-        } else {
-            10f32.powf(db / 20.)
-        }
-    };
-    let tonal_sounding =
-        |track: &TrackAnalysis, side_b: bool, u: f32, sec: f32| -> bool {
-            let xf = ((1. + plan.lanes.xfader.sample(u)) * 0.5).clamp(0., 1.);
-            let fader = if side_b { xf.sqrt() } else { (1. - xf).sqrt() };
-            let ch_gain = if side_b {
-                lin_db(plan.lanes.gain_b.sample(u) - ref_db_b)
-            } else {
-                lin_db(plan.lanes.gain_a.sample(u) - ref_db_a)
-            };
-            let deck_amp = fader * ch_gain;
-            if deck_amp < 0.22 {
-                return false;
-            }
-            let Some(sm) = &plan.stem_mix else {
-                return true;
-            };
-            let lines = if side_b { &sm.incoming } else { &sm.outgoing };
-            let g_vox = lines[0].sample(u);
-            let g_tonal = lines[2].sample(u).max(lines[3].sample(u));
-            if g_vox.max(g_tonal) * deck_amp < 0.22 {
-                return false;
-            }
-            // Check actual stem content so a 1.0 gain on a silent vocal stem never
-            // flags a drum-only `Conflict` overlap as a tonal collision.
-            if let Some(stems) = &track.stems {
-                let idx = stems.frames.partition_point(|f| f.end_sec <= sec);
-                if let Some(frame) = stems.frames.get(idx).filter(|f| f.start_sec <= sec) {
-                    let vox_present = frame.vocal_activity >= 0.25
-                        && frame.rms[0] > (frame.rms[1] + frame.rms[2]) * 0.08;
-                    let inst_present = frame.rms[2] > frame.rms[1] * 0.08 && frame.rms[2] > 1e-4;
-                    // With a separate bass stem, a live fader on a silent
-                    // instrument lane cannot make the muted bass audible (or vice versa).
-                    let backing =
-                        if let Some(bass) = frame.bass_rms {
-                            let bass_present = bass > frame.rms[1] * 0.08 && bass > 1e-4;
-                            (if inst_present { lines[2].sample(u) } else { 0. })
-                                .max(if bass_present { lines[3].sample(u) } else { 0. })
-                        } else if inst_present {
-                            // Legacy three-stem evidence includes bass in instruments.
-                            g_tonal
-                        } else {
-                            0.
-                        };
-                    let eff = (if vox_present { g_vox } else { 0. }).max(backing);
-                    return eff * deck_amp >= 0.22;
-                }
-            }
-            true
-        };
-
-    let chroma_at = |frames: &[mixless_protocol::TonalFrame], sec: f32| -> Option<[f32; 12]> {
-        let idx = frames.partition_point(|f| f.end_sec <= sec);
-        frames
-            .get(idx)
-            .filter(|f| f.start_sec <= sec)
-            .map(|f| f.chroma)
-    };
-
-    let start_u = plan.incoming_start_bar.clamp(0., n);
-    if n <= start_u + 1e-3 {
-        return 0.;
-    }
-    let steps = ((n - start_u) * 4.).ceil().max(1.) as usize;
-    let mut clash_sec = 0f32;
-    let mut weighted_diss = 0f32;
-    for k in 0..steps {
-        let u0 = start_u + (n - start_u) * (k as f32 / steps as f32);
-        let u1 = start_u + (n - start_u) * ((k + 1) as f32 / steps as f32);
-        let um = 0.5 * (u0 + u1);
-        let dt = plan.clock.sample(u1) - plan.clock.sample(u0);
-        if dt <= 0. {
-            continue;
-        }
-        let sa = plan.source_seconds_at(false, um);
-        let sb = plan.source_seconds_at(true, um);
-        if !tonal_sounding(a, false, um, sa) || !tonal_sounding(b, true, um, sb) {
-            continue;
-        }
-        let (Some(ca), Some(cb)) = (
-            chroma_at(&a.tonal_frames, sa),
-            chroma_at(&b.tonal_frames, sb),
-        ) else {
-            continue;
-        };
-        let shift = ((plan.incoming_pitch_at(um) - plan.lanes.pitch_a.sample(um)).round() as i32)
-            .rem_euclid(12) as usize;
-        let cb_shifted: [f32; 12] = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
-        if let Some(d) = crate::score::tonal_dissonance(&ca, &cb_shifted) {
-            clash_sec += dt;
-            weighted_diss += d * dt;
-        }
-    }
-    if clash_sec < 1.0 {
-        return 0.;
-    }
-    let mean_d = weighted_diss / clash_sec;
-    if mean_d >= 0.24 {
-        ((mean_d - 0.20) * 1.2).clamp(0.05, 0.30)
-    } else {
-        0.
-    }
 }
 
 pub(crate) fn audible_cost(
@@ -288,7 +172,7 @@ pub fn best_cycle_while_cached(
                 .enumerate()
                 .map(|(j, b)| {
                     tempo_cost(a, b)
-                        + key_cost(a, b)
+                        + key_cost(a, b, options.harmonic_key_shift)
                         + energy_distance_arc(energies[i], energies[j], options.set_arc)
                         + if same_recording(a, b) { 3. } else { 0. }
                 })
@@ -538,7 +422,7 @@ fn tempo_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
 
 /// Search available entry/exit regions before the final pair plan scores its
 /// actual overlap. Whole-song labels cannot veto a compatible local entrance.
-fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
+fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis, allow_shift: bool) -> f32 {
     let mut best: Option<f32> = None;
     for x in a
         .mix_regions
@@ -551,12 +435,17 @@ fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
             .filter(|r| r.kind == mixless_protocol::MixRegionKind::In)
         {
             let certainty = x.key_confidence.min(y.key_confidence).clamp(0., 1.);
-            if let Some((compatible, _)) = x
+            if let Some((compatible, shift)) = x
                 .camelot
                 .as_deref()
                 .zip(y.camelot.as_deref())
                 .and_then(|(x, y)| crate::score::match_keys(x, y, 0., 0.))
             {
+                let compatible = if allow_shift {
+                    compatible
+                } else {
+                    crate::score::applied_key_score(compatible, shift, 0.)
+                };
                 let cost = 0.5 * (1. - compatible) * certainty + 0.25 * (1. - certainty);
                 best = Some(best.map_or(cost, |old| old.min(cost)));
             }
@@ -648,12 +537,15 @@ mod tests {
             camelot: Some(key.into()),
             key_confidence: 1.,
         };
-        assert_eq!(key_cost(&a, &b), 0.25);
+        assert_eq!(key_cost(&a, &b, true), 0.25);
         a.mix_regions = vec![region(MixRegionKind::Out, "8B")];
         b.mix_regions = vec![region(MixRegionKind::In, "5B")];
-        assert!(key_cost(&a, &b) > 0.25);
+        assert!(key_cost(&a, &b, true) > 0.25);
+        b.mix_regions[0].camelot = Some("3B".into());
+        assert_eq!(key_cost(&a, &b, false), 0.5);
+        assert_eq!(key_cost(&a, &b, true), 0.25);
         b.mix_regions[0].camelot = Some("8B".into());
-        assert_eq!(key_cost(&a, &b), 0.);
+        assert_eq!(key_cost(&a, &b, true), 0.);
     }
 
     #[test]

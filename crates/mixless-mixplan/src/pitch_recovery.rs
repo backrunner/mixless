@@ -182,7 +182,7 @@ pub(super) fn departure(
     let mut best: Option<MixPlan> = None;
     for out in cue_choices(exit_cues, true) {
         for input in cue_choices(entry_cues, false) {
-            let p = planner.plan_next(&PlanContext {
+            let p = planner.ranked_next(&PlanContext {
                 outgoing: b,
                 incoming: c,
                 cues_out: &out,

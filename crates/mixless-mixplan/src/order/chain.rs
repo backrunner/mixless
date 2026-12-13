@@ -1,7 +1,7 @@
 //! Check the selected loop with the same carried entry/rate/key state as AUTO.
 //! Pairwise costs cannot see a late incoming cue that leaves the next pair stuck.
 use super::*;
-use crate::{short_handoff, PlanContext};
+use crate::PlanContext;
 use mixless_protocol::{PerformanceOffset, StrategyId};
 
 #[derive(Clone, Copy)]
@@ -36,10 +36,10 @@ fn step(
         strategy: None,
         ..options.clone()
     });
-    let mut plan = planner.plan_with_following(&ctx, Some(following));
+    let mut plan = planner.ranked_with_following(&ctx, Some(following), &[], &[]);
     let unavailable = plan.failure_reason.is_some();
     if unavailable {
-        plan = short_handoff(&ctx, earliest);
+        plan = crate::handoff::short_with_pitch(&ctx, earliest, options.harmonic_key_shift);
     }
     #[cfg(feature = "audit")]
     super::audit::write(
@@ -68,7 +68,7 @@ fn step(
             &plan,
             a,
             b,
-            super::transition_cost(a, b),
+            super::transition_cost_with_pitch(a, b, options.harmonic_key_shift),
             super::energy_distance_arc(
                 mixless_protocol::track_energy(a),
                 mixless_protocol::track_energy(b),

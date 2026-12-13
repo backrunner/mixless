@@ -194,6 +194,22 @@ impl Planner {
     }
 
     pub fn plan_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        Self::for_playback(self.ranked_next(ctx))
+    }
+
+    // Preparation can deduct a tempo cost from a zero-score blend. Keep
+    // signed margins throughout search, lookahead and Best ordering. Only
+    // the exported summary must fit the engine's unit interval.
+    fn for_playback(mut plan: MixPlan) -> MixPlan {
+        if let Some(summary) = &mut plan.summary {
+            if summary.score.is_finite() {
+                summary.score = summary.score.clamp(0., 1.);
+            }
+        }
+        plan
+    }
+
+    fn ranked_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
         let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
         let _scope = session.enter();
         self.plan_choices(ctx, false).remove(0)
@@ -210,10 +226,11 @@ impl Planner {
                         || p.t_end_b != plan.t_end_b
                 });
                 choices.insert(0, plan);
-                choices
-                    .into_iter()
-                    .map(|p| self.finish_plan(ctx, p))
-                    .collect()
+                let mut results = Vec::with_capacity(choices.len());
+                for p in choices {
+                    self.finish_choices(ctx, p, collect, &mut results);
+                }
+                results
             })
         })
     }
@@ -228,16 +245,38 @@ impl Planner {
         })
     }
 
-    fn finish_plan(&self, ctx: &PlanContext<'_>, mut plan: MixPlan) -> MixPlan {
+    fn finish_plan(&self, ctx: &PlanContext<'_>, plan: MixPlan) -> MixPlan {
+        let mut results = Vec::with_capacity(1);
+        self.finish_choices(ctx, plan, false, &mut results);
+        results.pop().unwrap()
+    }
+
+    fn finish_choices(
+        &self,
+        ctx: &PlanContext<'_>,
+        mut plan: MixPlan,
+        collect: bool,
+        results: &mut Vec<MixPlan>,
+    ) {
         stem_mix::arrange(ctx, &mut plan, self.options.stem_playback);
         eq::arrange(ctx, &mut plan);
         send_fx::arrange(ctx, &mut plan);
-        melody_release::arrange(&mut plan, ctx);
-        // Every path ends here, so every lane is clamped to the range the
-        // engine accepts before the plan is handed out.
-        level::sanitize(&mut plan);
-        plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
-        plan
+        let tuning = score::tuning(&plan, ctx);
+        // Prefer the original tuning on ties. Only lookahead needs the
+        // second route, and only when no tonal parts meet in this exchange.
+        let alternative = (collect && tuning == score::Tuning::Either).then(|| plan.clone());
+        if tuning != score::Tuning::Planned {
+            plan.lanes.pitch_b = mixless_protocol::Polyline::constant(ctx.offset_b.pitch_semitones);
+            plan.incoming_offset_end.pitch_semitones = ctx.offset_b.pitch_semitones;
+        }
+        for mut plan in std::iter::once(plan).chain(alternative) {
+            melody_release::arrange(&mut plan, ctx);
+            // Every path ends here, so every lane is clamped to the range the
+            // engine accepts before the plan is handed out.
+            level::sanitize(&mut plan);
+            plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
+            results.push(plan);
+        }
     }
 
     fn plan_next_base(
@@ -466,7 +505,7 @@ impl Planner {
             ratio,
             rate_a,
             rate_b,
-            key_score,
+            key_score: score::applied_key_score(key_score, proposed_shift, shift_b),
             shift_b,
             offset_a: ctx.offset_a,
             offset_b: ctx.offset_b,

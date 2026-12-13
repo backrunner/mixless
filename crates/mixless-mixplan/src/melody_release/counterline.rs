@@ -3,12 +3,12 @@
 use super::{parts, MixPlan, PlanContext};
 use mixless_protocol::{StemKind, StemNote};
 
-fn strongest(notes: &[StemNote], sec: f32, pitch: f32) -> Option<i32> {
+fn strongest(notes: &[StemNote], sec: f32) -> Option<i32> {
     notes
         .iter()
         .filter(|n| n.start_sec <= sec && sec < n.end_sec)
         .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
-        .map(|n| (n.midi as f32 + pitch).round() as i32)
+        .map(|n| n.midi as i32)
 }
 
 type Pair = Option<[i32; 2]>;
@@ -64,8 +64,9 @@ fn collision(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<f32> {
         }
         let ta = p.outgoing_source.sample(u);
         let tb = p.incoming_source.sample(u);
-        let v = strongest(&vocal, tb, p.incoming_pitch_at(u))?;
-        let m = strongest(&lead, ta, p.lanes.pitch_a.sample(u))?;
+        let relative = (p.incoming_pitch_at(u) - p.lanes.pitch_a.sample(u)).round() as i32;
+        let v = strongest(&vocal, tb)? + relative;
+        let m = strongest(&lead, ta)?;
         let [x, y] = parts(p, u);
         let (fa, fb) = (a.frame_at(ta)?, b.frame_at(tb)?);
         if fb.vocal_activity < 0.4 || y[0] < 0.1 || x[2] < 0.1 || y[2] < 0.1 {

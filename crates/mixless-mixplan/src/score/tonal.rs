@@ -1,4 +1,4 @@
-use super::{compatibility, shifted_camelot};
+use super::keys::{correction, relative, targets, KeyInterval};
 use mixless_protocol::{tonal_harmonic_summary, tonal_intervals, TrackAnalysis};
 
 /// How much tonal overlap a pair's measured evidence permits.
@@ -59,12 +59,10 @@ pub(crate) fn measured_shift(
     pb: f32,
 ) -> Option<f32> {
     let native = overlap_dissonance(a, b, ra, rb, pa, pb)?;
-    let detune = pa - pa.round();
-    (-6..=6)
-        .filter_map(|n| {
-            let target = n as f32 + detune;
+    targets(pa)
+        .filter_map(|target| {
             let shift = target - pb;
-            (shift.abs() > 0.5 && target.abs() <= super::MAX_KEY_SHIFT)
+            (shift.abs() > 0.5)
                 .then(|| overlap_dissonance(a, b, ra, rb, pa, target).map(|d| (shift, d)))
                 .flatten()
         })
@@ -154,12 +152,100 @@ pub(crate) fn tonal_tail_supported(
     if !overlap_dissonance(a, b, ra, rb, pa, pb).is_some_and(|d| d <= DISSONANT) {
         return false;
     }
-    !matches!(overlap_key_match(a,b,ra,rb,pa,pb), Some((key,shift,true)) if key < 0.85 || shift != 0.)
+    local_keys(a, b, ra, rb).is_some_and(|keys| keys.permits(pa, pb))
 }
 
-/// Compare simultaneous local contexts, splitting at boundaries on either
-/// source clock. A single pitch correction must fit every part of the overlap;
-/// averaging a modulation into a third key cannot authorize that correction.
+const RELIABLE: f32 = 0.55;
+
+struct Piece {
+    interval: Option<KeyInterval>,
+    certainty: f32,
+    start: f32,
+    weight: f32,
+}
+
+impl Piece {
+    fn score(&self, delta: i32) -> f32 {
+        self.interval.map_or(0., |pair| pair.compatibility(delta))
+    }
+}
+
+pub(crate) struct LocalKeys(Vec<Piece>);
+
+impl LocalKeys {
+    /// A weak or missing section cannot erase a measured conflict elsewhere.
+    /// All reliable pieces must accept the same sounding interval.
+    fn permits(&self, pa: f32, pb: f32) -> bool {
+        self.permits_where(pa, pb, |_| true)
+    }
+
+    fn permits_where(&self, pa: f32, pb: f32, audible: impl Fn(&Piece) -> bool) -> bool {
+        let delta = pb - pa;
+        !self.0.is_empty()
+            && delta.is_finite()
+            && self
+                .0
+                .iter()
+                .filter(|piece| piece.certainty >= RELIABLE)
+                .all(|piece| {
+                    ((delta - delta.round()).abs() <= 0.005
+                        && piece.score(relative(pa, pb)) >= 0.85)
+                        || !audible(piece)
+                })
+    }
+
+    /// A chroma-only correction must respect reliable sections where the
+    /// two tonal parts actually meet. Check after the stem exchange is set.
+    pub(crate) fn permits_mix(
+        &self,
+        plan: &mixless_protocol::MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        pb: f32,
+    ) -> bool {
+        let lead = plan.incoming_start_bar;
+        let n = plan.overlap_end_bar() - lead;
+        let sounding = super::audible::tonal_audibility(plan);
+        self.permits_where(plan.lanes.pitch_a.sample(lead), pb, |piece| {
+            let start = lead + piece.start * n;
+            let length = piece.weight * n;
+            let steps = (length * 4.).ceil() as usize;
+            (0..steps).any(|i| {
+                let u = start + length * (i as f32 + 0.5) / steps as f32;
+                sounding(a, false, u, plan.source_seconds_at(false, u))
+                    && sounding(b, true, u, plan.source_seconds_at(true, u))
+            })
+        })
+    }
+
+    pub(super) fn reliable(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|piece| piece.certainty >= RELIABLE)
+    }
+
+    pub(crate) fn match_at(&self, pa: f32, pb: f32) -> (f32, f32, bool) {
+        if self.0.is_empty() || !pa.is_finite() || !pb.is_finite() {
+            return (0., 0., false);
+        }
+        if !self.reliable() {
+            let delta = relative(pa, pb);
+            let mut native = 0.;
+            for piece in &self.0 {
+                let c = piece.score(delta);
+                let certainty = piece.certainty;
+                native += piece.weight * (certainty * c + (1. - certainty) * 0.5);
+            }
+            return (native, 0., false);
+        }
+        let (score, shift) = correction(pa, pb, |delta| {
+            self.0
+                .iter()
+                .map(|piece| piece.score(delta))
+                .fold(1., f32::min)
+        });
+        (score, shift, true)
+    }
+}
+
 pub(crate) fn overlap_key_match(
     a: &TrackAnalysis,
     b: &TrackAnalysis,
@@ -168,24 +254,29 @@ pub(crate) fn overlap_key_match(
     pa: f32,
     pb: f32,
 ) -> Option<(f32, f32, bool)> {
-    if ![ra.0, ra.1, rb.0, rb.1, pa, pb]
-        .iter()
-        .all(|v| v.is_finite())
-        || ra.1 <= ra.0
-        || rb.1 <= rb.0
-    {
-        return Some((0., 0., false));
+    local_keys(a, b, ra, rb).map(|keys| keys.match_at(pa, pb))
+}
+
+/// Compare simultaneous local contexts, splitting at boundaries on either
+/// source clock. A single pitch correction must fit every part of the overlap.
+pub(crate) fn local_keys(
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    ra: (f32, f32),
+    rb: (f32, f32),
+) -> Option<LocalKeys> {
+    if ![ra.0, ra.1, rb.0, rb.1].iter().all(|v| v.is_finite()) || ra.1 <= ra.0 || rb.1 <= rb.0 {
+        return Some(LocalKeys(Vec::new()));
     }
     // Legacy analyses without any local pitch observations can still use the
     // existing region fallback. A measured but unpitched window cannot.
     let has_local = |t: &TrackAnalysis| {
         !t.tonal_frames.is_empty() || t.bars.iter().any(|bar| bar.chroma.iter().any(|v| *v > 0.))
     };
-    if !has_local(a) && !has_local(b) {
-        return None;
-    }
-    if !has_local(a) || !has_local(b) {
-        return Some((0., 0., false));
+    match (has_local(a), has_local(b)) {
+        (false, false) => return None,
+        (true, true) => {}
+        _ => return Some(LocalKeys(Vec::new())),
     }
     let mut edges = vec![0., 1.];
     for (t, range) in [(a, ra), (b, rb)] {
@@ -200,9 +291,7 @@ pub(crate) fn overlap_key_match(
     edges.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
     let cache_a = crate::memo::tonal_cache(a);
     let cache_b = crate::memo::tonal_cache(b);
-    let mut pieces: Vec<(Option<&'static str>, Option<&'static str>, f32, f32)> =
-        Vec::with_capacity(edges.len().saturating_sub(1));
-    let mut reliable = true;
+    let mut pieces = Vec::with_capacity(edges.len().saturating_sub(1));
     for edge in edges.windows(2) {
         let sa = ra.0 + (ra.1 - ra.0) * edge[0];
         let ea = ra.0 + (ra.1 - ra.0) * edge[1];
@@ -211,48 +300,15 @@ pub(crate) fn overlap_key_match(
         let eb = rb.0 + (rb.1 - rb.0) * edge[1];
         let (kb, cb) = tonal_harmonic_summary(b, cache_b.as_deref(), sb, eb);
         let certainty = ca.min(cb);
-        reliable &= certainty >= 0.55;
-        pieces.push((ka, kb, certainty, edge[1] - edge[0]));
-    }
-    let fit = |pitch: f32| {
-        let mut score = 0.;
-        let mut all = true;
-        for &(ka, kb, certainty, weight) in &pieces {
-            let c = ka
-                .zip(kb)
-                .and_then(|(ka, kb)| {
-                    shifted_camelot(ka, pa.round()).zip(shifted_camelot(kb, pitch.round()))
-                })
-                .map_or(0., |(a, b)| compatibility(a, b));
-            all &= c >= 0.85;
-            score += weight * (certainty * c + (1. - certainty) * 0.5);
-        }
-        (score, all)
-    };
-    let (native, compatible) = fit(pb);
-    if !reliable {
-        return Some((native, 0., false));
-    }
-    let detune = pa - pa.round();
-    if compatible && (detune - (pb - pb.round())).abs() <= 0.005 {
-        // Preserve the established score scale for confident matches.
-        let exact = pieces.iter().all(|&(x, y, _, _)| {
-            x.zip(y).is_some_and(|(x, y)| {
-                shifted_camelot(x, pa.round()) == shifted_camelot(y, pb.round())
-            })
+        let interval = ka.zip(kb).and_then(|(a, b)| KeyInterval::new(a, b));
+        pieces.push(Piece {
+            interval,
+            certainty,
+            start: edge[0],
+            weight: edge[1] - edge[0],
         });
-        return Some((if exact { 1. } else { 0.85 }, 0., true));
     }
-    let shift = (-6..=6)
-        .filter_map(|n| {
-            let target = n as f32 + detune;
-            (target.abs() <= super::MAX_KEY_SHIFT && fit(target).1).then_some(target - pb)
-        })
-        .min_by(|a, b| a.abs().total_cmp(&b.abs()));
-    Some(match shift {
-        Some(shift) => (0.5 / shift.abs().max(1.), shift, true),
-        None => (0., 0., true),
-    })
+    Some(LocalKeys(pieces))
 }
 
 #[cfg(test)]
@@ -287,6 +343,99 @@ mod tests {
             .collect();
         t
     }
+    #[test]
+    fn half_semitone_offsets_match_by_relative_interval_in_both_directions() {
+        for (root, pa, pb) in [(1, 0.5, -0.5), (11, -0.5, 0.5)] {
+            let a = track(&[0]);
+            let b = track(&[root]);
+            let keys = local_keys(&a, &b, (0., 8.), (0., 8.)).unwrap();
+            let cam = if root == 1 { "3B" } else { "1B" };
+            assert_eq!(keys.match_at(pa, pb), (1., 0., true));
+            assert_eq!(super::super::match_keys("8B", cam, pa, pb), Some((1., 0.)));
+            assert_eq!(keys.match_at(pa, 0.), (0.5, pb, true));
+            assert!(keys.permits(pa, pb));
+            assert!(!keys.permits(pa, -pb));
+        }
+    }
+
+    #[test]
+    fn a_weak_section_cannot_retune_a_confident_match_into_a_clash() {
+        let mut a = track(&[0, 0]);
+        let mut b = track(&[0, 1]);
+        // Two seconds of matching C major, then sparse observations a
+        // semitone apart. The long second part dominates the collision mean.
+        for (t, pc) in [(&mut a, 0), (&mut b, 1)] {
+            t.sections[0].end_sec = 2.;
+            t.sections[1].start_sec = 2.;
+            t.tonal_frames[0].end_sec = 2.;
+            t.tonal_frames[1].start_sec = 2.;
+            t.tonal_frames[1].chroma = [0.; 12];
+            t.tonal_frames[1].chroma[pc] = 1.;
+        }
+        let r = (0., 16.);
+        let keys = local_keys(&a, &b, r, r).unwrap();
+        assert!(!keys.match_at(0., 0.).2);
+        assert!(keys.permits(0., 0.));
+        assert!(!keys.permits(0., -1.));
+        assert!(overlap_dissonance(&a, &b, r, r, 0., -1.).unwrap() < 0.13);
+        let shift = measured_shift(&a, &b, r, r, 0., 0.).unwrap();
+        assert_eq!(shift, -1.);
+        let mut plan = mixless_protocol::MixPlan {
+            summary: Some(mixless_protocol::MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: mixless_protocol::StrategyId::PhraseBlend,
+                score: 1.,
+                used_fallback: false,
+                length_bars: 8,
+            }),
+            ..Default::default()
+        };
+        plan.lanes.pitch_b = mixless_protocol::Polyline::constant(shift);
+        plan.clock.nodes = vec![(0., 0.), (8., 16.)];
+        plan.outgoing_source = plan.clock.clone();
+        plan.incoming_source = plan.clock.clone();
+        assert!(!keys.permits_mix(&plan, &a, &b, shift));
+        // B joins only after the conflicting section.
+        plan.lanes.xfader.nodes = vec![(0., -1.), (1., -1.), (2., 1.)];
+        assert!(keys.permits_mix(&plan, &a, &b, shift));
+        assert!(!tonal_tail_supported(&a, &b, r, r, 0., -1.));
+        plan.transition_mode = Some(mixless_protocol::TransitionMode::BeatBlend);
+        let unity = || std::array::from_fn(|_| mixless_protocol::Polyline::constant(1.));
+        plan.stem_mix = Some(mixless_protocol::StemMix {
+            outgoing: unity(),
+            incoming: unity(),
+        });
+        use super::super::Tuning;
+        plan.incoming_offset_end.pitch_semitones = shift;
+        let tuning = |plan: &mixless_protocol::MixPlan, b: &TrackAnalysis| {
+            super::super::tuning(
+                plan,
+                &crate::PlanContext {
+                    outgoing: &a,
+                    incoming: b,
+                    cues_out: &[],
+                    cues_in: &[],
+                    offset_a: Default::default(),
+                    offset_b: Default::default(),
+                },
+            )
+        };
+        assert_eq!(tuning(&plan, &b), Tuning::Planned);
+        // No pitched exchange, or unison during the only audible exchange.
+        let audible = plan.lanes.xfader.clone();
+        plan.lanes.xfader = mixless_protocol::Polyline::constant(-1.);
+        assert_eq!(tuning(&plan, &b), Tuning::Either);
+        plan.lanes.xfader = audible;
+        b.tonal_frames[1].chroma = a.tonal_frames[1].chroma;
+        assert_eq!(tuning(&plan, &b), Tuning::Original);
+        b.tonal_frames[1].chroma.rotate_right(1);
+        // A correction supported by the reliable section remains available.
+        b.tonal_frames[0].chroma = chroma(1);
+        let keys = local_keys(&a, &b, r, r).unwrap();
+        plan.lanes.xfader = mixless_protocol::Polyline::constant(0.);
+        assert!(keys.permits_mix(&plan, &a, &b, shift));
+    }
+
     #[test]
     fn local_overlap_overrides_identical_global_tags_and_cannot_average_away_modulation() {
         let a = track(&[0, 0]);
