@@ -19,6 +19,7 @@ mixless-analyze = { workspace = true }
 mixless-stems = { workspace = true }
 mixless-mixplan = { workspace = true }
 mixless-spotify = { workspace = true }
+mixless-net = { path = "../../crates/mixless-net" }
 mixless-acquire = { path = "../../crates/mixless-acquire" }
 mixless-acquire-yt = { path = "../../crates/mixless-acquire-yt" }
 mixless-controllers = { workspace = true }
@@ -32,7 +33,6 @@ tracing-subscriber = { workspace = true }
 lofty = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }
 semver = "1"
 sha2 = "0.11"
 tempfile = "3"

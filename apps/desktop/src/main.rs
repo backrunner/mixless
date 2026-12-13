@@ -72,6 +72,36 @@ fn main() {
         eprintln!("Expected a macOS app bundle with models");
         std::process::exit(1);
     }
+    if std::env::args().nth(1).as_deref() == Some("--check-model-download") {
+        tracing_subscriber::fmt()
+            .with_env_filter("mixless_stems=info,ort=warn")
+            .with_writer(std::io::stderr)
+            .init();
+        #[cfg(target_os = "macos")]
+        if let Some(bundle) = self_install::current_bundle() {
+            if bundle.join("Contents/Resources/models").exists() {
+                eprintln!(
+                    "Standard model-download check refused: bundle already contains Contents/Resources/models"
+                );
+                std::process::exit(1);
+            }
+        }
+        let data_dir = downgrade::data_dir();
+        let model_dir = std::env::var_os("MIXLESS_MODEL_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("models"));
+        let cache_dir = data_dir.join("stem-cache/.coreml");
+        match mixless_stems::verify_downloaded_models(&model_dir, &cache_dir) {
+            Ok(()) => {
+                println!("Downloaded stem and note models verified and executed");
+                return;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Packaging reads the executable's identity before starting AppKit, audio
     // or self-installation. The bundle must never label a different build.
     if std::env::args().nth(1).as_deref() == Some("--build-info") {
