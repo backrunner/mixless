@@ -158,15 +158,7 @@ pub(super) fn shapes_with_arrival(
         && crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(arrival))
     {
         let mut candidate = shape;
-        candidate[0][2] = Fade {
-            start: swap,
-            end: arrival - 0.25,
-        };
-        candidate[1][2] = Fade {
-            start: arrival - 1.25,
-            end: arrival,
-        };
-        let bass = arrival - 0.75;
+        exchange(&mut candidate, arrival);
         candidate[1][0] = voices
             .iter()
             .copied()
@@ -175,15 +167,28 @@ pub(super) fn shapes_with_arrival(
                 start: arrival,
                 end: arrival,
             });
-        candidate[0][3] = Fade {
-            start: bass - 0.25,
-            end: bass,
-        };
-        candidate[1][3] = Fade {
-            start: bass,
-            end: bass + 0.25,
-        };
         result.push(candidate);
     }
     result
+}
+
+/// A one-bar tonal overlap and a complementary quarter-bar bass handoff.
+pub(super) fn exchange(candidate: &mut Shape, arrival: f32) {
+    candidate[0][2] = Fade {
+        start: arrival - 1.5,
+        end: arrival - 0.25,
+    };
+    candidate[1][2] = Fade {
+        start: arrival - 1.25,
+        end: arrival,
+    };
+    let center = arrival - 0.75;
+    candidate[0][3] = Fade {
+        start: center - 0.25,
+        end: center,
+    };
+    candidate[1][3] = Fade {
+        start: center,
+        end: center + 0.25,
+    };
 }

@@ -1,4 +1,5 @@
 use super::*;
+mod early_exchange;
 
 #[test]
 fn distinct_rests_survive_dense_placements_in_one_breath() {

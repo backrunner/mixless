@@ -59,6 +59,23 @@ pub(super) fn generate(
         .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
         .map(|peak| bar_at(&p.incoming_source, peak.0))
         .fold(n, f32::min);
+    let candidate = |shape: Shape, local_rejected: &mut search::FxHashSet<_>| {
+        // Count the audible overlap, not a reserved playback window.
+        costs.get_with_local(&shape, local_rejected).map(|c| {
+            let base = (c / 100.).min(0.1);
+            let upper = participation.as_ref().map_or(n, |samples| {
+                participation::upper(samples, &shape, reference)
+            });
+            let lower_cost = base
+                + (duration_reward(n) - duration_reward(upper)).max(0.)
+                + super::short_blend_deficit(upper, n, manual);
+            evaluation::Candidate {
+                shape,
+                base,
+                lower_cost,
+            }
+        })
+    };
     let job = |index: usize| {
         let mut windows = crate::melody::Search::new(ctx, p, n);
         let mut candidates = Vec::new();
@@ -69,20 +86,8 @@ pub(super) fn generate(
             if !seen.insert(key) {
                 return;
             }
-            // Count the audible overlap, not a reserved playback window.
-            if let Some(c) = costs.get_with_local(&shape, local_rejected) {
-                let base = (c / 100.).min(0.1);
-                let upper = participation.as_ref().map_or(n, |samples| {
-                    participation::upper(samples, &shape, reference)
-                });
-                let lower_cost = base
-                    + (duration_reward(n) - duration_reward(upper)).max(0.)
-                    + super::short_blend_deficit(upper, n, manual);
-                candidates.push(evaluation::Candidate {
-                    shape,
-                    base,
-                    lower_cost,
-                });
+            if let Some(c) = candidate(shape, local_rejected) {
+                candidates.push(c);
             }
         };
         if index == 4 {
@@ -186,9 +191,40 @@ pub(super) fn generate(
         crate::order::parallel::map(5, |i| evidence.run(|| job(i)))
     };
     let mut seen = search::FxHashSet::default();
-    groups
+    let mut result: Vec<_> = groups
         .into_iter()
         .flatten()
         .filter(|c| seen.insert(search::key(&c.shape)))
-        .collect()
+        .collect();
+    // Only extend a viable drum-only lead-in. Other seeds can still
+    // fail the final routed phrase or vocal checks.
+    if result.is_empty() {
+        return result;
+    }
+    let Some(center) = participation.and_then(|samples| {
+        participation::early_exchange(p, ctx, samples, reference, protected, n)
+    }) else {
+        return result;
+    };
+    if center + 0.75 > arrival || frames.iter().any(|f| f.u >= center && f.voice[0] >= 0.2) {
+        return result;
+    }
+    let mut rejected = search::FxHashSet::default();
+    for i in 0..result.len() {
+        let mut shape = result[i].shape;
+        if shape[1][1].end > center
+            || [0, 2, 3]
+                .iter()
+                .any(|&part| shape[1][part].start < n - 0.25)
+        {
+            continue;
+        }
+        phrasing::exchange(&mut shape, center + 0.75);
+        if seen.insert(search::key(&shape)) {
+            if let Some(c) = candidate(shape, &mut rejected) {
+                result.push(c);
+            }
+        }
+    }
+    result
 }
