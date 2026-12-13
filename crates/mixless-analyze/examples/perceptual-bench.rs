@@ -9,9 +9,15 @@
 //! Usage:
 //!   perceptual-bench WAV AUDIT.json ROUTING.jsonl ANALYSES.json PLANS.json OUTPUT.json [--clips-dir DIR]
 
+#[path = "perceptual/continuity.rs"]
+mod continuity;
+#[path = "perceptual/profile.rs"]
+mod profile;
+
 use mixless_protocol::{MixPlan, TrackAnalysis};
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     f32::consts::PI,
@@ -30,7 +36,6 @@ struct AuditFile {
 struct AuditTransition {
     pair: [i64; 2],
     launch: f64,
-    overlap_end: f64,
     preparation_seconds: f64,
     available_lead_seconds: f64,
 }
@@ -52,8 +57,7 @@ fn parse_audit(v: &Value) -> Result<AuditFile, Box<dyn Error>> {
             let p = t["pair"].as_array().ok_or("missing pair")?;
             Ok(AuditTransition {
                 pair: [p[0].as_i64().unwrap_or(0), p[1].as_i64().unwrap_or(0)],
-                launch: t["launch"].as_f64().unwrap_or(0.0),
-                overlap_end: t["overlap_end"].as_f64().unwrap_or(0.0),
+                launch: t["launch"].as_f64().ok_or("missing plan launch")?,
                 preparation_seconds: t["preparation_seconds"].as_f64().unwrap_or(0.0),
                 available_lead_seconds: t["available_lead_seconds"].as_f64().unwrap_or(0.0),
             })
@@ -198,26 +202,29 @@ fn true_peak_dbtp(samples: &[f32], start_frame: usize, end_frame: usize) -> f32 
     }
 }
 
-/// Precompute K-weighted mean square per 50 ms frame (hop = sr / 20).
-fn compute_k_power_50ms(samples: &[f32], sr: u32) -> Vec<f64> {
-    let hop = (sr / 20) as usize; // 2400 frames at 48 kHz = 50 ms
-    let total_frames = samples.len() / 2;
-    let n_hops = total_frames / hop;
+/// K-weighted stereo energy for consecutive, non-overlapping windows.
+/// Keep the filter state across boundaries, including the last pre-drop beat.
+fn k_windows(samples: &[f32], lengths: impl IntoIterator<Item = usize>) -> Vec<f64> {
     let mut s1 = [Biquad::k_shelf_48k(); 2];
     let mut s2 = [Biquad::k_hp_48k(); 2];
-    let mut out = Vec::with_capacity(n_hops);
-    for h in 0..n_hops {
-        let mut energy = 0.0f64;
-        let base = h * hop;
-        for f in 0..hop {
-            let idx = (base + f) * 2;
-            let l = s2[0].process(s1[0].process(samples[idx] as f64));
-            let r = s2[1].process(s1[1].process(samples[idx + 1] as f64));
-            energy += l * l + r * r;
-        }
-        out.push(energy / hop as f64);
-    }
-    out
+    let mut audio = samples.chunks_exact(2);
+    lengths
+        .into_iter()
+        .map(|len| {
+            let mut energy = 0.;
+            for frame in audio.by_ref().take(len) {
+                let l = s2[0].process(s1[0].process(frame[0] as f64));
+                let r = s2[1].process(s1[1].process(frame[1] as f64));
+                energy += l * l + r * r;
+            }
+            energy / len.max(1) as f64
+        })
+        .collect()
+}
+
+fn compute_k_power_50ms(samples: &[f32], sr: u32) -> Vec<f64> {
+    let hop = (sr / 20) as usize;
+    k_windows(samples, std::iter::repeat_n(hop, samples.len() / 2 / hop))
 }
 
 fn lufs_from_power(p: f64) -> f64 {
@@ -285,7 +292,7 @@ fn compute_7band_spectrum(
     let bin_hz = sr as f32 / N as f32;
     let bin_ranges: [(usize, usize); 7] = BAND_EDGES_HZ.map(|(lo, hi)| {
         (
-            ((lo / bin_hz).floor() as usize).max(1),
+            ((lo / bin_hz).ceil() as usize).max(1),
             ((hi / bin_hz).ceil() as usize).min(N / 2),
         )
     });
@@ -296,16 +303,18 @@ fn compute_7band_spectrum(
     while pos + N <= e {
         for i in 0..N {
             let idx = (pos + i) * 2;
-            let mono = 0.5 * (samples[idx] + samples[idx + 1]);
-            buf[i] = Complex::new(mono * hann[i], 0.0);
+            // Pack L and R in one complex transform. Even power below
+            // cancels cross terms, retaining out-of-phase stereo content.
+            buf[i] = Complex::new(samples[idx], samples[idx + 1]) * hann[i];
         }
         fft.process(&mut buf);
+        let power =
+            |k: usize| 0.25 * (f64::from(buf[k].norm_sqr()) + f64::from(buf[N - k].norm_sqr()));
         let mut p = [0.0f64; 7];
         for (b, &(lo, hi)) in bin_ranges.iter().enumerate() {
             let mut sum = 0.0f64;
             for k in lo..hi {
-                let c = buf[k];
-                sum += (c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64);
+                sum += power(k);
             }
             p[b] = sum / (N as f64 * N as f64);
         }
@@ -316,7 +325,7 @@ fn compute_7band_spectrum(
         let mut arith_sum = 0.0f64;
         let count = (f_hi.saturating_sub(f_lo)).max(1);
         for k in f_lo..f_hi.min(N / 2) {
-            let mag2 = ((buf[k].re as f64).powi(2) + (buf[k].im as f64).powi(2)).max(1e-18);
+            let mag2 = power(k).max(1e-18);
             log_sum += mag2.ln();
             arith_sum += mag2;
         }
@@ -602,6 +611,13 @@ fn export_clip(
     Ok(())
 }
 
+fn sha256(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 6 {
@@ -622,8 +638,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             routing.push(parse_routing(&v));
         }
     }
-    let _analyses: Vec<TrackAnalysis> = serde_json::from_slice(&std::fs::read(&args[3])?)?;
-    let plans: Vec<MixPlan> = serde_json::from_slice(&std::fs::read(&args[4])?)?;
+    let analysis_bytes = std::fs::read(&args[3])?;
+    let analyses_sha256 = sha256(&analysis_bytes);
+    let _: Vec<TrackAnalysis> = serde_json::from_slice(&analysis_bytes)?;
+    drop(analysis_bytes);
+    let plan_bytes = std::fs::read(&args[4])?;
+    let plans_sha256 = sha256(&plan_bytes);
+    let plans: Vec<MixPlan> = serde_json::from_slice(&plan_bytes)?;
     let out_path = Path::new(&args[5]);
     let clips_dir = args
         .windows(2)
@@ -635,21 +656,46 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut reader = hound::WavReader::open(wav_path)?;
     let spec = reader.spec();
-    if spec.channels != 2 || spec.sample_rate != audit.sample_rate {
-        return Err("Expected stereo WAV matching audit sample_rate".into());
+    if spec.channels != 2 || spec.sample_rate != 48000 || spec.sample_rate != audit.sample_rate {
+        return Err("Expected 48 kHz stereo WAV matching audit sample_rate".into());
     }
     let samples: Vec<f32> = reader.samples::<f32>().collect::<Result<_, _>>()?;
+    if samples.iter().any(|s| !s.is_finite()) {
+        return Err("Non-finite rendered sample".into());
+    }
     let sr = spec.sample_rate;
     let total_sec = (samples.len() / 2) as f64 / sr as f64;
 
     let k_power = compute_k_power_50ms(&samples, sr);
     let set_true_peak_dbtp = true_peak_dbtp(&samples, 0, samples.len() / 2);
 
+    if plans.len() != audit.transitions.len() || audit.frames != (samples.len() / 2) as u64 {
+        return Err("Mismatched plans, audit or PCM".into());
+    }
+    let intervals: Vec<_> = audit
+        .transitions
+        .iter()
+        .zip(&plans)
+        .map(|(t, p)| continuity::interval(t.launch, p))
+        .collect();
     let mut transition_reports = Vec::new();
     for (idx, tr) in audit.transitions.iter().enumerate() {
         let plan = &plans[idx];
-        let launch = tr.launch;
-        let overlap_end = tr.overlap_end.max(launch);
+        if !plan
+            .summary
+            .as_ref()
+            .is_some_and(|s| [s.pair.0 .0 as i64, s.pair.1 .0 as i64] == tr.pair)
+        {
+            return Err("Plan pair does not match audit".into());
+        }
+        // Reconstruct both boundaries even for older audit files: "launch"
+        // may begin with A alone and the filter-swap release can outlast n.
+        let (launch, overlap_end) = intervals[idx];
+        if !(0.0..=total_sec).contains(&launch)
+            || !(launch..=total_sec + 0.01).contains(&overlap_end)
+        {
+            return Err("Transition outside rendered audio".into());
+        }
         let overlap_sec = (overlap_end - launch).max(0.0);
 
         let hop_at = |sec: f64| -> usize {
@@ -893,12 +939,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
         }
 
+        let mut continuity =
+            continuity::report(&spectrum, win_start_sec, &k_power, launch, overlap_end);
+        continuity["landing"] = continuity::landing(&samples, sr, tr.launch, plan);
+        let profile = profile::measure(&spectrum, win_start_sec, &k_power, &intervals, idx, plan);
         transition_reports.push(serde_json::json!({
             "index": idx,
             "pair": tr.pair,
             "strategy": plan.summary.as_ref().map(|s| format!("{:?}", s.strategy)),
             "length_bars": plan.summary.as_ref().map_or(0, |s| s.length_bars),
             "overlap_seconds": overlap_sec,
+            "incoming_start": launch,
+            "overlap_end": overlap_end,
+            "continuity": continuity,
+            "profile": profile,
             "preparation_seconds": tr.preparation_seconds,
             "available_lead_seconds": tr.available_lead_seconds,
             "has_send_fx": plan.send_fx.is_some(),
@@ -946,7 +1000,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let report = serde_json::json!({
-        "version": 1,
+        "version": 3,
+        "analyses_sha256": analyses_sha256,
+        "plans_sha256": plans_sha256,
         "sample_rate": sr,
         "frames": audit.frames,
         "duration_seconds": total_sec,

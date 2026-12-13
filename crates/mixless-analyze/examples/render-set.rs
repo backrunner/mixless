@@ -191,9 +191,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let expected_end = plan.t_end_b;
         let launch = frames.get() as f64 / 48000.
             + (plan.t_in_a - source_sec).max(0.) as f64 / deck.rate as f64;
-        let overlap = plan
-            .clock
-            .sample(plan.summary.as_ref().unwrap().length_bars as f32);
+        let overlap = plan.clock.sample(plan.overlap_end_bar());
+        let incoming_start = launch + f64::from(plan.clock.sample(plan.incoming_start_bar));
         let original = serde_json::to_value(&plan)?;
         load(i + 1, incoming)?;
         let preparing = std::time::Instant::now();
@@ -257,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         transitions.push(serde_json::json!({
             "index": i, "pair": [tracks[i].track_id, tracks[i + 1].track_id],
-            "launch": launch, "overlap_end": launch + overlap as f64,
+            "launch": launch, "incoming_start": incoming_start, "overlap_end": launch + overlap as f64,
             "completed": frames.get() as f64 / 48000.,
             "preparation_seconds": preparation_seconds,
             "available_lead_seconds": (published.t_in_a - source_sec).max(0.) / state.deck(outgoing).rate,

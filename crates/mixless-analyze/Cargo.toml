@@ -21,3 +21,4 @@ blake3.workspace = true
 serde_json = { workspace = true }
 mixless-mixplan = { workspace = true }
 hound = "3"
+sha2 = "0.11"

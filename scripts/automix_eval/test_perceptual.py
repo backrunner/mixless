@@ -52,6 +52,21 @@ def _mock_pcm(excess_step=0.5, dip=0.8, seam=2.0, flam=0.03, punch_loss=0.4, lag
 
 
 class PerceptualBenchmarkTests(unittest.TestCase):
+    def test_continuity_survives_scoring_and_short_releases_have_no_beat_score(self):
+        t = _mock_pcm(lag=None)['transitions'][0]
+        t['transients']['overlap_beats'] = 0
+        t['continuity'] = {'transition': {'shared_spectrum': {'p10': .42}, 'pulse_repetition': None}}
+        score = perceptual.evaluate_pcm_transition(t)
+        self.assertEqual(score['continuity'], t['continuity'])
+        self.assertIsNone(score['beat_precision_and_punch'])
+
+    def test_incompatible_render_windows_are_not_compared(self):
+        def report(version):
+            return {'version': 2, 'legacy_benchmark': {'observer_version': 9},
+                    'pcm_summary': {'pcm_version': version}}
+        with self.assertRaisesRegex(ValueError, 'PCM versions'):
+            perceptual.compare_reports(report(1), report(2))
+
     def test_smooth_diverse_mix_outranks_flamming_playout_mix(self):
         analyses = [{'bars': [{'rms': 0.20 + 0.01 * i}]} for i in range(5)]
         good_plans = [

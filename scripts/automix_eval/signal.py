@@ -185,6 +185,12 @@ class Plan:
         # The engine stops A at the scheduled overlap boundary. A source curve
         # may be absent, or include a short post-cut tail / solo recovery.
         self.mix_bar = data['summary']['length_bars']
+        # Match MixPlan.overlap_end_bar. In this swap only, n marks the
+        # entrance of B and A keeps playing through the measured release.
+        if (self.mix_bar > 0 and data.get('incoming_start_bar') == self.mix_bar
+                and data['summary'].get('strategy') == 'fallback_swap_filter'
+                and self.sources[0].x):
+            self.mix_bar = max(self.mix_bar, self.sources[0].x[-1])
         self.mix_end = self.clock.at(self.mix_bar)
         self.curves = []
         for side, name in zip(('a', 'b'), ('outgoing', 'incoming')):
@@ -200,6 +206,8 @@ class Plan:
                 if data.get('stem_mix') else [Curve(None, 1) for _ in range(4)]})
         self.unsupported = [k for k in ('loop_a', 'loop_b', 'scratch_a', 'scratch_b')
                             if data['lanes'].get(k)]
+        if data.get('drum_build'):
+            self.unsupported.append('drum_build')
         if data.get('insert_a'):
             self.unsupported.append('insert_a')
         if data.get('send_fx'):

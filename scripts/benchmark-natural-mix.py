@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Score natural listening quality & compare baseline vs candidate against non-regression gates."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 from automix_eval.perceptual import compare_reports, evaluate_set_naturalness
+from automix_eval.quality import corpus
 
 
 def load(path):
@@ -23,6 +25,10 @@ def main():
     s_eval.add_argument('--meta', type=Path)
     s_eval.add_argument('--output', type=Path, required=True)
 
+    s_pool = sub.add_parser('summarize', help='Pool one PCM score report per set')
+    s_pool.add_argument('reports', type=Path, nargs='+')
+    s_pool.add_argument('--output', type=Path, required=True)
+
     s_cmp = sub.add_parser('compare', help='Compare baseline and candidate naturalness reports')
     s_cmp.add_argument('--baseline', type=Path, required=True)
     s_cmp.add_argument('--candidate', type=Path, required=True)
@@ -32,16 +38,31 @@ def main():
 
     args = parser.parse_args()
     if args.cmd == 'score':
+        observer = load(args.eval)
+        pcm = load(args.pcm) if args.pcm else None
+        if pcm and pcm.get('version') == 3:
+            for name, path in [('plans', args.plans), ('analyses', args.analyses)]:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                if digest != pcm.get(name + '_sha256') or digest not in observer.get('input_sha256', {}).values():
+                    parser.error(f'{name} differ from the PCM or observer inputs')
         report = evaluate_set_naturalness(
-            load(args.eval),
+            observer,
             load(args.plans),
             load(args.analyses),
-            pcm_report=load(args.pcm) if args.pcm else None,
+            pcm_report=pcm,
             metadata=load(args.meta) if args.meta else None,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + '\n')
-        print(json.dumps(report['axes'], indent=2))
+        args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+        result = dict(report['axes'])
+        if report['quality']:
+            result['coverage'] = report['quality']['summary']['transition_quality']
+        print(json.dumps(result, indent=2))
+    elif args.cmd == 'summarize':
+        report = corpus((p.stem, load(p)) for p in args.reports)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+        print(json.dumps(report['summary'], indent=2))
     else:
         res = compare_reports(
             load(args.baseline),

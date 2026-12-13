@@ -21,6 +21,8 @@ jobs:
           "$(brew --prefix lld)/bin/wasm-ld" --version
       - name: Test workspace crates
         run: cargo test --locked --workspace --exclude mixless-desktop
+      - name: Test AutoMix rendered audio measurements
+        run: cargo test --locked -p mixless-analyze --example perceptual-bench
       - name: Test desktop and updater
         run: cargo test --locked -p mixless-desktop
       - name: Test controller development tools

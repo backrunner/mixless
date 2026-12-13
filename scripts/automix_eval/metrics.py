@@ -3,7 +3,7 @@ import math
 from .signal import Plan, grid_error, heard_chroma, roughness
 from . import handoff, integrity
 
-VERSION = 8
+VERSION = 9
 STEP = .05
 
 
