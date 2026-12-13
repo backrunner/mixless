@@ -27,13 +27,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.first().map(String::as_str) {
         Some("bundle") => bundle(&root, &args[1..]),
         Some("prepare-inference-runtime") => inference_runtime::prepare(Path::new(args.get(1).ok_or("Expected runtime cache directory")?)),
+        Some("verify-inference-runtime") => {
+            let path = Path::new(args.get(1).ok_or("Expected an .app bundle or runtime directory")?);
+            if path.extension().and_then(|s| s.to_str()) == Some("app")
+                || path.join("Contents/Frameworks").is_dir()
+            {
+                inference_runtime::verify_bundle(path)
+            } else {
+                inference_runtime::verify(path)
+            }
+        }
         Some("download-models" | "verify-models") => {
             let dir = Path::new(args.get(1).ok_or("Expected a model directory")?);
             if args[0] == "download-models" { models::download(dir) } else { models::verify(dir) }
         }
         Some("set-version") => set_version(&root, args.get(1).map(String::as_str)),
         _ => Err(
-            "Usage: cargo run -p mixless-tools -- bundle [BINARY OUTPUT.app] [--version V] [--build-number N] [--channel C] [--models DIR] [--runtime DIR]\n       cargo run -p mixless-tools -- prepare-inference-runtime DIR\n       cargo run -p mixless-tools -- download-models DIR\n       cargo run -p mixless-tools -- verify-models DIR\n       cargo run -p mixless-tools -- set-version SEMVER"
+            "Usage: cargo run -p mixless-tools -- bundle [BINARY OUTPUT.app] [--version V] [--build-number N] [--channel C] [--models DIR] [--runtime DIR]\n       cargo run -p mixless-tools -- prepare-inference-runtime DIR\n       cargo run -p mixless-tools -- verify-inference-runtime APP_OR_DIR\n       cargo run -p mixless-tools -- download-models DIR\n       cargo run -p mixless-tools -- verify-models DIR\n       cargo run -p mixless-tools -- set-version SEMVER"
                 .into(),
         ),
     }

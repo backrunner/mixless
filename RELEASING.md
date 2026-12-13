@@ -2,17 +2,28 @@
 
 The release pipeline (`.github/workflows/release.yml`) builds a universal
 (Apple Silicon + Intel) `Mixless.app`, signs and notarizes it with your Apple
-Developer ID, and publishes two installers on the GitHub release for the tag:
+Developer ID, and publishes up to two installers on the GitHub release for the tag:
 
-- `Mixless-macOS-<version>.dmg`: standard; downloads models on first use.
-- `Mixless-macOS-<version>-with-models.dmg`: includes the same pinned HTDemucs
-  and Basic Pitch models for first-use offline analysis on Apple Silicon.
+- `Mixless-macOS-<version>.dmg`: standard; downloads verified models on first
+  stem analysis (or on demand from **Preferences → Storage**) using macOS system
+  proxy routing, resumable HTTP Range transfers, and verified fallback mirrors.
+- `Mixless-macOS-<version>-with-models.dmg`: optional bundled variant including
+  the same pinned BS-RoFormer 4stem and Basic Pitch models for first-use offline
+  analysis on Apple Silicon.
 
-Both variants use the same universal executable, bundle ID and user library.
-Intel Macs still do not support stem/note inference. Bundled weights live in
-`Contents/Resources/models`, are verified before packaging and loading, and are
-read directly without copying or writing into the app. Storage cleanup only
-removes downloaded copies. Both variants retain the upstream license notices.
+Both variants are published by default (`bundle_models=true`). To publish a
+standard-only release without bundled weights, set the repository variable
+`MIXLESS_BUNDLE_MODELS=false` or run the Release workflow manually with
+`bundle_models=false`. On a standard-only rerun, the workflow verifies the
+new uploads and removes the same version's bundled DMG from the draft before
+publishing. It leaves unrelated assets intact and rejects published releases.
+
+Both variants use the same universal executable, bundle
+ID, native MLX/ORT runtime, and user library. Intel Macs still do not support
+stem/note inference. Bundled weights live in `Contents/Resources/models`, are
+verified before packaging and loading, and are read directly without copying or
+writing into the app. Storage cleanup only removes downloaded copies. Both
+variants retain the upstream license notices.
 
 ## Channels
 
@@ -123,13 +134,16 @@ Notarization — one of:
 2. Push a tag: `git tag v1.2.3 && git push origin v1.2.3`
    (or `v1.2.3-beta.1` for beta).
 3. The workflow stamps the workspace version, builds both architectures once,
-   downloads checksum-pinned models, and assembles both app variants. Each app
-   and DMG is independently signed, notarized and stapled. It verifies both
-   mount layouts and cold-loads both bundled inference sessions directly from
-   the read-only DMG with model downloads disabled before publishing.
+   prepares the pinned inference runtime, and assembles the selected app
+   variants (`standard`, plus `bundled` when `bundle_models=true`). Each app
+   and DMG is independently signed, notarized and stapled. It verifies every
+   mount layout, checks the bundled inference runtime, tests standard model
+   acquisition and execution (`--check-model-download`), and cold-loads both
+   bundled inference sessions directly from the read-only `-with-models` DMG
+   with model downloads disabled before publishing.
 4. Re-running for an existing tag: **Actions → Release → Run workflow** with
-   the tag (and optionally an explicit channel override). Published releases
-   are never overwritten — the workflow fails instead.
+   the tag (and optionally explicit `channel` or `bundle_models` overrides).
+   Published releases are never overwritten — the workflow fails instead.
 
 ## Install behavior
 
@@ -167,13 +181,26 @@ To assemble the variant with models from that same executable:
 cargo run --locked -p mixless-tools -- download-models target/release-models
 cargo run --locked -p mixless-tools -- bundle target/release/mixless \
   dist/bundled/Mixless.app --models target/release-models
+cargo run --locked -p mixless-tools -- verify-inference-runtime dist/bundled/Mixless.app
 cargo run --locked -p mixless-tools -- verify-models dist/bundled/Mixless.app/Contents/Resources/models
 dist/bundled/Mixless.app/Contents/MacOS/mixless --check-bundled-models
 ```
 
+To verify the standard (no-models) bundle downloads and runs models cleanly on
+Apple Silicon:
+
+```sh
+MIXLESS_DATA_DIR="$(mktemp -d)" \
+  dist/Mixless.app/Contents/MacOS/mixless --check-model-download
+```
+
+Set `MIXLESS_MODEL_BASE_URL` (single URL or comma-separated mirrors) to test or
+host a custom mirror; SHA-256 verification still enforces the pinned weights.
 `download-models` reuses only checksum-valid files; packaging refuses missing
 or damaged weights. Omitting `--models` removes stale weights if an output
-directory is reused. Sign/notarize this bundle, then create its DMG and run
+directory is reused. Sign/notarize each bundle, then create its DMG and run
+`scripts/verify-macos-dmg.sh <standard.dmg> standard` (optionally with
+`MIXLESS_VERIFY_MODEL_DIR="$PWD/target/release-models"`) and
 `scripts/verify-macos-dmg.sh <with-models.dmg> bundled` on Apple Silicon.
 The diagnostic command loads actual inference sessions without AppKit, audio
 devices, user data or network access. For a full new-audio inference check:

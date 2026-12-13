@@ -15,6 +15,15 @@ on:
           - auto
           - stable
           - beta
+      bundle_models:
+        description: "Also publish the -with-models DMG (auto follows MIXLESS_BUNDLE_MODELS, default true)"
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
   push:
     tags:
       - "v*.*.*"
@@ -35,16 +44,28 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       channel: ${{ steps.release.outputs.channel }}
       build_number: ${{ steps.release.outputs.build_number }}
+      bundle_models: ${{ steps.release.outputs.bundle_models }}
     steps:
       - name: Validate release tag and channel
         id: release
         shell: bash
+        env:
+          INPUT_BUNDLE_MODELS: ${{ github.event.inputs.bundle_models || 'auto' }}
+          VAR_BUNDLE_MODELS: ${{ vars.MIXLESS_BUNDLE_MODELS }}
         run: |
           set -euo pipefail
 
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           version="${tag#v}"
           channel="${{ github.event.inputs.channel || 'auto' }}"
+          bundle_models="${INPUT_BUNDLE_MODELS}"
+          if [[ "${bundle_models}" == "auto" ]]; then
+            if [[ "${VAR_BUNDLE_MODELS}" == "false" ]]; then
+              bundle_models="false"
+            else
+              bundle_models="true"
+            fi
+          fi
 
           if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Release tags must use semantic versions, for example v1.2.3 or v1.2.3-beta.1."
@@ -74,6 +95,7 @@ jobs:
             echo "version=${version}"
             echo "channel=${channel}"
             echo "build_number=${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            echo "bundle_models=${bundle_models}"
           } >> "${GITHUB_OUTPUT}"
 
   macos-desktop:
@@ -223,18 +245,26 @@ jobs:
         run: cargo run --locked -p mixless-tools -- prepare-inference-runtime target/inference-runtime
 
       - name: Cache pinned models
+        if: needs.resolve-release.outputs.bundle_models == 'true'
         uses: actions/cache@v4
         with:
           path: target/release-models
           key: stem-models-${{ hashFiles('crates/mixless-protocol/src/models.rs') }}
 
       - name: Prepare verified models
+        if: needs.resolve-release.outputs.bundle_models == 'true'
         run: cargo run --locked -p mixless-tools -- download-models target/release-models
 
-      - name: Assemble both app variants
+      - name: Assemble app variants
+        env:
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         run: |
           set -euo pipefail
-          for variant in standard bundled; do
+          variants=(standard)
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            variants+=(bundled)
+          fi
+          for variant in "${variants[@]}"; do
             bundle_args=(bundle
               target/universal-apple-darwin/release/mixless
               "dist/${variant}/Mixless.app"
@@ -247,10 +277,11 @@ jobs:
             cargo run --locked -p mixless-tools -- "${bundle_args[@]}"
           done
 
-      - name: Sign, notarize and staple both app variants
+      - name: Sign, notarize and staple app variants
         shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         run: |
           set -euo pipefail
           if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
@@ -258,7 +289,11 @@ jobs:
           else
             notary_credentials=(--apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
           fi
-          for variant in standard bundled; do
+          variants=(standard)
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            variants+=(bundled)
+          fi
+          for variant in "${variants[@]}"; do
             app="dist/${variant}/Mixless.app"
             while IFS= read -r -d '' library; do
               codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${library}"
@@ -272,11 +307,12 @@ jobs:
             xcrun stapler validate "${app}"
           done
 
-      - name: Build, sign, notarize and verify both installer DMGs
+      - name: Build, sign, notarize and verify installer DMGs
         shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           VERSION: ${{ needs.resolve-release.outputs.version }}
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         run: |
           set -euo pipefail
           if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
@@ -285,7 +321,11 @@ jobs:
             notary_credentials=(--apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
           fi
           mkdir -p release-artifacts
-          for variant in standard bundled; do
+          variants=(standard)
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            variants+=(bundled)
+          fi
+          for variant in "${variants[@]}"; do
             suffix=""
             if [[ "${variant}" == "bundled" ]]; then suffix="-with-models"; fi
             dmg="dist/Mixless-macOS-${VERSION}${suffix}.dmg"
@@ -296,7 +336,11 @@ jobs:
             codesign --verify --verbose=4 "${dmg}"
             spctl --assess --type open --context context:primary-signature --verbose=4 "${dmg}"
             xcrun stapler validate "${dmg}"
-            scripts/verify-macos-dmg.sh "${dmg}" "${variant}"
+            if [[ "${variant}" == "standard" && "${BUNDLE_MODELS}" == "true" ]]; then
+              MIXLESS_VERIFY_MODEL_DIR="$PWD/target/release-models" scripts/verify-macos-dmg.sh "${dmg}" "${variant}"
+            else
+              scripts/verify-macos-dmg.sh "${dmg}" "${variant}"
+            fi
             cp "${dmg}" release-artifacts/
           done
 
@@ -336,42 +380,63 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
           VERSION: ${{ needs.resolve-release.outputs.version }}
           CHANNEL: ${{ needs.resolve-release.outputs.channel }}
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         run: |
           set -euo pipefail
           cd release-artifacts
           dmg="Mixless-macOS-${VERSION}.dmg"
-          bundled_dmg="Mixless-macOS-${VERSION}-with-models.dmg"
-          shasum -a 256 -- "${dmg}" "${bundled_dmg}" > SHA256SUMS.txt
           digest="$(shasum -a 256 -- "${dmg}" | awk '{print $1}')"
-          bundled_digest="$(shasum -a 256 -- "${bundled_dmg}" | awk '{print $1}')"
           base="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
-          jq -n \
-            --arg channel "${CHANNEL}" \
-            --arg version "${VERSION}" \
-            --arg tag "${RELEASE_TAG}" \
-            --arg url "${base}/${dmg}" \
-            --arg sha256 "${digest}" \
-            --arg bundled_url "${base}/${bundled_dmg}" \
-            --arg bundled_sha256 "${bundled_digest}" \
-            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '{channel: $channel, version: $version, tag: $tag, pub_date: $date,
-              platforms: {
-                "darwin-universal": {url: $url, sha256: $sha256, name: ($url | split("/") | last)},
-                "darwin-universal-bundled": {url: $bundled_url, sha256: $bundled_sha256, name: ($bundled_url | split("/") | last)}
-              }}' \
-            > "mixless-${CHANNEL}-latest.json"
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            bundled_dmg="Mixless-macOS-${VERSION}-with-models.dmg"
+            shasum -a 256 -- "${dmg}" "${bundled_dmg}" > SHA256SUMS.txt
+            bundled_digest="$(shasum -a 256 -- "${bundled_dmg}" | awk '{print $1}')"
+            jq -n \
+              --arg channel "${CHANNEL}" \
+              --arg version "${VERSION}" \
+              --arg tag "${RELEASE_TAG}" \
+              --arg url "${base}/${dmg}" \
+              --arg sha256 "${digest}" \
+              --arg bundled_url "${base}/${bundled_dmg}" \
+              --arg bundled_sha256 "${bundled_digest}" \
+              --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{channel: $channel, version: $version, tag: $tag, pub_date: $date,
+                platforms: {
+                  "darwin-universal": {url: $url, sha256: $sha256, name: ($url | split("/") | last)},
+                  "darwin-universal-bundled": {url: $bundled_url, sha256: $bundled_sha256, name: ($bundled_url | split("/") | last)}
+                }}' \
+              > "mixless-${CHANNEL}-latest.json"
+          else
+            shasum -a 256 -- "${dmg}" > SHA256SUMS.txt
+            jq -n \
+              --arg channel "${CHANNEL}" \
+              --arg version "${VERSION}" \
+              --arg tag "${RELEASE_TAG}" \
+              --arg url "${base}/${dmg}" \
+              --arg sha256 "${digest}" \
+              --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              '{channel: $channel, version: $version, tag: $tag, pub_date: $date,
+                platforms: {
+                  "darwin-universal": {url: $url, sha256: $sha256, name: ($url | split("/") | last)}
+                }}' \
+              > "mixless-${CHANNEL}-latest.json"
+          fi
 
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
           CHANNEL: ${{ needs.resolve-release.outputs.channel }}
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         run: |
           set -euo pipefail
-          mapfile -d '' files < <(find release-artifacts -type f -print0)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No release artifacts found" >&2
-            exit 1
+          files=(
+            "release-artifacts/Mixless-macOS-${RELEASE_TAG#v}.dmg"
+            "release-artifacts/SHA256SUMS.txt"
+            "release-artifacts/mixless-${CHANNEL}-latest.json"
+          )
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            files+=("release-artifacts/Mixless-macOS-${RELEASE_TAG#v}-with-models.dmg")
           fi
           notes_file="${RUNNER_TEMP}/release-notes.md"
           if [[ -f ".github/release-notes/${RELEASE_TAG}.md" ]]; then
@@ -379,14 +444,22 @@ jobs:
           else
             printf 'Signed and notarized macOS installer on the %s channel. Double-click mixless inside the DMG to install, or drag it to Applications.\n' "${CHANNEL}" > "${notes_file}"
           fi
-          cat >> "${notes_file}" <<'NOTES'
+          if [[ "${BUNDLE_MODELS}" == "true" ]]; then
+            cat >> "${notes_file}" <<'NOTES'
 
           Installers:
-          - `Mixless-macOS-VERSION.dmg`: standard; downloads models on first stem analysis.
+          - `Mixless-macOS-VERSION.dmg`: standard; downloads verified models on first stem analysis or from Preferences → Storage.
           - `Mixless-macOS-VERSION-with-models.dmg`: includes verified stem and note models for offline analysis on Apple Silicon. Intel Macs do not support model inference.
 
           Both variants contain the same app and use the same library. Updates keep your installed variant.
           NOTES
+          else
+            cat >> "${notes_file}" <<'NOTES'
+
+          Installer:
+          - `Mixless-macOS-VERSION.dmg`: downloads verified stem and note models on first stem analysis or on demand from Preferences → Storage on Apple Silicon. Intel Macs do not support model inference.
+          NOTES
+          fi
           sed -i "s/Mixless-macOS-VERSION/Mixless-macOS-${RELEASE_TAG#v}/g" "${notes_file}"
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             if [[ "$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft)" != "true" ]]; then
@@ -408,6 +481,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
           CHANNEL: ${{ needs.resolve-release.outputs.channel }}
+          BUNDLE_MODELS: ${{ needs.resolve-release.outputs.bundle_models }}
         with:
           script: |
             const tag = process.env.RELEASE_TAG;
@@ -430,6 +504,26 @@ jobs:
               core.setFailed(`${tag} is already published`);
               return;
             }
+            const repo = {owner: context.repo.owner, repo: context.repo.repo};
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              ...repo, release_id: release.id, per_page: 100,
+            });
+            const base = `Mixless-macOS-${tag.replace(/^v/, '')}`;
+            const bundled = `${base}-with-models.dmg`;
+            const expected = [`${base}.dmg`, 'SHA256SUMS.txt', `mixless-${process.env.CHANNEL}-latest.json`];
+            if (process.env.BUNDLE_MODELS === 'true') expected.push(bundled);
+            for (const name of expected) {
+              if (!assets.some(asset => asset.name === name && asset.state === 'uploaded')) {
+                core.setFailed(`Missing uploaded release asset ${name}`);
+                return;
+              }
+            }
+            // A standard-only rerun leaves the old bundled installer on the
+            // draft because --clobber only replaces files uploaded this time.
+            const stale = assets.find(asset => asset.name === bundled);
+            if (process.env.BUNDLE_MODELS === 'false' && stale) {
+              await github.rest.repos.deleteReleaseAsset({...repo, asset_id: stale.id});
+            }
             await github.rest.repos.updateRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -438,3 +532,76 @@ jobs:
               prerelease: process.env.CHANNEL !== 'stable',
               make_latest: process.env.CHANNEL === 'stable' ? 'true' : 'false',
             });
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs:
+      - resolve-release
+      - publish-release
+    if: needs.resolve-release.outputs.channel == 'stable'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mixless-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate Casks/mixless.rb
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG_SHA="$(sha256sum "release-artifacts/Mixless-macOS-${VERSION}.dmg" | awk '{print $1}')"
+          mkdir -p Casks
+          cat <<EOF > Casks/mixless.rb
+          cask "mixless" do
+            version "${VERSION}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/backrunner/mixless/releases/download/v#{version}/Mixless-macOS-#{version}.dmg"
+            name "Mixless"
+            desc "Native DJ workspace with dual decks, AutoMix, and local AI stems"
+            homepage "https://github.com/backrunner/mixless"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on macos: :monterey
+
+            app "Mixless.app"
+          end
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-cask
+          path: Casks/mixless.rb
+      - name: Push Casks/mixless.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Casks/mixless.rb."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Casks
+          cp Casks/mixless.rb tap-repo/Casks/mixless.rb
+          cd tap-repo
+          if git diff --quiet -- Casks/mixless.rb && [ -z "$(git ls-files --others --exclude-standard Casks/mixless.rb)" ]; then
+            echo "Homebrew cask in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Casks/mixless.rb
+          git commit -m "chore(mixless): update cask to v${VERSION}"
+          git push origin HEAD
