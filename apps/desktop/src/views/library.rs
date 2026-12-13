@@ -467,7 +467,7 @@ impl UiState {
                                     .text_color(theme::MUTED)
                                     .child(dur),
                             )
-                            .children(status::stem_badge(stem_statuses.get(&t.id)))
+                            .children(status::stem_badge(t.id, stem_statuses.get(&t.id)))
                             .children([false, true].map(|after| {
                                 drag::drop_target(
                                     track_state.clone(),

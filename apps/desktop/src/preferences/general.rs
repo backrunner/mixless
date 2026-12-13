@@ -207,6 +207,8 @@ impl Preferences {
                         .is_some_and(|s| s.has_bundled_models())
                     {
                         "Uses the included models offline."
+                    } else if self.core.stems.as_ref().is_some_and(|s| s.models_ready()) {
+                        "Models downloaded. Runs locally."
                     } else {
                         "Downloads models on first use, then runs locally."
                     },

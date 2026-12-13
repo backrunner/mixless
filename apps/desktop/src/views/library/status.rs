@@ -123,16 +123,20 @@ pub(super) fn overlay(
 }
 
 /// Separation progress is supplementary; only basic analysis covers the row.
-pub(super) fn stem_badge(status: Option<&crate::analysis::StemStatus>) -> Option<AnyElement> {
+pub(super) fn stem_badge(
+    track: TrackId,
+    status: Option<&crate::analysis::StemStatus>,
+) -> Option<AnyElement> {
     use crate::analysis::StemStatus;
-    let label = match status? {
-        StemStatus::Queued => "Stems · Queued".to_owned(),
-        StemStatus::Running(label) => label.clone(),
+    let (label, error) = match status? {
+        StemStatus::Queued => ("Stems (queued)".to_owned(), None),
+        StemStatus::Running(label) => (label.clone(), None),
         StemStatus::Ready => return None,
-        StemStatus::Failed(_) => "Stems unavailable".to_owned(),
+        StemStatus::Failed(reason) => ("Stems unavailable".to_owned(), Some(reason.clone())),
     };
     Some(
         gpui::div()
+            .id(("stem-status", track.0 as usize))
             .absolute()
             .right_2()
             .bottom_0()
@@ -140,6 +144,12 @@ pub(super) fn stem_badge(status: Option<&crate::analysis::StemStatus>) -> Option
             .text_color(theme::MUTED)
             .bg(theme::with_alpha(theme::PANEL_INSET, 0.8))
             .child(label)
+            .when_some(error, |el, reason| {
+                el.tooltip(move |_, cx| {
+                    cx.new(|_| crate::views::TextTip(reason.clone().into()))
+                        .into()
+                })
+            })
             .into_any_element(),
     )
 }

@@ -38,6 +38,135 @@ impl Preferences {
         });
     }
 
+    fn download_models(&mut self) {
+        let core = self.core.clone();
+        let progress_slot = self.model_download_progress.clone();
+        *progress_slot.lock().expect("model download progress") =
+            Some("Downloading analysis models…".into());
+        self.status = "Downloading analysis models…".into();
+        self.error = false;
+        self.confirm_clear = None;
+        self.start_job(move || {
+            let result = core
+                .stems
+                .as_ref()
+                .ok_or_else(|| "Stem analysis is not available".to_string())
+                .and_then(|stems| {
+                    stems
+                        .prepare_models(
+                            &mut |progress| {
+                                if let mixless_stems::Progress::Downloading { model, percent } =
+                                    progress
+                                {
+                                    *progress_slot.lock().expect("model download progress") =
+                                        Some(format!("Downloading {model} ({percent}%)"));
+                                }
+                            },
+                            &|| {
+                                !core
+                                    .shutting_down
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|()| storage::report(&core));
+            JobResult::ModelsDownload(result)
+        });
+    }
+
+    fn models_row(&self, bytes: u64, cx: &Context<Self>) -> gpui::Div {
+        let busy = self.job.is_some();
+        let armed = self.confirm_clear == Some(ClearKind::Models);
+        let supported = mixless_stems::inference_supported();
+        let bundled = self
+            .core
+            .stems
+            .as_ref()
+            .is_some_and(|s| s.has_bundled_models());
+        let ready = self.core.stems.as_ref().is_some_and(|s| s.models_ready());
+        let downloading = self
+            .model_download_progress
+            .lock()
+            .expect("model download progress")
+            .clone();
+        let detail = if let Some(progress) = downloading {
+            progress
+        } else if !supported {
+            "Separation requires Apple Silicon. Clear removes downloaded copies only.".into()
+        } else if bundled {
+            "Included in app. Clear removes downloaded copies only.".into()
+        } else if ready {
+            "Downloaded for offline use. Clear removes downloaded copies only.".into()
+        } else {
+            "Not downloaded yet. Downloads on first stem analysis or on demand.".into()
+        };
+        let can_download = supported && !bundled && !ready;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .min_h(px(56.))
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(theme::LINE_SOFT)
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().child("Analysis models"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::MUTED)
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_none()
+                    .child(
+                        div()
+                            .text_color(theme::MUTED)
+                            .child(storage::format_bytes(bytes)),
+                    )
+                    .when(can_download, |el| {
+                        el.child(self.button(
+                            "download-models",
+                            "Download",
+                            !busy,
+                            |s, _, _| s.download_models(),
+                            cx,
+                        ))
+                    })
+                    .child(
+                        self.button(
+                            "clear-models",
+                            if armed { "Confirm clear" } else { "Clear" },
+                            !busy && (bytes > 0 || armed),
+                            move |s, _, _| {
+                                if s.confirm_clear == Some(ClearKind::Models) {
+                                    s.confirm_clear = None;
+                                    s.clear_storage(ClearKind::Models);
+                                } else {
+                                    s.confirm_clear = Some(ClearKind::Models);
+                                }
+                            },
+                            cx,
+                        )
+                        .when(armed, |el| el.text_color(theme::DANGER)),
+                    ),
+            )
+    }
+
     /// A cache row: name and what it holds on the left, size plus an optional
     /// two-step Clear on the right. The first click arms; the second clears.
     fn storage_row(
@@ -187,14 +316,7 @@ impl Preferences {
                         Some(ClearKind::Artwork),
                         cx,
                     ),
-                    self.storage_row(
-                        "models",
-                        "Analysis models",
-                        "Downloaded copies only; models included in the app are kept",
-                        report.models,
-                        Some(ClearKind::Models),
-                        cx,
-                    ),
+                    self.models_row(report.models, cx),
                 ],
             ))
             .child(setting_group(

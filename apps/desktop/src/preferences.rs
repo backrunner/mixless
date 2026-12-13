@@ -83,6 +83,7 @@ enum JobResult {
     Dir(Option<PathBuf>),
     Storage(Result<StorageReport, String>),
     StorageClear(Result<(u64, StorageReport), String>),
+    ModelsDownload(Result<StorageReport, String>),
 }
 
 pub struct Preferences {
@@ -114,6 +115,7 @@ pub struct Preferences {
     error: bool,
     storage: Option<StorageReport>,
     storage_scan: storage_page::ScanState,
+    model_download_progress: Arc<std::sync::Mutex<Option<String>>>,
     confirm_clear: Option<ClearKind>,
     confirm_reset: bool,
     controller_advanced: bool,
@@ -176,6 +178,7 @@ impl Preferences {
             status,
             storage: None,
             storage_scan: storage_page::ScanState::Idle,
+            model_download_progress: Arc::new(std::sync::Mutex::new(None)),
             confirm_clear: None,
             confirm_reset: false,
             controller_advanced: false,
@@ -333,6 +336,49 @@ impl Preferences {
                         self.refresh_storage();
                     }
                 },
+                Ok(JobResult::ModelsDownload(result)) => {
+                    *self
+                        .model_download_progress
+                        .lock()
+                        .expect("model download progress") = None;
+                    match result {
+                        Ok(report) => {
+                            self.storage = Some(report);
+                            self.result(Ok(()), "Analysis models ready");
+                            if self.core.settings.get().deep_analysis {
+                                let core = self.core.clone();
+                                std::thread::spawn(move || {
+                                    let failed: std::collections::HashSet<_> = core
+                                        .analysis
+                                        .stem_statuses()
+                                        .into_iter()
+                                        .filter_map(|(id, status)| {
+                                            matches!(status, crate::analysis::StemStatus::Failed(_))
+                                                .then_some(id)
+                                        })
+                                        .collect();
+                                    if !failed.is_empty()
+                                        && let Ok(tracks) = core.library.list_tracks()
+                                    {
+                                        let retry_tracks: Vec<_> = tracks
+                                            .into_iter()
+                                            .filter(|t| failed.contains(&t.id))
+                                            .collect();
+                                        for track in &retry_tracks {
+                                            core.analysis.forget(track.id);
+                                        }
+                                        crate::analysis::schedule(&core, &retry_tracks);
+                                        crate::automix::refresh_previews(&core);
+                                    }
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            self.result(Err(error), "");
+                            self.refresh_storage();
+                        }
+                    }
+                }
                 Ok(JobResult::Dir(dir)) => {
                     if let Some(dir) = dir {
                         let result = crate::state::ensure_writable_dir(&dir).and_then(|()| {
@@ -341,8 +387,23 @@ impl Preferences {
                         self.result(result, "Download folder saved");
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => self.job = Some(rx),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(progress) = self
+                        .model_download_progress
+                        .lock()
+                        .expect("model download progress")
+                        .clone()
+                    {
+                        self.status = progress;
+                        self.error = false;
+                    }
+                    self.job = Some(rx);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    *self
+                        .model_download_progress
+                        .lock()
+                        .expect("model download progress") = None;
                     if self.storage_scan == storage_page::ScanState::Running {
                         self.storage_scan = storage_page::ScanState::Idle;
                     }

@@ -8,7 +8,7 @@
 
 列表在波形旁显示模型下载、分轨、音符分析进度。失败时保留基础分析和可播放状态，显示基础分析提示；右键 **Reanalyze** 可重试。关闭设置或退出应用会在块边界取消任务。文件内容发生变化或用户重新分析后，旧任务不能发布过时结果。
 
-标准版在第一次使用时下载模型到应用数据目录的 `models/`；内置模型版通过 `mixless-tools bundle --models DIR` 将相同的校验后权重装入 `Contents/Resources/models/`，运行时只读加载，不在 App 内写锁或产生第二份下载缓存。清理下载缓存不删除内置权重。`MIXLESS_MODEL_DIR` 显式覆盖仍优先，方便隔离验证。只发送公开模型下载请求，不上传音频。权重以固定版本 URL 和 SHA-256 校验，未完成/损坏的下载不能交给推理引擎。
+标准版在第一次使用时（或在 **Preferences → Storage** 手动触发）通过 `mixless-net`（遵循环境变量与 macOS 系统代理/PAC/SOCKS5，逐跳解析重定向）下载模型到应用数据目录的 `models/`，支持 HTTP Range 断点续传、瞬断重试与镜像回退（`hf-mirror.com`、`cdn.jsdelivr.net`），并可通过 `MIXLESS_MODEL_BASE_URL` 指定自定义镜像。模型下载在申请分轨内存与 CPU 配额前完成，不阻塞基础分析。内置模型版通过 `mixless-tools bundle --models DIR` 将相同的校验后权重装入 `Contents/Resources/models/`，运行时只读加载，不在 App 内写锁或产生第二份下载缓存。清理下载缓存不删除内置权重。`MIXLESS_MODEL_DIR` 显式覆盖仍优先，方便隔离验证。只发送公开模型下载请求，不上传音频。权重以固定版本 URL 和 SHA-256 校验，未完成/损坏的下载不能交给推理引擎。发行版既支持同时发布标准版与内置模型版，也支持通过 `bundle_models=false` / `MIXLESS_BUNDLE_MODELS=false` 仅发布不携带模型的标准版；DMG 校验同时覆盖推理运行时校验（`verify-inference-runtime`）、标准版模型获取执行（`--check-model-download`）与内置模型离线执行（`--check-bundled-models`）。
 
 ## 模型与音频
 
