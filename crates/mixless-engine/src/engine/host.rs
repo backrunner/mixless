@@ -454,6 +454,17 @@ impl Engine {
         }
     }
 
+    /// Scheduling hint for background work. Avoid building a full UI
+    /// snapshot (and locking the device configuration) for every pair.
+    pub fn playback_active(&self) -> bool {
+        self.shared.automation.enabled.load(Ordering::Acquire)
+            || self
+                .shared
+                .decks
+                .iter()
+                .any(|d| d.playing.load(Ordering::Acquire))
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         self.shared.snapshot()
     }

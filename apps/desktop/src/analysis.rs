@@ -49,34 +49,39 @@ pub struct PreparedTrack {
     pub wave: Arc<mixless_protocol::Waveform>,
     // Cached stream-hash of `analysis` JSON; invalidated automatically whenever
     // a new `PreparedTrack` is constructed (reanalysis or stem enhancement).
-    pub(crate) evidence_hash: Arc<OnceLock<u64>>,
+    pub(crate) evidence_hash: Arc<OnceLock<Result<[u8; 32], String>>>,
 }
 
 impl PreparedTrack {
-    pub(crate) fn evidence_hash(&self) -> Result<u64, String> {
-        if let Some(&hash) = self.evidence_hash.get() {
-            return Ok(hash);
-        }
-        let hash = hash_analysis(&self.analysis)?;
-        Ok(*self.evidence_hash.get_or_init(|| hash))
+    pub(crate) fn evidence_hash(&self) -> Result<[u8; 32], String> {
+        self.evidence_hash
+            .get_or_init(|| hash_analysis(&self.analysis))
+            .clone()
     }
 }
 
-pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<u64, String> {
-    use std::hash::Hasher;
-    struct Sink(std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for Sink {
+// Playback, directional pair costs and complete orders share a single
+// stable digest of immutable analysis data. Buffer the serializer's small
+// writes without retaining the full JSON payload.
+pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    struct Sink(Sha256);
+    impl Write for Sink {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.write(data);
+            self.0.update(data);
             Ok(data.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut sink = Sink(Default::default());
-    serde_json::to_writer(&mut sink, analysis).map_err(|e| e.to_string())?;
-    Ok(sink.0.finish())
+    let mut sink = Sink(Sha256::new());
+    let mut writer = std::io::BufWriter::new(&mut sink);
+    serde_json::to_writer(&mut writer, analysis).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(sink.0.finalize().into())
 }
 
 #[derive(Default)]
@@ -508,13 +513,26 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
         wave,
         evidence_hash: Arc::new(OnceLock::new()),
     };
+    replace_cached(core, &prepared);
+    Ok(prepared)
+}
+
+fn replace_cached(core: &AppCore, prepared: &PreparedTrack) {
+    // A sequential forecast followed by staging from the top evicts every
+    // upcoming entry if the working set wraps the FIFO. Keep a typical set
+    // of analysis + waveform data, never PCM. The dense features scale with
+    // duration, so budget long recordings separately from the track count.
+    const TRACK_LIMIT: usize = 32;
+    const SECONDS_LIMIT: f32 = 2. * 60. * 60.;
     let mut cache = core.analysis.prepared.lock().expect("prepared cache");
-    cache.retain(|p| p.track.id != id);
+    cache.retain(|p| p.track.id != prepared.track.id);
     cache.push_back(prepared.clone());
-    while cache.len() > 8 {
+    while cache.len() > 1
+        && (cache.len() > TRACK_LIMIT
+            || cache.iter().map(|p| p.analysis.duration_sec).sum::<f32>() > SECONDS_LIMIT)
+    {
         cache.pop_front();
     }
-    Ok(prepared)
 }
 
 /// Verify the decoded revision before the short publication lock. Cancelling
@@ -662,6 +680,30 @@ pub fn publish_load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_cache_is_bounded_by_track_count_and_audio_duration() {
+        let (_dir, core, tracks) = crate::automix::tests::fixture();
+        let mut p = prepare(&core, tracks[0]).unwrap();
+        Arc::make_mut(&mut p.analysis).duration_sec = 180.;
+        for i in 1..=33 {
+            p.track.id = TrackId(i);
+            replace_cached(&core, &p);
+        }
+        let cached = |id| {
+            core.analysis
+                .cached_prepared(TrackId(id), &p.track.content_hash)
+        };
+        assert!(cached(1).is_none());
+        assert!(cached(2).is_some());
+        assert!(cached(33).is_some());
+        Arc::make_mut(&mut p.analysis).duration_sec = 7200.;
+        replace_cached(&core, &p);
+        assert!(cached(32).is_none());
+        assert_eq!(cached(33).unwrap().analysis.duration_sec, 7200.);
+        core.analysis.forget(p.track.id);
+        assert!(cached(33).is_none());
+    }
 
     #[test]
     fn preparation_waits_for_work_but_not_terminal_failures() {

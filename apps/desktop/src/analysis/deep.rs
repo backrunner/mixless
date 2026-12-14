@@ -345,15 +345,6 @@ fn run(core: &AppCore, id: TrackId, generation: u64) -> Result<PreparedTrack, St
     Ok(enhanced)
 }
 
-fn replace_cached(core: &AppCore, prepared: &PreparedTrack) {
-    let mut cache = core.analysis.prepared.lock().expect("prepared cache");
-    cache.retain(|p| p.track.id != prepared.track.id);
-    cache.push_back(prepared.clone());
-    while cache.len() > 8 {
-        cache.pop_front();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

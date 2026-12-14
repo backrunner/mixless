@@ -178,20 +178,28 @@ pub(super) fn reset_session(core: &Arc<AppCore>) {
     }
 }
 
+fn advance_history(
+    recent: &mut Vec<mixless_protocol::StrategyId>,
+    plan: &mixless_protocol::MixPlan,
+) {
+    if let Some(summary) = &plan.summary {
+        recent.push(summary.strategy);
+        if recent.len() > 4 {
+            recent.drain(..recent.len() - 4);
+        }
+    }
+}
+
 /// Called only after successful engine publication, under automix_commit.
 pub(super) fn committed(core: &Arc<AppCore>, plan: Arc<mixless_protocol::MixPlan>) {
-    if let Some(summary) = &plan.summary {
-        let mut recent = core
+    advance_history(
+        &mut core
             .mix_preparation
             .recent_strategies
             .lock()
-            .expect("recent strategies");
-        recent.push(summary.strategy);
-        if recent.len() > 4 {
-            let drop_n = recent.len() - 4;
-            recent.drain(..drop_n);
-        }
-    }
+            .expect("recent strategies"),
+        &plan,
+    );
     let tracks = core.mix_preparation.tracks();
     if tracks.is_empty() {
         return;
@@ -408,6 +416,10 @@ pub(super) fn plan_sequence(
             PerformanceOffset::identity(),
         )
     };
+    // An existing anchor is already in the committed history. Advance a
+    // private copy for each future pair so playback finds the same cache key
+    // after publishing its predecessor. Never commit speculative history.
+    let mut recent = core.mix_preparation.recent_strategies();
     for step in 0..count {
         if !active() {
             return None;
@@ -442,6 +454,7 @@ pub(super) fn plan_sequence(
             Some(tracks[next_idx]),
             prepared[next_idx].as_ref(),
             stems[i] && stems[j],
+            &recent,
         );
         let pair = match pair {
             Ok(pair) => pair,
@@ -472,6 +485,7 @@ pub(super) fn plan_sequence(
         entry = mixless_mixplan::established_entry(&pair.plan, &b.analysis);
         earliest = pair.plan.t_end_b;
         offset_a = pair.plan.incoming_offset_end;
+        advance_history(&mut recent, &pair.plan);
         pairs[i] = Some(pair);
     }
     Some(pairs)
