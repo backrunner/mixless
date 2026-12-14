@@ -44,6 +44,7 @@ struct Values {
 
 #[derive(Default)]
 struct TrackCache {
+    windows: blends::SourceWindows,
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,
     peaks: OnceLock<mixless_protocol::TrackPeaks>,

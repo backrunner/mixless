@@ -77,7 +77,14 @@ pub(super) fn choose(
 ) -> Outcome<(MixPlan, f32, Metrics)> {
     let evidence = crate::evidence::Prepared::new(ctx, true);
     let prepared = super::render::Prepared::new(plan, ctx, frames, n);
-    let sources = crate::level::routed::SourceGrid::new(plan, ctx.outgoing, ctx.incoming);
+    // A cached measurement or an early rejection needs no routed samples.
+    // Only build this grid if a shape actually reaches the overlap checks.
+    let grid = std::sync::OnceLock::new();
+    let sources = || {
+        std::sync::Arc::clone(grid.get_or_init(|| {
+            crate::level::routed::SourceGrid::new(plan, ctx.outgoing, ctx.incoming)
+        }))
+    };
     let mut best: Option<(Shape, f32, Metrics)> = None;
     let mut best_merit = f32::INFINITY;
     let bar_sec = (prepared.clock_n / n.max(1.)).max(0.25);
@@ -121,7 +128,7 @@ pub(super) fn choose(
                 scratch,
                 ctx.outgoing,
                 ctx.incoming,
-                Some(std::sync::Arc::clone(&sources)),
+                Some(sources()),
                 || {
                     let overlap = crate::experience::overlap_with_reference(
                         scratch,
@@ -170,7 +177,7 @@ pub(super) fn choose(
             scratch,
             ctx.outgoing,
             ctx.incoming,
-            Some(std::sync::Arc::clone(&sources)),
+            Some(sources()),
             || {
                 let overlap = crate::experience::overlap_with_reference(
                     scratch,

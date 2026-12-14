@@ -18,7 +18,10 @@ mod tests;
 mod voices;
 
 use crate::{score::Tonality, PlanContext};
-use evidence::{frames, voice_windows, Frame};
+#[cfg(test)]
+use evidence::frames;
+pub(crate) use evidence::SourceWindow;
+use evidence::{voice_windows, Frame};
 use mixless_protocol::{MixPlan, Polyline};
 
 #[derive(Clone, Copy, Debug)]
@@ -238,15 +241,20 @@ pub(crate) fn arrange_bounded(
     if cached.as_ref().is_some_and(|c| c.is_empty()) {
         return empty();
     }
-    let Some(frames) = frames(p, ctx) else {
+    let local = [SourceWindow::default(), SourceWindow::default()];
+    let saved = window.as_ref().and_then(|w| w.sources(ctx));
+    let source = saved
+        .as_ref()
+        .map_or([&local[0], &local[1]], |[a, b]| [a.as_ref(), b.as_ref()]);
+    let Some(frames) = evidence::measured_frames(p, ctx, source) else {
         return Outcome::Infeasible;
     };
     let candidates = if let Some(cached) = cached {
         cached
     } else {
         let mut voices = [
-            voice_windows(&p.outgoing_source, ctx.outgoing, n, 0.125),
-            voice_windows(&p.incoming_source, ctx.incoming, n, 0.125),
+            source[0].voices(&p.outgoing_source, ctx.outgoing, n),
+            source[1].voices(&p.incoming_source, ctx.incoming, n),
         ];
         // A source entrance already at a complete breath can open the voice at
         // launch. Requiring a second rest later would hide its first whole line.
@@ -283,6 +291,7 @@ pub(crate) fn arrange_bounded(
             protected,
             handoff,
             &duration_reward,
+            window,
         );
         let candidates: Schedules = candidates.into();
         if let Some(window) = window {

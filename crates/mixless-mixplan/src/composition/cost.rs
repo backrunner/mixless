@@ -7,10 +7,19 @@ use envelopes::gains;
 
 #[derive(Debug)]
 pub(super) enum Rejection {
-    /// Voice, tonal overlap and foreground gates do not depend on drum fades.
-    Shared,
+    /// All the samples in this run failed the foreground test.
+    Foreground { first: f32, last: f32 },
+    /// The interval contains enough simultaneous tonal material to fail,
+    /// possibly on nonconsecutive samples. A vocal clash needs just one.
+    Tonal { first: f32, last: f32 },
     /// Routed power includes drums, so this rejection is shape-specific.
-    Level,
+    Level(f32),
+}
+
+impl Rejection {
+    pub(super) fn independent_of_drums(&self) -> bool {
+        matches!(self, Self::Foreground { .. } | Self::Tonal { .. })
+    }
 }
 
 struct PreparedFrame {
@@ -175,7 +184,7 @@ fn hp_denom(hp: f32) -> [f32; 3] {
 }
 
 impl Prepared {
-    /// Validate all drum-independent gates (`Rejection::Shared`) once across a
+    /// Validate all drum-independent gates once across a
     /// batch of drum variants and precompute their shared non-drum power terms.
     pub(super) fn prepare_shared(&self, shape: &Shape) -> Option<PreparedShared> {
         let tonality = self.tonality;
@@ -457,6 +466,11 @@ impl Prepared {
         let tonality = self.tonality;
         let len = self.data.len();
         let mut absent = 0.;
+        // The frame grid belongs to the window. Matching gains from the first
+        // contributing sample through the failure reproduces every increment,
+        // including the first sample's distance from the preceding grid point.
+        let mut absent_start = 0.;
+        let mut shared_start = 0.;
         let mut previous = 0.;
         // Tonal time both decks hold above -12 dB (unknown keys) or at all
         // (conflicting keys): one bar is a crossfade, not a sustained layer.
@@ -499,10 +513,8 @@ impl Prepared {
             let st1 = vcleq_f32(d1, zero);
             (s0, e0, d0, st0, s1, e1, d1, st1)
         };
-        // Pass 1: evaluate all drum-independent (`Shared`) gates first, caching
-        // gains for pass 2. Any `Shared` failure makes every drum variant
-        // infeasible, so returning `Err(Rejection::Shared)` immediately skips
-        // all `power`, `highpass`, and `log10f` work on rejected shapes.
+        // Evaluate the drum-independent gates first. A failure rejects all
+        // drum variants before the routed power pass.
         // Avoid zeroing 4 KB of stack on every call when Pass 1 may reject early.
         let mut stack_gains = [std::mem::MaybeUninit::<[[f32; 4]; 2]>::uninit(); 130];
         let mut heap_gains = if len > stack_gains.len() {
@@ -519,9 +531,15 @@ impl Prepared {
             let f = &data.frame;
             if f.u < min_start_shared {
                 if data.absent_pure[0] {
+                    if absent == 0. {
+                        absent_start = f.u;
+                    }
                     absent += f.u - previous;
                     if absent >= 1. {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Foreground {
+                            first: absent_start,
+                            last: f.u,
+                        });
                     }
                 } else {
                     absent = 0.;
@@ -539,9 +557,15 @@ impl Prepared {
             }
             if f.u >= max_end_shared {
                 if data.absent_pure[1] {
+                    if absent == 0. {
+                        absent_start = f.u;
+                    }
                     absent += f.u - previous;
                     if absent >= 1. {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Foreground {
+                            first: absent_start,
+                            last: f.u,
+                        });
                     }
                 } else {
                     absent = 0.;
@@ -592,7 +616,10 @@ impl Prepared {
             if tonality != Tonality::Compatible {
                 let sounding = |d: usize, s: usize| data.sounding[d][s];
                 if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {
-                    return Err(Rejection::Shared);
+                    return Err(Rejection::Tonal {
+                        first: f.u,
+                        last: f.u,
+                    });
                 }
                 let tonal = |d: usize| {
                     let mut m = 0f32;
@@ -608,14 +635,23 @@ impl Prepared {
                     m
                 };
                 if tonal(0) > floor && tonal(1) > floor {
+                    if shared == 0. {
+                        shared_start = f.u;
+                    }
                     shared += f.u - previous;
                     if shared > 1. + 1e-4 {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Tonal {
+                            first: shared_start,
+                            last: f.u,
+                        });
                     }
                 }
             }
             if data.voice_both && g[0][0] * g[1][0] > 0.01 {
-                return Err(Rejection::Shared);
+                return Err(Rejection::Tonal {
+                    first: f.u,
+                    last: f.u,
+                });
             }
             let progress = g[1][2];
             let bed = data.melody[0] * (g[0][2] * g[0][2]) + data.melody[1] * (g[1][2] * g[1][2]);
@@ -626,9 +662,15 @@ impl Prepared {
                 && voice < data.available * 0.125)
                 || (expected > data.full_sum_05 && bed + voice < expected * 0.25)
             {
+                if absent == 0. {
+                    absent_start = f.u;
+                }
                 absent += f.u - previous;
                 if absent >= 1. {
-                    return Err(Rejection::Shared);
+                    return Err(Rejection::Foreground {
+                        first: absent_start,
+                        last: f.u,
+                    });
                 }
             } else {
                 absent = 0.;
@@ -645,14 +687,14 @@ impl Prepared {
             let f = &data.frame;
             if f.u < min_start {
                 if data.level_reject_pure[0] {
-                    return Err(Rejection::Level);
+                    return Err(Rejection::Level(f.u));
                 }
                 cost += data.cost_pure[0];
                 continue;
             }
             if f.u >= max_end {
                 if data.level_reject_pure[1] {
-                    return Err(Rejection::Level);
+                    return Err(Rejection::Level(f.u));
                 }
                 cost += data.cost_pure[1];
                 continue;
@@ -665,11 +707,11 @@ impl Prepared {
                 (((((p[0][0] + p[0][1]) + p[0][2]) + p[1][0]) + p[1][1]) + p[1][2]).max(1e-12);
             let ratio = heard / target;
             if ratio < 0.25 {
-                return Err(Rejection::Level);
+                return Err(Rejection::Level(f.u));
             }
             let delta = 10. * ratio.log10();
             if delta < -6. {
-                return Err(Rejection::Level);
+                return Err(Rejection::Level(f.u));
             }
             cost += delta.min(0.).powi(2) + 0.2 * delta.max(0.).powi(2);
             for b in [1, 2] {

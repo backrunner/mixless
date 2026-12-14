@@ -2,6 +2,7 @@
 //! Keep all five kit anchors in each tonal job to reuse melodic windows and
 //! amortize evidence setup. Ordered flattening keeps the first exact schedule.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn candidates(
@@ -16,6 +17,7 @@ pub(super) fn candidates(
     protected: f32,
     handoff: f32,
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
+    window: Option<crate::memo::Blend>,
 ) -> Vec<evaluation::Candidate> {
     // Most proposed windows fail to produce even one legal shape.
     // Delay the 1/8-bar power grid until the first viable seed.
@@ -38,6 +40,7 @@ pub(super) fn candidates(
         },
         duration_reward,
         !cfg!(feature = "trace") && !crate::order::parallel::busy(),
+        window,
     )
 }
 
@@ -56,7 +59,13 @@ pub(super) fn generate<'a>(
     samples: impl Fn() -> Option<&'a [participation::Sample]> + Sync,
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
     parallel: bool,
+    window: Option<crate::memo::Blend>,
 ) -> Vec<evaluation::Candidate> {
+    // The level and overlap gates use source frames and bar positions.
+    // Only the melody slope cost uses playback seconds. If any drum trial
+    // reached a score, its winning width could change on a different clock.
+    // A failed fit then says nothing about other playback rates.
+    let scored_drum = AtomicBool::new(false);
     let harmonic = tonality == Tonality::Compatible;
     let costs = search::Costs::new(frames, tonality);
     let measured = std::sync::OnceLock::new();
@@ -74,9 +83,9 @@ pub(super) fn generate<'a>(
         .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
         .map(|peak| bar_at(&p.incoming_source, peak.0))
         .fold(n, f32::min);
-    let candidate = |shape: Shape, local_rejected: &mut search::FxHashSet<_>| {
+    let candidate = |shape: Shape, failures: &mut search::Failures| {
         // Count the audible overlap, not a reserved playback window.
-        costs.get_with_local(&shape, local_rejected).map(|c| {
+        costs.get_with_local(&shape, failures).map(|c| {
             let base = (c / 100.).min(0.1) + harmony::cost(conflicts(), &shape, reference);
             let upper = samples().map_or(n, |samples| {
                 participation::upper(samples, &shape, reference)
@@ -102,19 +111,22 @@ pub(super) fn generate<'a>(
         let mut windows = crate::melody::Search::new(ctx, p, n);
         let mut candidates = Vec::new();
         let mut seen = search::FxHashSet::default();
-        let mut local_rejected = search::FxHashSet::default();
-        let mut consider = |local_rejected: &mut search::FxHashSet<[u32; 12]>, shape: Shape| {
+        let mut failures = search::Failures::default();
+        let mut consider = |failures: &mut search::Failures, shape: Shape| {
+            if failures.rejects(&shape) {
+                return;
+            }
             let key = search::key(&shape);
             if !seen.insert(key) {
                 return;
             }
-            if let Some(c) = candidate(shape, local_rejected) {
+            if let Some(c) = candidate(shape, failures) {
                 candidates.push(c);
             }
         };
         if index == 4 {
             for shape in alternatives::shapes(&mut windows, p, ctx, voices, tonality, n) {
-                consider(&mut local_rejected, shape);
+                consider(&mut failures, shape);
             }
         } else {
             // Short windows can clamp multiple seeds onto exactly the
@@ -126,6 +138,63 @@ pub(super) fn generate<'a>(
                 return candidates;
             }
             let pairs = voices::pairs(voices, tonal, handoff, harmonic);
+
+            // Phrase alignment reads vocals, melody and bass only. Solve it
+            // once per voice pair, then fill the kit lanes in original anchor
+            // order so ties still go to the same schedule.
+            let mut templates = Vec::with_capacity(pairs.len());
+            let mut shape = [[Fade { start: 0., end: n }; 4]; 2];
+            let bass_anchor = (handoff - 0.0625).max(0.25);
+            for (part, anchor, width) in [(2, tonal, 2.), (3, bass_anchor, 0.0625)] {
+                let end = (anchor + width).min(n);
+                shape[0][part] = Fade { start: anchor, end };
+                shape[1][part] = shape[0][part];
+            }
+            for &(voice_out, voice_in) in &pairs {
+                let mut shape = shape;
+                shape[0][0] = voice_out;
+                shape[1][0] = voice_in;
+                if !harmonic && manual {
+                    // Unknown/different keys: every tonal part of A must be out
+                    // before any tonal part of B is exposed. Drums can still ride.
+                    let gate = voice_out.end.max(tonal).max(handoff);
+                    if gate > n - 0.25 || voice_in.start < gate {
+                        continue;
+                    }
+                    for part in [2, 3] {
+                        shape[0][part] = Fade {
+                            start: (gate - 1.).max(0.25),
+                            end: gate,
+                        };
+                        shape[1][part] = Fade {
+                            start: gate,
+                            end: (gate + 1.).min(n),
+                        };
+                    }
+                }
+                let shapes = if manual {
+                    vec![shape]
+                } else {
+                    phrasing::shapes_with_arrival(
+                        &mut windows,
+                        p,
+                        ctx,
+                        shape,
+                        &voices[1],
+                        tonality,
+                        protected,
+                        arrival,
+                        n,
+                    )
+                };
+
+                if !shapes.is_empty() {
+                    templates.push((shape, shapes));
+                }
+            }
+            if templates.is_empty() {
+                return candidates;
+            }
             let mut previous = None;
             for drums in [
                 handoff - 4.,
@@ -139,44 +208,30 @@ pub(super) fn generate<'a>(
                     continue;
                 }
                 previous = Some(drums);
-                let mut shape = [[Fade { start: 0., end: n }; 4]; 2];
-                let bass_anchor = (handoff - 0.0625).max(0.25);
-                for (part, anchor, width) in
-                    [(1, drums, 1.), (2, tonal, 2.), (3, bass_anchor, 0.0625)]
-                {
-                    let end = (anchor + width).min(n);
-                    shape[0][part] = Fade { start: anchor, end };
-                    shape[1][part] = shape[0][part];
-                }
-                for &(voice_out, voice_in) in &pairs {
-                    let mut shape = shape;
-                    shape[0][0] = voice_out;
-                    shape[1][0] = voice_in;
-                    if !harmonic && manual {
-                        // Unknown/different keys: every tonal part of A must be out
-                        // before any tonal part of B is exposed. Drums can still ride.
-                        let gate = voice_out.end.max(tonal).max(handoff);
-                        if gate > n - 0.25 || voice_in.start < gate {
-                            continue;
-                        }
-                        for part in [2, 3] {
-                            shape[0][part] = Fade {
-                                start: (gate - 1.).max(0.25),
-                                end: gate,
-                            };
-                            shape[1][part] = Fade {
-                                start: gate,
-                                end: (gate + 1.).min(n),
-                            };
-                        }
+
+                for (seed, shapes) in &templates {
+                    // Only drum-independent rejections can eliminate all
+                    // widths before descent. A level failure can be repaired.
+                    if shapes
+                        .iter()
+                        .all(|shape| failures.shared.contains(&search::shape_shared_key(shape)))
+                    {
+                        continue;
+                    }
+                    let mut shape = *seed;
+                    for deck in &mut shape {
+                        deck[1] = Fade {
+                            start: drums,
+                            end: (drums + 1.).min(n),
+                        };
                     }
                     // Coordinate descent, with independent widths on the two decks.
                     // Voice fades stay inside measured silent breaths and bass stays
                     // complementary, so neither can be stretched into an unsafe line.
                     let shared = search::shape_shared_key(&shape);
-                    if !local_rejected.contains(&shared) {
+                    if !failures.shared.contains(&shared) {
                         for deck in 0..2 {
-                            if deck == 1 && local_rejected.contains(&shared) {
+                            if deck == 1 && failures.shared.contains(&shared) {
                                 break;
                             }
                             let mut selected = shape;
@@ -186,7 +241,10 @@ pub(super) fn generate<'a>(
                                 variant[deck][1].end = (variant[deck][1].start + width).min(n);
                                 trials[i + 1] = variant;
                             }
-                            let scores = costs.batch_drums(&trials, &mut local_rejected);
+                            let scores = costs.batch_drums(&trials, &mut failures.shared);
+                            if scores.iter().any(Option::is_some) {
+                                scored_drum.store(true, Ordering::Relaxed);
+                            }
                             let mut current = scores[0].unwrap_or(f32::INFINITY);
                             for (variant, score) in trials.into_iter().zip(scores).skip(1) {
                                 if let Some(c) = score.filter(|c| *c < current - 1e-4) {
@@ -197,23 +255,11 @@ pub(super) fn generate<'a>(
                             shape = selected;
                         }
                     }
-                    let shapes = if manual {
-                        vec![shape]
-                    } else {
-                        phrasing::shapes_with_arrival(
-                            &mut windows,
-                            p,
-                            ctx,
-                            shape,
-                            &voices[1],
-                            tonality,
-                            protected,
-                            arrival,
-                            n,
-                        )
-                    };
-                    for shape in shapes {
-                        consider(&mut local_rejected, shape);
+
+                    for mut template in shapes.iter().copied() {
+                        template[0][1] = shape[0][1];
+                        template[1][1] = shape[1][1];
+                        consider(&mut failures, template);
                     }
                 }
             }
@@ -232,11 +278,14 @@ pub(super) fn generate<'a>(
         .filter(|c| seen.insert(search::key(&c.shape)))
         .collect();
     if result.is_empty() {
+        if let Some(key) = window.filter(|_| !scored_drum.load(Ordering::Relaxed)) {
+            key.reject_geometry();
+        }
         return result;
     }
     let conflicts = conflicts();
     if !conflicts.is_empty() {
-        let mut rejected = search::FxHashSet::default();
+        let mut rejected = search::Failures::default();
         for i in 0..result.len() {
             let shape = result[i].shape;
             let risk = harmony::cost(conflicts, &shape, reference);
@@ -265,7 +314,7 @@ pub(super) fn generate<'a>(
     if center + 0.75 > arrival || frames.iter().any(|f| f.u >= center && f.voice[0] >= 0.2) {
         return result;
     }
-    let mut rejected = search::FxHashSet::default();
+    let mut rejected = search::Failures::default();
     for i in 0..result.len() {
         let mut shape = result[i].shape;
         if shape[1][1].end > center

@@ -181,6 +181,7 @@ fn resolves_drum_only_landing() {
             || parts,
             &duration_reward,
             parallel,
+            None,
         )
     };
     let serial = run(&frames, Some(&samples), false);
@@ -309,6 +310,7 @@ fn resolves_drum_only_landing() {
             || parts,
             &duration_reward,
             false,
+            None,
         )
     };
     let initial = uncertain(None);

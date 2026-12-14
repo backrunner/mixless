@@ -4,19 +4,28 @@ use super::CURRENT;
 use crate::{composition::Schedules, PlanContext};
 use mixless_protocol::MixPlan;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+pub(super) type SourceWindows = Mutex<HashMap<[u32; 4], Arc<crate::composition::SourceWindow>>>;
+
+// Input geometry determines the source frames and the legal seed shapes.
+// The complete blend key below also fixes the playback clock and tuning.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Geometry {
+    tracks: [usize; 2],
+    grid: [u32; 5],
+    handoff: u32,
+    tonality: u8,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Blend {
-    tracks: [usize; 2],
-    grid: [u32; 5],
+    geometry: Geometry,
     offsets: [u32; 5],
-    handoff: u32,
     hold: bool,
-    tonality: u8,
     reward_key: u32,
 }
 
@@ -31,6 +40,7 @@ pub(super) struct Cache {
 #[derive(Default)]
 struct Shard {
     entries: HashMap<Blend, Schedules>,
+    impossible: HashSet<Geometry>,
     fifo: VecDeque<Blend>,
     bytes: usize,
 }
@@ -57,7 +67,7 @@ impl Shard {
 impl Cache {
     fn shard(&self, key: &Blend) -> &Mutex<Shard> {
         let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
+        key.geometry.hash(&mut hash);
         &self.shards[hash.finish() as usize % self.shards.len()]
     }
 }
@@ -84,11 +94,15 @@ impl Blend {
             return None;
         }
         Some(Self {
-            tracks: [
-                ctx.outgoing as *const _ as usize,
-                ctx.incoming as *const _ as usize,
-            ],
-            grid: grid.map(f32::to_bits),
+            geometry: Geometry {
+                tracks: [
+                    ctx.outgoing as *const _ as usize,
+                    ctx.incoming as *const _ as usize,
+                ],
+                grid: grid.map(f32::to_bits),
+                handoff: p.handoff_bar?.to_bits(),
+                tonality: tonality as u8,
+            },
             offsets: [
                 ctx.offset_a.rate,
                 ctx.offset_a.pitch_semitones,
@@ -97,33 +111,89 @@ impl Blend {
                 p.incoming_offset_end.pitch_semitones,
             ]
             .map(f32::to_bits),
-            handoff: p.handoff_bar?.to_bits(),
             hold,
-            tonality: tonality as u8,
             reward_key: reward_key.to_bits(),
         })
     }
+
+    // smooth::timing builds these grids as start + u * meter * factor.
+    // Identical grids share source observations even on different decks.
+    // The incoming step uses the outgoing meter and the tempo mapping.
+    pub(crate) fn sources(
+        &self,
+        ctx: &PlanContext<'_>,
+    ) -> Option<[Arc<crate::composition::SourceWindow>; 2]> {
+        let [start, _, input, n, factor] = self.geometry.grid;
+        let meter = crate::grid::Grid(ctx.outgoing).meter().to_bits();
+        CURRENT.with(|current| {
+            let active = current.borrow();
+            let shared = active.as_ref()?;
+            // Keep up to 512 source windows per track and about 16k across
+            // a large playlist. Only the map operation holds the track lock.
+            let capacity = (16384 / shared.tracks.len().max(1)).clamp(1, 512);
+            let get = |track: usize, grid: [u32; 4]| {
+                let mut windows = shared.tracks.get(&track)?.windows.lock().unwrap();
+                if let Some(hit) = windows.get(&grid) {
+                    return Some(Arc::clone(hit));
+                }
+                if windows.len() >= capacity {
+                    windows.clear();
+                }
+                Some(Arc::clone(windows.entry(grid).or_default()))
+            };
+            let [a, b] = self.geometry.tracks;
+            Some([
+                get(a, [start, n, meter, 1f32.to_bits()])?,
+                get(b, [input, n, meter, factor])?,
+            ])
+        })
+    }
+
     pub(crate) fn lookup(&self) -> Option<Schedules> {
         CURRENT.with(|c| {
             let active = c.borrow();
             let shard = active.as_ref()?.blends.shard(self).lock().unwrap();
-            shard.entries.get(self).cloned()
+            if shard.impossible.contains(&self.geometry) {
+                Some(Schedules::default())
+            } else {
+                shard.entries.get(self).cloned()
+            }
         })
     }
+
+    /// Only for empty searches that made no clock-dependent drum choice.
+    /// Never promote a failed budget check or an evaluated schedule here.
+    pub(crate) fn reject_geometry(self) {
+        self.update(|shard| {
+            // Independent of the byte budget for scored schedules.
+            const MAX_REJECTIONS_PER_SHARD: usize = 4096;
+            if shard.impossible.len() >= MAX_REJECTIONS_PER_SHARD {
+                shard.impossible.clear();
+            }
+            shard.impossible.insert(self.geometry);
+        });
+    }
+
     pub(crate) fn remember(self, schedules: Schedules) {
+        self.update(|shard| {
+            if !shard.impossible.contains(&self.geometry) {
+                shard.insert(self, schedules);
+            }
+        });
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Shard)) {
         CURRENT.with(|c| {
             let active = c.borrow();
-            let Some(s) = active
-                .as_ref()
-                .filter(|s| self.tracks.iter().all(|t| s.tracks.contains_key(t)))
-            else {
+            let Some(s) = active.as_ref().filter(|s| {
+                self.geometry
+                    .tracks
+                    .iter()
+                    .all(|t| s.tracks.contains_key(t))
+            }) else {
                 return;
             };
-            s.blends
-                .shard(&self)
-                .lock()
-                .unwrap()
-                .insert(self, schedules);
+            f(&mut s.blends.shard(self).lock().unwrap());
         });
     }
 }

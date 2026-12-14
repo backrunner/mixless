@@ -123,6 +123,34 @@ pub(super) struct Scratch {
     points: Vec<(f32, f32)>,
 }
 
+/// Splice sorted fade endpoints into a regular 1/64-bar grid. Copy each
+/// intervening run in bulk. The grid spacing exceeds the dedup tolerance,
+/// so only the two neighbours of each insertion can coincide with it.
+fn merge_points(
+    points: &mut Vec<(f32, f32)>,
+    mut grid: &[(f32, f32)],
+    extra: &[f32],
+    clock: &Polyline,
+) {
+    points.reserve(grid.len() + extra.len());
+    for &u in extra {
+        if points.last().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            continue;
+        }
+        let n = grid.partition_point(|p| p.0.total_cmp(&u).is_le());
+        let (run, rest) = grid.split_at(n);
+        points.extend_from_slice(run);
+        grid = rest;
+        if points.last().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            continue;
+        }
+        points.push((u, clock.sample(u)));
+        if grid.first().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            grid = &grid[1..];
+        }
+    }
+    points.extend_from_slice(grid);
+}
 pub(super) fn apply_prepared_compact(
     p: &mut MixPlan,
     frames: &[Frame],
@@ -160,7 +188,7 @@ pub(super) fn apply_prepared_compact(
     extra.sort_by(f32::total_cmp);
     let points = &mut buffers.points;
     points.clear();
-    let grid_len = prepared.points.len();
+
     // Skip building/evaluating the guaranteed-neutral prefix grid points
     // before `min_start`, keeping exact `(0., _)` and last-prefix endpoint.
     let prefix_skip = if min_start > 0. && prepared.prefix_eq_zero_len > 1 {
@@ -170,10 +198,6 @@ pub(super) fn apply_prepared_compact(
     } else {
         0
     };
-    let mut gi = prefix_skip;
-    let mut ei = 0usize;
-    let mut last_u: Option<f32> = None;
-    let mut clock_cursor = crate::cursor::PolylineCursor::new(&p.clock);
     if prefix_skip > 0 {
         let first = prepared.points[0];
         points.push(first);
@@ -181,33 +205,8 @@ pub(super) fn apply_prepared_compact(
         if (prev.0 - first.0).abs() >= 1e-6 {
             points.push(prev);
         }
-        last_u = Some(prev.0);
     }
-    while gi < grid_len || ei < extra.len() {
-        let take_grid = match (prepared.points.get(gi), extra.get(ei)) {
-            (Some(&(gu, _)), Some(&eu)) => gu.total_cmp(&eu) != std::cmp::Ordering::Greater,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let (u, sec) = if take_grid {
-            let pair = prepared.points[gi];
-            gi += 1;
-            pair
-        } else {
-            let u = extra[ei];
-            ei += 1;
-            if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-                continue;
-            }
-            (u, clock_cursor.sample(u))
-        };
-        if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-            continue;
-        }
-        last_u = Some(u);
-        points.push((u, sec));
-    }
+    merge_points(points, &prepared.points[prefix_skip..], &extra, &p.clock);
     let voice_times = &buffers.voice_times;
     let mut mix = p.stem_mix.take().unwrap_or_else(|| StemMix {
         outgoing: std::array::from_fn(|_| Polyline::default()),
@@ -574,8 +573,6 @@ pub(super) fn apply_prepared(
         }
     }
     let last = p.clock.nodes.last()?.0.max(n);
-    // Merge the 16 sorted fade endpoints into the pre-sorted 1/64-bar grid
-    // in O(N), keeping exact `sort_by(total_cmp)` + `dedup_by(|a,b| |a-b|<1e-6)` semantics.
     let mut extra = [0f32; 16];
     for d in 0..2 {
         for s in 0..4 {
@@ -587,36 +584,7 @@ pub(super) fn apply_prepared(
     extra.sort_by(f32::total_cmp);
     let points = &mut buffers.points;
     points.clear();
-    points.reserve(prepared.points.len() + 16);
-    let mut gi = 0usize;
-    let mut ei = 0usize;
-    let mut last_u: Option<f32> = None;
-    let mut clock_cursor = crate::cursor::PolylineCursor::new(&p.clock);
-    while gi < prepared.points.len() || ei < extra.len() {
-        let take_grid = match (prepared.points.get(gi), extra.get(ei)) {
-            (Some(&(gu, _)), Some(&eu)) => gu.total_cmp(&eu) != std::cmp::Ordering::Greater,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let (u, sec) = if take_grid {
-            let pair = prepared.points[gi];
-            gi += 1;
-            pair
-        } else {
-            let u = extra[ei];
-            ei += 1;
-            if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-                continue;
-            }
-            (u, clock_cursor.sample(u))
-        };
-        if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-            continue;
-        }
-        last_u = Some(u);
-        points.push((u, sec));
-    }
+    merge_points(points, &prepared.points, &extra, &p.clock);
     let voice_times = &buffers.voice_times;
     let cap = points.len() + usize::from(last > n);
     let mut mix = p.stem_mix.take().unwrap_or_else(|| StemMix {
@@ -893,4 +861,50 @@ pub(super) fn apply(
     let mut buffers = Scratch::default();
     apply_prepared(p, frames, shape, &prepared, &mut buffers)?;
     apply_description(p, frames, shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_points_match_stable_grid_order_at_steps_and_near_duplicates() {
+        let clock = Polyline {
+            nodes: vec![(0., 0.), (1.5, 2.8), (4., 8.)],
+        };
+        let grid: Vec<_> = (0..=256)
+            .map(|i| {
+                let u = i as f32 / 64.;
+                (u, clock.sample(u))
+            })
+            .collect();
+        let mut points = Vec::new();
+        for skip in [0, 1, 57] {
+            for delta in [-1.1e-6, -0.9e-6, 0., 0.9e-6, 1.1e-6] {
+                let mut extra = [
+                    1. + delta,
+                    1.,
+                    1.,
+                    1.04,
+                    1.0400004,
+                    1.0400012,
+                    3.75 + delta,
+                    4.,
+                    4.25,
+                ];
+                extra.sort_by(f32::total_cmp);
+                points.clear();
+                if skip > 0 {
+                    points.push(grid[0]);
+                }
+                let mut expected = points.clone();
+                expected.extend_from_slice(&grid[skip..]);
+                expected.extend(extra.map(|u| (u, clock.sample(u))));
+                expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+                expected.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
+                merge_points(&mut points, &grid[skip..], &extra, &clock);
+                assert_eq!(points, expected);
+            }
+        }
+    }
 }

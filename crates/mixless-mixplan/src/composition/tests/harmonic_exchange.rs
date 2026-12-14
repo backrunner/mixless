@@ -174,6 +174,7 @@ fn coordinated_bass_is_searched_alongside_the_original_shape() {
             || Some(&samples),
             &duration_reward,
             parallel,
+            None,
         )
     };
     let serial = run(false);

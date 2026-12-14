@@ -1119,6 +1119,7 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
                         || samples.as_deref(),
                         &duration_reward,
                         parallel,
+                        None,
                     )
                     .into_iter()
                     .map(|c| {
@@ -1164,3 +1165,6 @@ fn short_blend_deficit_preserves_pruning_lower_bound_and_exempts_manual_or_four_
     }
     assert_eq!(short_blend_deficit(1.0, 2.0, false), 0.0);
 }
+
+#[cfg(not(feature = "trace"))]
+mod source_reuse;
