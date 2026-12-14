@@ -1378,40 +1378,50 @@ pub(super) fn direct(
                 .is_some_and(|f| f.kick_salience >= 0.5)
                 || feature(b, source_b.sample(handoff) + 0.01)
                     .is_some_and(|f| f.kick_salience >= 0.5));
-    lanes::shape(
-        &mut lanes,
-        blend || loop_roll,
-        loop_roll,
-        n,
-        handoff,
-        start_b,
-        rhythmic_handoff,
-        ga.meter(),
-        trim_b,
-        vocal_a,
-        vocal_b,
-        outgoing_bpm,
-        if loop_out {
-            Technique::LoopOut
-        } else {
-            fx_decision.technique
-        },
-        stem_pair,
-    );
-    let stages = crate::choreography::arrange(
-        &mut lanes,
-        mode,
-        n,
-        handoff,
-        ga.meter(),
-        trim_b,
-        harmonic,
-        rhythmic_handoff,
-        vocal_a,
-        vocal_b,
-        sa,
-        fx_decision.technique,
-    );
+    // A fitted stem arrangement replaces every whole-track level, EQ,
+    // filter, send and stage. Build those curves only if we actually use
+    // them. Source grids, pitch and the tempo lanes are always required.
+    let whole_track = |lanes: &mut mixless_protocol::AutomationLanes| {
+        lanes::shape(
+            lanes,
+            blend || loop_roll,
+            loop_roll,
+            n,
+            handoff,
+            start_b,
+            rhythmic_handoff,
+            ga.meter(),
+            trim_b,
+            vocal_a,
+            vocal_b,
+            outgoing_bpm,
+            if loop_out {
+                Technique::LoopOut
+            } else {
+                fx_decision.technique
+            },
+            stem_pair,
+        );
+        crate::choreography::arrange(
+            lanes,
+            mode,
+            n,
+            handoff,
+            ga.meter(),
+            trim_b,
+            harmonic,
+            rhythmic_handoff,
+            vocal_a,
+            vocal_b,
+            sa,
+            fx_decision.technique,
+        )
+    };
+    let stages = if composition_candidate {
+        Vec::new()
+    } else {
+        whole_track(&mut lanes)
+    };
     if scratch_cut {
         let on_bar = (n - 0.5).max(0.0);
         let peak_bar = (n - 0.25).max(on_bar + 0.0625);
@@ -1762,7 +1772,9 @@ pub(super) fn direct(
             return miss!();
         }
         if composition_candidate {
-            // The original lanes were left intact. Restore their level checks.
+            // Restore the original sanitize -> compensate -> sanitize order.
+            plan.stages = whole_track(&mut plan.lanes);
+            crate::level::sanitize(&mut plan);
             crate::level::compensate(&mut plan, a, b);
             crate::level::sanitize(&mut plan);
         }

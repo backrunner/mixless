@@ -481,3 +481,33 @@ fn repair_only_an_audible_fragment_not_a_withheld_singer_or_a_complete_line() {
         assert!(!vocal_fragment(&p, &b));
     }
 }
+
+#[test]
+fn skipped_peak_bound_requires_silence_beyond_the_opening_bar() {
+    use crate::composition::Fade;
+    for (bpm, gain, offset) in [(90., 0.1, 37.), (120., 1., 0.), (175., 3., 37.)] {
+        let (mut b, mut p) = fixture(bpm, gain, offset);
+        let floor = ArrivalFloor::new(&p, &b).unwrap();
+        let open = Fade { start: 0., end: 0. };
+        for start in [7.9, 8.5, 9., 9.5, 12.] {
+            let late = Fade {
+                start,
+                end: start + 0.25,
+            };
+            let line = Polyline {
+                nodes: vec![(0., 0.), (late.start, 0.), (late.end, 1.), (16., 1.)],
+            };
+            for part in [0, 2] {
+                p.stem_mix.as_mut().unwrap().incoming[part] = line.clone();
+            }
+            let debt = floor.minimum(&[late, open, late, open]);
+            assert!(debt <= arrival_debt(&p, &b));
+            assert_eq!(debt > 0., start > 9.);
+            assert_eq!(floor.minimum(&[late, open, open, open]), 0.);
+        }
+        b.stems.as_mut().unwrap().frames.truncate(11 * 32);
+        assert!(ArrivalFloor::new(&p, &b).is_none());
+        b.stems = None;
+        assert!(ArrivalFloor::new(&p, &b).is_none());
+    }
+}

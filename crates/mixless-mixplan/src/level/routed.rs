@@ -65,6 +65,42 @@ pub(crate) struct SourceGrid {
 }
 
 impl SourceGrid {
+    /// Upper bound at an undisplaced control knot. Keep the exact part
+    /// weights and source summation. Neither filter nor the fitted EQ can
+    /// amplify, and A can only be silenced after its fader fully closes.
+    pub(crate) fn upper_power(
+        &self,
+        p: &MixPlan,
+        ctx: &crate::PlanContext<'_>,
+        k: usize,
+        route: crate::part_routing::Routing,
+        mask: [f32; 4],
+    ) -> Option<[f32; 2]> {
+        let src = self.slots.get(k)?;
+        let x = (route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
+        let controls = std::array::from_fn(|d| {
+            let power = if d == 0 { 1. - x } else { x };
+            if power <= 0. || (d == 1 && (k as f32 / 16.) + 0.0001 < p.incoming_start_bar) {
+                return None;
+            }
+            let (source, nearby_idx, nearby_count) = src[d];
+            Some(Deck {
+                source,
+                nearby_idx,
+                nearby_count,
+                selected: route.stems[d].map(|v| v.clamp(0., 1.)),
+                multiplier: [(power.sqrt() * super::lin(route.gain_db)).powi(2); 3],
+            })
+        });
+        Some(super::apply_controls_with_powers(
+            &controls,
+            ctx.outgoing,
+            ctx.incoming,
+            mask,
+            Some(&self.powers),
+        ))
+    }
+
     pub(crate) fn new(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> Arc<Self> {
         let len = p
             .summary

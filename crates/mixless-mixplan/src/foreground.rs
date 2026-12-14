@@ -109,15 +109,35 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
 }
 
 pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
-    preserved_inner(p, ctx, true, None)
+    preserved_inner(p, ctx, true, None, None)
+}
+
+/// Witnesses for later shapes on exactly the same source grids. For
+/// rolling sums keep the ring index too, so the bound adds in the same order.
+#[derive(Default)]
+pub(crate) struct Failures {
+    pub lyric: Option<usize>,
+    pub peak: Option<(usize, usize, f32)>,
+    pub foreground: Option<(usize, f32)>,
+}
+
+// The optimistic checks before rendering must use the same strict
+// thresholds as the final checks on routed power.
+pub(crate) fn foreground_lost(raw: f32, heard: f32) -> bool {
+    raw > 0.02 && heard < 0.02 && heard < raw * 0.125
+}
+
+pub(crate) fn peak_lost(raw: f32, heard: f32) -> bool {
+    heard < raw * 0.5
 }
 
 pub(crate) fn preserved_without_melody(
     p: &MixPlan,
     ctx: &PlanContext<'_>,
     grid: &crate::level::routed::Projection,
+    failures: &mut Failures,
 ) -> bool {
-    preserved_inner(p, ctx, false, Some(grid))
+    preserved_inner(p, ctx, false, Some(grid), Some(failures))
 }
 
 fn preserved_inner(
@@ -125,6 +145,7 @@ fn preserved_inner(
     ctx: &PlanContext<'_>,
     check_melody: bool,
     grid: Option<&crate::level::routed::Projection>,
+    failures: Option<&mut Failures>,
 ) -> bool {
     let outgoing_override = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate)
         .is_some()
@@ -335,6 +356,9 @@ fn preserved_inner(
                 })
             });
             if in_peak && sung && crate::vocals::pattern::at(a, sec).is_none() {
+                if let Some(f) = failures {
+                    f.lyric = Some(i);
+                }
                 return false;
             }
         }
@@ -349,7 +373,10 @@ fn preserved_inner(
                     // A real source break remains a break. Controls cannot
                     // remove a meaningful foreground for a whole local bar,
                     // even when loud drums hide the hole in total power.
-                    if average[0] > 0.02 && average[1] < 0.02 && average[1] < average[0] * 0.125 {
+                    if foreground_lost(average[0], average[1]) {
+                        if let Some(f) = failures {
+                            f.foreground = Some((i, average[0]));
+                        }
                         return false;
                     }
                 }
@@ -375,7 +402,10 @@ fn preserved_inner(
             if count >= 16 {
                 let sum: [f32; 2] =
                     std::array::from_fn(|d| power_window.iter().map(|p| p[d]).sum());
-                if sum[1] < sum[0] * 0.5 {
+                if peak_lost(sum[0], sum[1]) {
+                    if let Some(f) = failures {
+                        f.peak = Some((i, count % 16, sum[0]));
+                    }
                     return false;
                 }
             }

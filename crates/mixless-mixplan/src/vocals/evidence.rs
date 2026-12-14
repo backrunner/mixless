@@ -2,7 +2,6 @@
 use mixless_protocol::{StemFrame, StemKind, StemNote, TrackAnalysis, VocalPattern};
 use std::{cell::Cell, sync::OnceLock};
 mod cache;
-pub(crate) use cache::{shared, Scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Continuation {
@@ -103,6 +102,7 @@ pub(crate) struct VocalIndex {
     prefix_max_supported_end: Vec<f32>,
     active_frames: Vec<ActiveFrame>,
     rms0_sq: Vec<f32>,
+    replies: cache::Replies,
     patterns: OnceLock<Box<[OnceLock<Option<VocalPattern>>]>>,
 }
 
@@ -117,6 +117,7 @@ impl VocalIndex {
                 prefix_max_supported_end: Vec::new(),
                 active_frames: Vec::new(),
                 rms0_sq: Vec::new(),
+                replies: cache::Replies::default(),
                 patterns: OnceLock::new(),
             };
         };
@@ -191,6 +192,7 @@ impl VocalIndex {
             prefix_max_supported_end,
             active_frames,
             rms0_sq,
+            replies: cache::Replies::default(),
             patterns: OnceLock::new(),
         }
     }
@@ -376,15 +378,14 @@ pub(crate) fn continuation(t: &TrackAnalysis, sec: f32) -> Continuation {
     if t.stems.is_none() || sec <= 0.001 || sec >= t.duration_sec - 0.001 {
         return Continuation::Released;
     }
-    let measure = || {
-        crate::level::evidence::with_vocal_index(t, |idx| idx.continuation(t, sec))
-            .unwrap_or_else(|| measure_continuation(t, sec))
-    };
-    if cfg!(feature = "trace") {
-        measure()
-    } else {
-        cache::continuation(t, sec, measure)
-    }
+    crate::level::evidence::with_vocal_index(t, |idx| {
+        if cfg!(feature = "trace") {
+            idx.continuation(t, sec)
+        } else {
+            idx.replies.get(sec, || idx.continuation(t, sec))
+        }
+    })
+    .unwrap_or_else(|| measure_continuation(t, sec))
 }
 
 fn measure_continuation(t: &TrackAnalysis, sec: f32) -> Continuation {

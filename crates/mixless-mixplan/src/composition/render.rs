@@ -118,6 +118,8 @@ fn push_compact(nodes: &mut Vec<(f32, f32)>, u: f32, v: f32) {
 /// on every candidate evaluated inside `evaluation::choose`.
 #[derive(Default)]
 pub(super) struct Scratch {
+    // Only evaluation::choose consults these, within one window per worker.
+    pub(super) failures: crate::foreground::Failures,
     pub(super) projection: std::sync::Arc<crate::level::routed::Projection>,
     voice_times: [Vec<f32>; 2],
     points: Vec<(f32, f32)>,

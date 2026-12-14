@@ -4,8 +4,7 @@ use mixless_protocol::{BarFeature, TrackAnalysis};
 mod evidence;
 pub(crate) mod pattern;
 pub(crate) use evidence::{
-    continuation, held_note, normalized_pulse, note_supported, shared, Continuation, Scope,
-    VocalIndex,
+    continuation, held_note, normalized_pulse, note_supported, Continuation, VocalIndex,
 };
 
 pub(crate) fn continues(t: &TrackAnalysis, sec: f32) -> bool {

@@ -1251,3 +1251,4 @@ fn an_unresolved_vocal_window_never_reaches_the_clock() {
     );
     assert!(render::apply_prepared(&mut p, &frames, &shape, &prepared, &mut buffers).is_none());
 }
+mod screening_tests;

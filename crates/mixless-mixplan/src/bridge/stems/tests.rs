@@ -673,3 +673,45 @@ fn staggered_vocal_breaths_fit_non_simultaneous_cross_bpm_phrase_bridge_without_
         );
     }
 }
+
+#[test]
+fn rhythm_screen_respects_manual_peak_overrides_on_each_deck() {
+    use mixless_protocol::{Cue, CueKind};
+    let (mut a, mut b, p) = fixture();
+    for t in [&mut a, &mut b] {
+        let end = t.duration_sec * 0.5;
+        t.sections[0].label = SectionLabel::Drop;
+        t.sections[0].end_sec = end;
+        t.sections.push(mixless_protocol::Section {
+            start_sec: end,
+            end_sec: t.duration_sec,
+            label: SectionLabel::Outro,
+        });
+    }
+    let manual = [Cue {
+        index: 0,
+        frame: 0,
+        kind: CueKind::In,
+        user_set: true,
+    }];
+    let mut ctx = PlanContext {
+        outgoing: &a,
+        incoming: &b,
+        cues_in: &[],
+        cues_out: &[],
+        offset_a: Default::default(),
+        offset_b: Default::default(),
+    };
+    let duration = p.clock.sample(4.);
+    assert!(rhythm(&p, &ctx, duration).is_none());
+    ctx.cues_in = &manual;
+    assert!(rhythm(&p, &ctx, duration).is_none());
+    let out = [Cue {
+        kind: CueKind::Out,
+        ..manual[0].clone()
+    }];
+    ctx.cues_out = &out;
+    assert!(rhythm(&p, &ctx, duration).is_some());
+    ctx.cues_in = &[];
+    assert!(rhythm(&p, &ctx, duration).is_none());
+}

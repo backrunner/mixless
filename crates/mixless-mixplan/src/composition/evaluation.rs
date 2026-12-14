@@ -1,9 +1,10 @@
-//! Fit actual routed controls in bounded parallel batches. Each batch uses
-//! the last resolved prefix's bound, then reduces strictly in input order.
-//! Recheck that bound during reduction, preserving serial pruning exactly.
+//! Fit actual routed controls in bounded batches. A score bound can
+//! change measurement order, but the choice retains its original tie order.
 use super::{Frame, Shape};
+mod ranking;
 use crate::PlanContext;
 use mixless_protocol::MixPlan;
+use ranking::{Job, Ranking};
 
 pub(crate) struct Candidate {
     pub(super) shape: Shape,
@@ -85,8 +86,7 @@ pub(super) fn choose(
             crate::level::routed::SourceGrid::new(plan, ctx.outgoing, ctx.incoming)
         }))
     };
-    let mut best: Option<(Shape, f32, Metrics)> = None;
-    let mut best_merit = f32::INFINITY;
+
     let bar_sec = (prepared.clock_n / n.max(1.)).max(0.25);
     let cost_cap = budget.map_or(f32::INFINITY, |b| b.limit);
     let merit_cap = budget
@@ -114,9 +114,16 @@ pub(super) fn choose(
         }
         Some(0.06 * (solo_muted_voice_bars - 0.5).max(0.))
     };
+    let eligible = |buffers: &super::render::Scratch, shape: &Shape| {
+        crate::melody::preserved_for_shape(shape, plan, ctx, n)
+            && (cfg!(feature = "trace")
+                || !grid.get().is_some_and(|g| {
+                    super::screening::rejects(&buffers.failures, shape, plan, ctx, n, g, reference)
+                }))
+    };
     let check_feasible =
         |scratch: &mut MixPlan, buffers: &mut super::render::Scratch, shape: &Shape| -> bool {
-            if !crate::melody::preserved_for_shape(shape, plan, ctx, n) {
+            if !eligible(buffers, shape) {
                 return false;
             }
             if super::render::apply_prepared_compact(scratch, frames, shape, &prepared, buffers)
@@ -145,6 +152,7 @@ pub(super) fn choose(
                             scratch,
                             ctx,
                             &buffers.projection,
+                            &mut buffers.failures,
                         )
                     {
                         return false;
@@ -164,7 +172,7 @@ pub(super) fn choose(
                    solo_mute_cost: f32,
                    cutoff: f32|
      -> Eval {
-        if !crate::melody::preserved_for_shape(&candidate.shape, plan, ctx, n) {
+        if !eligible(buffers, &candidate.shape) {
             return Eval::Infeasible;
         }
         if super::render::apply_prepared_compact(
@@ -208,6 +216,7 @@ pub(super) fn choose(
                         scratch,
                         ctx,
                         &buffers.projection,
+                        &mut buffers.failures,
                     )
                 {
                     return Eval::Infeasible;
@@ -287,176 +296,107 @@ pub(super) fn choose(
         }
         result
     };
-    // When outer parallelism already keeps workers busy, serial evaluation
-    // avoids speculative waste and Rayon contention while keeping identical order.
     let mut final_buffers = super::render::Scratch::default();
     let mut serial_scratch: Option<MixPlan> = None;
-    if cfg!(feature = "trace") || crate::order::parallel::busy() || candidates.len() <= 8 {
-        let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
-        for (idx, c) in candidates.iter().enumerate() {
-            let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
-            if c.lower_cost >= cost_cap || c.lower_cost + arrival_loss >= eff_cutoff {
-                if track_legacy_fallback
-                    && best.is_none()
-                    && !any_feasible
-                    && solo_mute(&c.shape).is_some()
-                {
-                    budget_skipped.push(idx);
-                }
-                continue;
-            }
-            let Some(solo_mute_cost) = solo_mute(&c.shape) else {
-                continue;
-            };
-            if c.lower_cost + solo_mute_cost >= cost_cap
-                || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
-            {
-                if track_legacy_fallback && best.is_none() && !any_feasible {
-                    budget_skipped.push(idx);
-                }
-                continue;
-            }
-            match evaluate_into(scratch, &mut final_buffers, c, solo_mute_cost, eff_cutoff) {
-                Eval::Better(merit, cost, metrics) => {
-                    best_merit = merit;
-                    best = Some((c.shape, cost, metrics));
-                }
-                Eval::FeasibleOverBudget => {
-                    any_feasible = true;
-                }
-                Eval::BudgetSkippedPreCheck => {
-                    if track_legacy_fallback && best.is_none() && !any_feasible {
-                        budget_skipped.push(idx);
-                    }
-                }
-                Eval::Infeasible => {}
-            }
-        }
+    const MIN_SORT: usize = 32;
+    let floor = if !cfg!(feature = "trace") && candidates.len() >= MIN_SORT {
+        crate::experience::ArrivalFloor::new(plan, ctx.incoming)
     } else {
-        let workers = crate::order::parallel::workers();
-        let max_batch = 2 * workers;
-        let mut start = 0;
-        let mut batch = 1;
-        while start < candidates.len() {
-            let end = (start + batch).min(candidates.len());
-            let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
-            let mut pending: Vec<(usize, &Candidate, f32)> = Vec::new();
-            for (offset, c) in candidates[start..end].iter().enumerate() {
-                let idx = start + offset;
-                if c.lower_cost >= cost_cap || c.lower_cost + arrival_loss >= eff_cutoff {
-                    if track_legacy_fallback
-                        && best.is_none()
-                        && !any_feasible
-                        && solo_mute(&c.shape).is_some()
-                    {
-                        budget_skipped.push(idx);
-                    }
-                    continue;
-                }
-                let Some(solo_mute_cost) = solo_mute(&c.shape) else {
-                    continue;
-                };
-                if c.lower_cost + solo_mute_cost >= cost_cap
-                    || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
-                {
-                    if track_legacy_fallback && best.is_none() && !any_feasible {
-                        budget_skipped.push(idx);
-                    }
-                    continue;
-                }
-                pending.push((idx, c, solo_mute_cost));
+        None
+    };
+    let mut jobs = Vec::with_capacity(candidates.len());
+    for (index, c) in candidates.iter().enumerate() {
+        if matches!(c.measured.get(), Some(Measurement::Infeasible)) {
+            continue;
+        }
+        let Some(solo) = solo_mute(&c.shape) else {
+            continue;
+        };
+        let base = c.lower_cost + solo;
+        // Same addition order as merit, omitting nonnegative uncertainty.
+        let debt = floor.as_ref().map_or(0., |f| f.minimum(&c.shape[1]));
+        let lower = base + debt + arrival_loss;
+        if base >= cost_cap || lower >= merit_cap {
+            if track_legacy_fallback {
+                budget_skipped.push(index);
             }
-            if pending.len() <= 8 || crate::order::parallel::busy() {
+        } else {
+            jobs.push(Job { index, solo, lower });
+        }
+    }
+    // A short list rarely repays a sort. Trace keeps the reference order.
+    let mut by_cost = !cfg!(feature = "trace") && jobs.len() >= MIN_SORT;
+    if by_cost {
+        jobs.sort_unstable_by(|a, b| a.lower.total_cmp(&b.lower).then(a.index.cmp(&b.index)));
+    }
+    let workers = crate::order::parallel::workers();
+    let best = loop {
+        let mut ranked = Ranking::new(merit_cap, by_cost);
+        let mut first = 0;
+        let mut batch = 1;
+        while first < jobs.len() {
+            if by_cost && jobs[first].lower >= ranked.bound {
+                break;
+            }
+            let end = (first + batch).min(jobs.len());
+            let chunk = &jobs[first..end];
+            let run = |scratch: &mut MixPlan,
+                       buffers: &mut super::render::Scratch,
+                       j: Job,
+                       bound: f32| {
+                evaluate_into(scratch, buffers, &candidates[j.index], j.solo, bound)
+            };
+            let mut accept = |ranked: &mut Ranking, j: Job, result: Eval| match result {
+                Eval::Better(merit, cost, metrics) => ranked.record(j, merit, cost, metrics),
+                Eval::Infeasible => {}
+                Eval::FeasibleOverBudget => any_feasible = true,
+                Eval::BudgetSkippedPreCheck => {
+                    if track_legacy_fallback && !any_feasible {
+                        budget_skipped.push(j.index);
+                    }
+                }
+            };
+            if cfg!(feature = "trace") || chunk.len() <= 8 || crate::order::parallel::busy() {
                 let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
-                for (idx, c, solo_mute_cost) in pending {
-                    let eff_cutoff = (best_merit - 1e-4).min(merit_cap);
-                    if c.lower_cost + solo_mute_cost >= cost_cap
-                        || c.lower_cost + solo_mute_cost + arrival_loss >= eff_cutoff
-                    {
-                        if track_legacy_fallback && best.is_none() && !any_feasible {
-                            budget_skipped.push(idx);
-                        }
+                for &j in chunk {
+                    if j.lower >= ranked.bound {
                         continue;
                     }
-                    match evaluate_into(scratch, &mut final_buffers, c, solo_mute_cost, eff_cutoff)
-                    {
-                        Eval::Better(merit, cost, metrics) => {
-                            best_merit = merit;
-                            best = Some((c.shape, cost, metrics));
-                        }
-                        Eval::FeasibleOverBudget => {
-                            any_feasible = true;
-                        }
-                        Eval::BudgetSkippedPreCheck => {
-                            if track_legacy_fallback && best.is_none() && !any_feasible {
-                                budget_skipped.push(idx);
-                            }
-                        }
-                        Eval::Infeasible => {}
-                    }
+                    let result = run(scratch, &mut final_buffers, j, ranked.bound);
+                    accept(&mut ranked, j, result);
                 }
             } else {
-                let chunk = pending.len().div_ceil(workers).max(6);
-                let chunks = pending.len().div_ceil(chunk);
-                let results = crate::order::parallel::map(chunks, |i| {
-                    let part = &pending[i * chunk..((i + 1) * chunk).min(pending.len())];
+                let bound = ranked.bound;
+                let size = chunk.len().div_ceil(workers).max(6);
+                let groups = crate::order::parallel::map(chunk.len().div_ceil(size), |i| {
                     evidence.run(|| {
                         let mut scratch = plan.clone();
                         let mut buffers = super::render::Scratch::default();
-                        let mut out = Vec::new();
-                        let mut feasible = false;
-                        let mut skipped = Vec::new();
-                        for &(idx, c, solo_mute_cost) in part {
-                            match evaluate_into(
-                                &mut scratch,
-                                &mut buffers,
-                                c,
-                                solo_mute_cost,
-                                eff_cutoff,
-                            ) {
-                                Eval::Better(merit, cost, metrics) => {
-                                    out.push((
-                                        c.lower_cost + solo_mute_cost + arrival_loss,
-                                        merit,
-                                        c.shape,
-                                        cost,
-                                        metrics,
-                                    ));
-                                }
-                                Eval::FeasibleOverBudget => {
-                                    feasible = true;
-                                }
-                                Eval::BudgetSkippedPreCheck => {
-                                    if track_legacy_fallback {
-                                        skipped.push(idx);
-                                    }
-                                }
-                                Eval::Infeasible => {}
-                            }
-                        }
-                        (out, feasible, skipped)
+                        chunk[i * size..((i + 1) * size).min(chunk.len())]
+                            .iter()
+                            .copied()
+                            .filter(|j| j.lower < bound)
+                            .map(|j| (j, run(&mut scratch, &mut buffers, j, bound)))
+                            .collect::<Vec<_>>()
                     })
                 });
-                for (out, feasible, skipped) in results {
-                    any_feasible |= feasible;
-                    if track_legacy_fallback && best.is_none() && !any_feasible {
-                        budget_skipped.extend(skipped);
-                    }
-                    for (lower_bound, merit, shape, cost, metrics) in out {
-                        if lower_bound >= best_merit - 1e-4 {
-                            continue;
-                        }
-                        if merit < best_merit - 1e-4 {
-                            best = Some((shape, cost, metrics));
-                            best_merit = merit;
-                        }
-                    }
+                for (j, result) in groups.into_iter().flatten() {
+                    accept(&mut ranked, j, result);
                 }
             }
-            start = end;
-            batch = (batch * 2).min(max_batch);
+            first = end;
+            batch = (batch * 2).min(2 * workers);
         }
-    }
+        match ranked.finish(merit_cap) {
+            Ok(result) => {
+                break result.map(|(i, cost, metrics)| (candidates[i].shape, cost, metrics))
+            }
+            Err(()) => {
+                by_cost = false;
+                jobs.sort_unstable_by_key(|j| j.index);
+            }
+        }
+    };
     let Some((shape, cost, metrics)) = best else {
         let Some(b) = budget else {
             return Outcome::Infeasible;

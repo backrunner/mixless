@@ -1,78 +1,84 @@
-//! Source-time queries recur across candidate lengths and part arrangements.
-//! Keep exact float keys only for the lifetime of immutable analysis borrows.
-use super::{Continuation, TrackAnalysis};
-use crate::evidence::cache::{Local, Shared};
-use std::{cell::RefCell, marker::PhantomData, rc::Rc, sync::Arc};
-type Cache = Local<Continuation>;
+//! Direct-mapped, per-track answers for the lifetime of the vocal index.
+//! Concurrent queries never queue behind a shared map or wait for a miss.
+use super::Continuation;
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    OnceLock,
+};
 
-pub(crate) fn shared(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<Arc<Shared<Continuation>>> {
-    CACHE.with(|c| c.borrow().as_ref().and_then(|c| c.shared(a, b)))
-}
-thread_local! { static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) }; }
+// 256 KiB per queried track. Hash collisions evict a result, never alias
+// adjacent source times. A zero word denotes an empty slot.
+const BITS: u32 = 15;
+#[derive(Default)]
+pub(super) struct Replies(OnceLock<Box<[AtomicU64]>>);
 
-pub(crate) struct Scope<'a> {
-    previous: Option<Cache>,
-    reused: bool,
-    borrowed: PhantomData<(&'a TrackAnalysis, Rc<()>)>,
-}
-impl<'a> Scope<'a> {
-    #[cfg(test)]
-    pub(crate) fn new(a: &'a TrackAnalysis, b: &'a TrackAnalysis) -> Self {
-        Self::with_cache(a, b, Arc::default())
+impl Replies {
+    fn slot(bits: u32) -> usize {
+        (bits.wrapping_mul(0x9e37_79b1) >> (32 - BITS)) as usize
     }
-    pub(crate) fn with_cache(
-        a: &'a TrackAnalysis,
-        b: &'a TrackAnalysis,
-        shared: Arc<Shared<Continuation>>,
-    ) -> Self {
-        let already = CACHE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|cur| cur.matches(a, b, &shared))
-        });
-        if already {
-            return Self {
-                previous: None,
-                reused: true,
-                borrowed: PhantomData,
-            };
+    pub(super) fn get(
+        &self,
+        sec: f32,
+        compute: impl FnOnce() -> Option<Continuation>,
+    ) -> Option<Continuation> {
+        let slots = self
+            .0
+            .get_or_init(|| (0..1 << BITS).map(|_| AtomicU64::new(0)).collect());
+        let key = sec.to_bits();
+        let slot = &slots[Self::slot(key)];
+        // A single atomic holds both the complete key and the answer.
+        // No other memory is published by a hit, so relaxed access suffices.
+        let word = slot.load(Relaxed);
+        if (word >> 32) as u32 == key {
+            match word as u32 {
+                1 => return Some(Continuation::Released),
+                2 => return Some(Continuation::Uncertain),
+                3 => return Some(Continuation::Continuing),
+                _ => {}
+            }
         }
-        Self {
-            previous: CACHE.with(|c| c.replace(Some(Cache::new(a, b, shared)))),
-            reused: false,
-            borrowed: PhantomData,
-        }
+        let reply = compute()?;
+        let code = match reply {
+            Continuation::Released => 1,
+            Continuation::Uncertain => 2,
+            Continuation::Continuing => 3,
+        };
+        slot.store(((key as u64) << 32) | code, Relaxed);
+        Some(reply)
     }
-}
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
-        if !self.reused {
-            CACHE.with(|c| c.replace(self.previous.take()));
-        }
-    }
-}
-
-pub(super) fn continuation(
-    t: &TrackAnalysis,
-    sec: f32,
-    compute: impl FnOnce() -> Continuation,
-) -> Continuation {
-    let key = (t as *const _ as usize, sec.to_bits() as usize);
-    if let Some(value) = CACHE.with(|c| c.borrow_mut().as_mut().and_then(|c| c.get(key))) {
-        return value;
-    }
-    let value = compute();
-    CACHE.with(|c| {
-        if let Some(c) = c.borrow_mut().as_mut() {
-            c.insert(key, value);
-        }
-    });
-    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::evidence::{with_vocal_index, Evidence};
+    use mixless_protocol::TrackAnalysis;
+
+    fn continuation(
+        t: &TrackAnalysis,
+        sec: f32,
+        compute: impl Fn() -> Continuation,
+    ) -> Continuation {
+        with_vocal_index(t, |idx| idx.replies.get(sec, || Some(compute()))).unwrap_or_else(compute)
+    }
+
+    #[test]
+    fn a_collision_can_only_cause_a_miss() {
+        let replies = Replies::default();
+        let a = 1.0f32;
+        let b = (1..200_000)
+            .map(|i| f32::from_bits(a.to_bits() + i))
+            .find(|&b| Replies::slot(a.to_bits()) == Replies::slot(b.to_bits()))
+            .unwrap();
+        use Continuation::*;
+        for (time, answer) in [(a, Released), (b, Uncertain), (a, Continuing)] {
+            assert_eq!(replies.get(time, || Some(answer)), Some(answer));
+            assert_eq!(replies.get(time, || panic!("expected a hit")), Some(answer));
+        }
+        assert_eq!(replies.get(b, || None), None);
+        assert_eq!(replies.get(b, || Some(Released)), Some(Released));
+    }
+
     #[test]
     #[cfg(not(feature = "trace"))]
     fn request_evidence_crosses_workers_pairs_and_repeated_preparations() {
@@ -159,7 +165,7 @@ mod tests {
             0.2,
         );
         {
-            let _scope = Scope::new(&a, &b);
+            let _scope = Evidence::new(&a, &b).enter();
             assert_eq!(
                 continuation(&a, 1., || Continuation::Continuing),
                 Continuation::Continuing
@@ -187,10 +193,16 @@ mod tests {
                 Continuation::Released
             );
             {
-                let _nested = Scope::new(&a, &other);
+                // Evidence for the same immutable track is shared even when
+                // changing its partner. The new partner has its own index.
+                let _nested = Evidence::new(&a, &other).enter();
                 assert_eq!(
-                    continuation(&a, 1., || Continuation::Released),
+                    continuation(&other, 1., || Continuation::Released),
                     Continuation::Released
+                );
+                assert_eq!(
+                    continuation(&a, 1., || panic!("lost shared track")),
+                    Continuation::Continuing
                 );
             }
             assert_eq!(
@@ -199,7 +211,7 @@ mod tests {
             );
         }
         a.duration_sec = 20.;
-        let _scope = Scope::new(&a, &b);
+        let _scope = Evidence::new(&a, &b).enter();
         assert_eq!(
             continuation(&a, 1., || Continuation::Released),
             Continuation::Released

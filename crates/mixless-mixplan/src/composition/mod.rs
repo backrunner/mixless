@@ -11,6 +11,7 @@ mod occupancy;
 mod participation;
 mod phrasing;
 mod render;
+mod screening;
 mod search;
 mod seeds;
 #[cfg(test)]

@@ -429,9 +429,14 @@ fn cost(frames: &[Frame], shape: &Shape, harmonic: bool) -> Option<f32> {
     Some(loss / frames.len() as f32)
 }
 
-fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) -> Option<Shape> {
-    let duration = frames.last()?.sec;
-    let frame_count = frames.len() as f32;
+struct Rhythm {
+    beat: [f32; 2],
+    boundaries: Vec<f32>,
+    manual_out: bool,
+    earliest_incoming_peak: f32,
+}
+
+fn rhythm(plan: &MixPlan, ctx: &PlanContext<'_>, duration: f32) -> Option<Rhythm> {
     let (ga, gb) = (Grid(ctx.outgoing), Grid(ctx.incoming));
     let beat = [
         60. / (ga.bpm(ga.beat(plan.t_in_a)) * ctx.offset_a.rate),
@@ -452,9 +457,50 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
             .map(|i| boundaries[i * (boundaries.len() - 1) / 11])
             .collect();
     }
-    if boundaries.is_empty() {
-        return None;
-    }
+    let manual_out =
+        crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
+    let manual_in = crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_some();
+    let earliest_incoming_peak = if manual_in {
+        f32::INFINITY
+    } else {
+        crate::drops::peaks(ctx.incoming)
+            .into_iter()
+            .filter(|p| p.0 >= plan.t_in_b - 0.05 && p.0 < plan.t_end_b - 0.05)
+            .map(|p| p.0)
+            .fold(f32::INFINITY, f32::min)
+    };
+    // Keep the same twelve proposals, then discard kit changes that cannot
+    // be legal. The kit's two-beat reveal can only get longer in descent.
+    boundaries.retain(|&at| {
+        let complete = plan.t_in_b + (at + 2. * beat[1]).min(duration) * ctx.offset_b.rate;
+        (manual_out
+            || !crate::drops::inside_peak(ctx.outgoing, plan.t_in_a + at * ctx.offset_a.rate))
+            && complete <= earliest_incoming_peak + 0.05
+    });
+    (!boundaries.is_empty()).then_some(Rhythm {
+        beat,
+        boundaries,
+        manual_out,
+        earliest_incoming_peak,
+    })
+}
+
+fn fit(
+    plan: &MixPlan,
+    ctx: &PlanContext<'_>,
+    frames: &[Frame],
+    harmonic: bool,
+    rhythm: Rhythm,
+) -> Option<Shape> {
+    let Rhythm {
+        beat,
+        boundaries,
+        manual_out,
+        earliest_incoming_peak,
+    } = rhythm;
+    let duration = frames.last()?.sec;
+    let frame_count = frames.len() as f32;
+    let (ga, gb) = (Grid(ctx.outgoing), Grid(ctx.incoming));
     // Voice endpoints `shape[0][0].end` and `shape[1][0].start` follow
     // measured complete breath gates (`gate_out <= gate_in`) and are never
     // stretched across active syllables by coordinate descent.
@@ -596,31 +642,11 @@ fn fit(plan: &MixPlan, ctx: &PlanContext<'_>, frames: &[Frame], harmonic: bool) 
     // Each voice fade is anchored to its gate. Changing the kit boundary or
     // another part cannot change whether this exact width cuts a syllable.
     let mut vocal_width_ok = vec![[[None; 3]; 2]; gates.len()];
-    let manual_out =
-        crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
-    let manual_in = crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_some();
-    let incoming_peaks: Vec<(f32, f32)> = if manual_in {
-        Vec::new()
-    } else {
-        crate::drops::peaks(ctx.incoming)
-            .into_iter()
-            .filter(|p| p.0 >= plan.t_in_b - 0.05 && p.0 < plan.t_end_b - 0.05)
-            .collect()
-    };
-    let earliest_incoming_peak = incoming_peaks
-        .iter()
-        .map(|p| p.0)
-        .fold(f32::INFINITY, f32::min);
     let n_bars = plan.summary.as_ref()?.length_bars as f32;
     let mut melody_search = crate::melody::Search::new(ctx, plan, n_bars);
     let mut best = None;
     let mut best_cost = f32::INFINITY;
     for rhythm in boundaries {
-        if !manual_out
-            && crate::drops::inside_peak(ctx.outgoing, plan.t_in_a + rhythm * ctx.offset_a.rate)
-        {
-            continue;
-        }
         // The tonal exchange is independent of the kit. It may happen before
         // or after it, while the other parts carry the measured energy.
         for (&(gate_out, w_out, gate_in, w_in), widths) in gates.iter().zip(&mut vocal_width_ok) {
@@ -853,6 +879,7 @@ pub(super) fn arrange(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool)
     let n = plan.summary.as_ref()?.length_bars as f32;
     let duration = plan.clock.sample(n);
     let count = (duration / 0.1).ceil().clamp(64., 256.) as usize;
+    let rhythm = rhythm(plan, ctx, duration).or_else(|| miss!())?;
     let mut frames = Vec::with_capacity(count + 1);
     for i in 0..=count {
         let u = n * i as f32 / count as f32;
@@ -875,7 +902,7 @@ pub(super) fn arrange(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool)
             onset: [a.2, b.2],
         });
     }
-    let shape = fit(plan, ctx, &frames, harmonic).or_else(|| miss!())?;
+    let shape = fit(plan, ctx, &frames, harmonic, rhythm).or_else(|| miss!())?;
     // Keep the exact fade boundaries. Sampling on a regular grid alone can
     // interpolate a sliver of both kits (or both keys) across their handoff.
     let mut times: Vec<f32> = frames.iter().map(|f| f.sec).collect();
