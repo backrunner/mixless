@@ -1,4 +1,5 @@
 //! Short, unsynchronized handoff for late AUTO activation and very short songs.
+mod tail;
 use crate::PlanContext;
 use mixless_protocol::*;
 
@@ -180,6 +181,12 @@ pub(crate) fn phrase_handoff(
                     return None;
                 }
             }
+            tail::align(&mut plan, ctx, options);
+            let out = if plan.outgoing_source.nodes.is_empty() {
+                out
+            } else {
+                plan.outgoing_source.sample(1.)
+            };
             plan.source_sample_rates = [a.sample_rate, ctx.incoming.sample_rate];
             let is_dry = plan
                 .summary

@@ -1582,6 +1582,32 @@ pub(super) fn direct(
         } else {
             false
         };
+    // A short response can pre-roll B before the first build instead
+    // of launching at a later subdivision. Rank the phrase that takes
+    // over, never the parked pickup or the discarded inner build.
+    let shifted = fitted_bridge && plan.t_in_b < bin - 0.08 && plan.t_in_a > start + 0.08;
+    let measured_keys = if shifted {
+        let answer = b
+            .sections
+            .iter()
+            .find(|s| s.start_sec >= plan.t_in_b && s.start_sec < plan.t_end_b)?
+            .start_sec;
+        let mut response = evidence;
+        response.bin = answer;
+        response.phrases[1] = boundary_quality(b, answer);
+        response.voices = [0., 0.]; // both windows have verified stem rests
+        response.rms[1] = average_rms(b, answer, gb.sec(gb.beat(answer) + gb.meter()));
+        // Keep the original upper bound used by search pruning.
+        plan.summary.as_mut()?.score -= (raw_score - response.score(ctx, options)?).max(0.);
+        crate::score::local_keys(
+            a,
+            b,
+            (plan.t_in_a, plan.t_out_a),
+            (plan.t_in_b, plan.t_end_b),
+        )
+    } else {
+        measured_keys
+    };
     if let Some((_, shape)) = &ride {
         let blend_plan = plan.clone();
         crate::stem_mix::carry(&mut plan, shape, outgoing_bpm);

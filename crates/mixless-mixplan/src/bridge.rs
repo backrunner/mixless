@@ -10,6 +10,7 @@ use crate::{
 };
 use mixless_protocol::{BarMap, MixPlan, MixStage, Polyline, StrategyId};
 
+mod pivot;
 mod stems;
 
 fn ease(t: f32) -> f32 {
@@ -378,13 +379,30 @@ pub(super) fn vocal_rest_at(track: &mixless_protocol::TrackAnalysis, sec: f32) -
 }
 
 fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -> bool {
+    if let Some(response) = pivot::response(plan, ctx) {
+        if let Some(fitted) = fit_wash(&response.plan, ctx, harmonic, Some(&response)) {
+            *plan = fitted;
+            return true;
+        }
+    }
+    if let Some(fitted) = fit_wash(plan, ctx, harmonic, None) {
+        *plan = fitted;
+        return true;
+    }
+    false
+}
+
+fn fit_wash(
+    plan: &MixPlan,
+    ctx: &PlanContext<'_>,
+    harmonic: bool,
+    response: Option<&pivot::Response>,
+) -> Option<MixPlan> {
     let (a, b) = (ctx.outgoing, ctx.incoming);
-    let Some(n) = plan.summary.as_ref().map(|s| s.length_bars as f32) else {
-        return false;
-    };
+    let n = plan.summary.as_ref()?.length_bars as f32;
     let duration = plan.clock.sample(n);
     if duration <= 0.5 {
-        return false;
+        return None;
     }
     let mid_u = n * 0.5;
     let b_end = plan.t_end_b;
@@ -393,7 +411,7 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
         .any(|p| p.0 > plan.t_in_b + 0.08 && p.0 < b_end - 0.05)
         || crate::drops::inside_peak(a, plan.t_in_a + 0.05)
     {
-        return false;
+        return None;
     }
     let vox_fade_a = plan.outgoing_source.sample(0.08 * n);
     let quiet_out = crate::vocals::safe_exit(a, vox_fade_a)
@@ -466,15 +484,12 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
                     });
                 candidates.push((t0, t1, tail_quiet));
             }
-            let Some((t0, t1, _)) = candidates
+            let (t0, t1, _) = candidates
                 .iter()
                 .rev()
                 .copied()
                 .find(|c| c.2)
-                .or_else(|| candidates.last().copied())
-            else {
-                return false;
-            };
+                .or_else(|| candidates.last().copied())?;
             (t0, t1)
         };
         let floor_t = out_span.1.max(0.50);
@@ -506,10 +521,7 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
                     break;
                 }
             }
-            let Some(span) = picked else {
-                return false;
-            };
-            span
+            picked?
         };
         (out_span, in_span)
     };
@@ -587,10 +599,13 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
         } else {
             ease((t - tonal_pivot) / w_other_in).sqrt()
         };
-        let parts = [
+        let mut parts = [
             [out_vox, out_drums, out_other, out_bass],
             [in_vox, in_drums, in_other, in_bass],
         ];
+        if let Some(response) = response {
+            response.route(t, &mut parts);
+        }
         let routed = crate::part_routing::route(parts);
         let (stem_out, stem_in) = (routed.stems[0], routed.stems[1]);
         trial.lanes.xfader.nodes.push((u, routed.crossfader));
@@ -600,7 +615,9 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
             .nodes
             .push((u, if i == steps { -96. } else { routed.gain_db }));
         trial.lanes.gain_b.nodes.push((u, trim + routed.gain_db));
-        let (eq_low_a, eq_low_b, hp_span_b) = if !harmonic && !wide_fade {
+        let (eq_low_a, eq_low_b, hp_span_b) = if let Some(r) = response {
+            (db(1. - ease((t - r.drums + 0.07) / 0.15)), 0., r.drums)
+        } else if !harmonic && !wide_fade {
             (
                 -3. * ease((t - tonal_pivot) / 0.16),
                 0.,
@@ -664,14 +681,13 @@ fn tempo_pivot_wash(plan: &mut MixPlan, ctx: &PlanContext<'_>, harmonic: bool) -
     ];
     crate::level::compensate(&mut trial, a, b);
     crate::level::sanitize(&mut trial);
-    if breath_routed && crate::level::worst_dip(&trial, a, b) > 9. {
-        return false;
+    if (breath_routed || response.is_some()) && crate::level::worst_dip(&trial, a, b) > 9. {
+        return None;
     }
     if !crate::foreground::preserved(&trial, ctx) {
-        return false;
+        return None;
     }
-    *plan = trial;
-    true
+    Some(trial)
 }
 
 #[cfg(test)]
