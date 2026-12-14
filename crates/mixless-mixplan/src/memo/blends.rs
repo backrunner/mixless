@@ -1,7 +1,10 @@
 //! Reuse the part schedules for identical source windows across carried
 //! departures. A new merit floor still evaluates them in the original order.
 use super::CURRENT;
-use crate::{composition::Schedules, PlanContext};
+use crate::{
+    composition::{Schedules, SourceWindow},
+    PlanContext,
+};
 use mixless_protocol::MixPlan;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -9,26 +12,66 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type GridKey = [u32; 4];
+const WINDOW_SHARDS: usize = 32;
+// The address is valid only for the lifetime of this immutable session.
+type GridKey = (usize, [u32; 4]);
 
 #[derive(Default)]
-pub(super) struct SourceWindows {
-    entries: HashMap<GridKey, Arc<crate::composition::SourceWindow>>,
+struct SourceWindows {
+    entries: HashMap<GridKey, Entry>,
     fifo: VecDeque<GridKey>,
+    bytes: usize,
+}
+
+struct Entry {
+    window: Arc<SourceWindow>,
+    bytes: usize,
+    reused: bool,
 }
 
 impl SourceWindows {
-    fn get(&mut self, grid: GridKey, capacity: usize) -> Arc<crate::composition::SourceWindow> {
-        if let Some(hit) = self.entries.get(&grid) {
-            return Arc::clone(hit);
+    fn budget(tracks: usize) -> usize {
+        const MIB: usize = 1024 * 1024;
+        tracks.saturating_mul(5 * MIB).min(96 * MIB) / WINDOW_SHARDS
+    }
+
+    fn get(
+        &mut self,
+        grid: GridKey,
+        budget: usize,
+        reserve: impl FnOnce() -> usize,
+    ) -> Arc<SourceWindow> {
+        if let Some(hit) = self.entries.get_mut(&grid) {
+            hit.reused = true;
+            return Arc::clone(&hit.window);
         }
-        // Evict just one cold window. Clearing the entire track here would
-        // discard all of the entrances shared by concurrent pair searches.
-        if self.entries.len() >= capacity {
-            self.entries.remove(&self.fifo.pop_front().unwrap());
+        let window = Arc::new(SourceWindow::default());
+        let bytes = reserve();
+        if bytes > budget {
+            return window;
+        }
+        // Give shared entrances a second chance when scanning one-off exits.
+        // Each pass clears a bit or releases an entry. An in-flight reader
+        // retains its own Arc even after this table drops its reference.
+        while self.bytes > budget - bytes {
+            let oldest = self.fifo.pop_front().unwrap();
+            if std::mem::take(&mut self.entries.get_mut(&oldest).unwrap().reused) {
+                self.fifo.push_back(oldest);
+            } else {
+                self.bytes -= self.entries.remove(&oldest).unwrap().bytes;
+            }
         }
         self.fifo.push_back(grid);
-        Arc::clone(self.entries.entry(grid).or_default())
+        self.bytes += bytes;
+        self.entries.insert(
+            grid,
+            Entry {
+                window: Arc::clone(&window),
+                bytes,
+                reused: false,
+            },
+        );
+        window
     }
 }
 
@@ -56,6 +99,9 @@ pub(crate) struct Blend {
 #[derive(Default)]
 pub(super) struct Cache {
     shards: [Mutex<Shard>; 32],
+    // Split by grid, not by track. Idle songs leave the shared capacity
+    // available for the current pair during sequential repair.
+    windows: [Mutex<SourceWindows>; WINDOW_SHARDS],
 }
 
 #[derive(Default)]
@@ -143,24 +189,38 @@ impl Blend {
     pub(crate) fn sources(
         &self,
         ctx: &PlanContext<'_>,
-    ) -> Option<[Arc<crate::composition::SourceWindow>; 2]> {
+        plan: &MixPlan,
+    ) -> Option<[Arc<SourceWindow>; 2]> {
         let [start, _, input, n, factor] = self.geometry.grid;
         let meter = crate::grid::Grid(ctx.outgoing).meter().to_bits();
         CURRENT.with(|current| {
             let active = current.borrow();
             let shared = active.as_ref()?;
-            // Budget by immutable track, not number of directed pairs.
-            // A window carries 129 power samples plus the measured breaths.
-            // A small request never reserves the entire playlist budget.
-            let capacity = (32768 / shared.tracks.len().max(1)).clamp(1, 1024);
-            let get = |track: usize, grid: GridKey| {
-                let mut windows = shared.tracks.get(&track)?.windows.lock().unwrap();
-                Some(windows.get(grid, capacity))
+            let budget = SourceWindows::budget(shared.tracks.len());
+            let get = |track: usize, grid: [u32; 4], analysis, source| {
+                shared.tracks.get(&track)?;
+                let key = (track, grid);
+                let mut hash = DefaultHasher::new();
+                key.hash(&mut hash);
+                let shard = &shared.blends.windows[hash.finish() as usize % WINDOW_SHARDS];
+                Some(shard.lock().unwrap().get(key, budget, || {
+                    SourceWindow::reservation(analysis, source, f32::from_bits(n))
+                }))
             };
             let [a, b] = self.geometry.tracks;
             Some([
-                get(a, [start, n, meter, 1f32.to_bits()])?,
-                get(b, [input, n, meter, factor])?,
+                get(
+                    a,
+                    [start, n, meter, 1f32.to_bits()],
+                    ctx.outgoing,
+                    &plan.outgoing_source,
+                )?,
+                get(
+                    b,
+                    [input, n, meter, factor],
+                    ctx.incoming,
+                    &plan.incoming_source,
+                )?,
             ])
         })
     }
@@ -219,14 +279,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_window_only_evicts_the_oldest_grid_and_keeps_borrowers_alive() {
+    fn source_budget_scales_to_a_fixed_session_limit() {
+        for n in [1, 3, 22, 40, 106, 200, usize::MAX] {
+            let bytes = SourceWindows::budget(n) * WINDOW_SHARDS;
+            assert_eq!(
+                bytes,
+                n.saturating_mul(5 * 1024 * 1024).min(96 * 1024 * 1024)
+            );
+        }
+    }
+
+    #[test]
+    fn variable_windows_evict_cold_grids_and_keep_borrowers_alive() {
         let mut windows = SourceWindows::default();
-        let a = windows.get([0; 4], 2);
-        let b = windows.get([1; 4], 2);
-        windows.get([2; 4], 2);
-        assert!(Arc::ptr_eq(&b, &windows.get([1; 4], 2)));
-        assert!(!Arc::ptr_eq(&a, &windows.get([0; 4], 2)));
+        let a = windows.get((1, [0; 4]), 10, || 3);
+        let b = windows.get((1, [1; 4]), 10, || 3);
+        let c = windows.get((1, [2; 4]), 10, || 4);
+        assert!(Arc::ptr_eq(
+            &a,
+            &windows.get((1, [0; 4]), 10, || panic!("hit"))
+        ));
+        // Skip the recently reused entrance, then evict two colder grids.
+        windows.get((1, [3; 4]), 10, || 6);
+        assert_eq!(windows.bytes, 9);
         assert_eq!(windows.fifo.len(), 2);
         assert_eq!(windows.entries.len(), 2);
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 1);
+        assert_eq!(Arc::strong_count(&c), 1);
+        // No truncation or displacement when a single window cannot fit.
+        let large = windows.get((1, [4; 4]), 10, || 11);
+        assert_eq!(Arc::strong_count(&large), 1);
+        assert_eq!(windows.bytes, 9);
+        assert!(!windows.entries.contains_key(&(1, [4; 4])));
+        assert!(Arc::ptr_eq(
+            &a,
+            &windows.get((1, [0; 4]), 10, || panic!("hit"))
+        ));
     }
 }

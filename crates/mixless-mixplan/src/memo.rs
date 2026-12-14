@@ -16,6 +16,7 @@ pub(crate) use blends::Blend;
 mod key;
 mod weight;
 use key::Key;
+pub use weight::plan as plan_buffer_bytes;
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -26,7 +27,9 @@ impl Limits {
     fn for_tracks(n: usize) -> Self {
         Self {
             entries: n.saturating_mul(n.saturating_add(64)).clamp(256, 8192),
-            bytes: n.saturating_mul(32).clamp(64, 512) * 1024 * 1024,
+            // Matrix cells only retain a cost. Most plan reuse now happens
+            // between adjacent forecasts or successive repair rounds.
+            bytes: n.saturating_mul(4).clamp(16, 64) * 1024 * 1024,
         }
     }
 }
@@ -44,7 +47,6 @@ struct Values {
 
 #[derive(Default)]
 struct TrackCache {
-    windows: Mutex<blends::SourceWindows>,
     grooves: Mutex<HashMap<[u32; 2], Option<Groove>>>,
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,

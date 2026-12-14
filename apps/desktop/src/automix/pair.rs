@@ -152,13 +152,7 @@ pub(super) fn scheduled_pair_with_following(
     if let Some(pair) = core.mix_preparation.scheduled(&key, earliest) {
         return Ok(pair);
     }
-    let cached = core
-        .mix_preparation
-        .plans
-        .lock()
-        .expect("plans")
-        .get(&key)
-        .cloned();
+    let cached = core.mix_preparation.plans.lock().expect("plans").get(&key);
     let base = cached.unwrap_or_else(|| {
         let plan = choose_plan(
             a,
@@ -176,24 +170,14 @@ pub(super) fn scheduled_pair_with_following(
             live_moves,
             recent_strategies,
         );
-        let mut plans = core.mix_preparation.plans.lock().expect("plans");
-        let mut order = core.mix_preparation.order.lock().expect("plan order");
-        if !plans.contains_key(&key) {
-            order.push_back(key.clone());
-        }
-        plans.insert(key.clone(), plan.clone());
-        while order.len() > 256 {
-            if let Some(old) = order.pop_front() {
-                plans.remove(&old);
-            }
-        }
-        plan
+        core.mix_preparation
+            .plans
+            .lock()
+            .expect("plans")
+            .insert(&key, plan)
     });
     if base.failure_reason.is_none() && base.t_in_a >= earliest {
-        return Ok(ScheduledPair {
-            key,
-            plan: Arc::new(base),
-        });
+        return Ok(ScheduledPair { key, plan: base });
     }
     let plan = choose_plan(
         a,

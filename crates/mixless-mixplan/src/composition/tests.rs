@@ -1113,7 +1113,7 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
                         reference,
                         16.,
                         manual,
-                        &voices,
+                        &[&voices[0], &voices[1]],
                         0.,
                         6.,
                         || samples.as_deref(),

@@ -94,7 +94,7 @@ pub(super) fn shapes(
     windows: &mut crate::melody::Search<'_>,
     p: &MixPlan,
     ctx: &PlanContext<'_>,
-    voices: &[Vec<Fade>; 2],
+    voices: &[&[Fade]; 2],
     tonality: Tonality,
     n: f32,
 ) -> Vec<Shape> {
@@ -124,7 +124,7 @@ pub(super) fn shapes(
             false
         }
     });
-    let outgoing_groups = RestGroups::new(&voices[0]);
+    let outgoing_groups = RestGroups::new(voices[0]);
     let mut result = Vec::new();
     for (start, end) in outgoing {
         let outgoing_voices = outgoing_groups.select(end - 1.);

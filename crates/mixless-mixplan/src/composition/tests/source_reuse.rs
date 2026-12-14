@@ -15,7 +15,7 @@ fn different_clocks_share_only_the_same_source_grid() {
     let session = Session::new(&[&a, &b]);
     let _scope = session.enter();
     let first = key(&c, &p);
-    let windows = first.sources(&c).unwrap();
+    let windows = first.sources(&c, &p).unwrap();
     let measure = |p: &MixPlan, c: &PlanContext<'_>| {
         evidence::measured_frames(p, c, [&windows[0], &windows[1]]).unwrap()
     };
@@ -26,7 +26,7 @@ fn different_clocks_share_only_the_same_source_grid() {
     p.clock.nodes[1].1 = 31.;
     let changed = key(&c, &p);
     assert!(changed.lookup().is_none());
-    let same = changed.sources(&c).unwrap();
+    let same = changed.sources(&c, &p).unwrap();
     assert!(Arc::ptr_eq(&same[0], &windows[0]));
     assert!(Arc::ptr_eq(&same[1], &windows[1]));
     let after = measure(&p, &c);
@@ -41,7 +41,7 @@ fn different_clocks_share_only_the_same_source_grid() {
         grid[index] = value;
         let other = Blend::new(&c, &p, grid, false, Tonality::Compatible, 1.)
             .unwrap()
-            .sources(&c)
+            .sources(&c, &p)
             .unwrap();
         assert_eq!(
             Arc::ptr_eq(&other[0], &windows[0]),
@@ -70,7 +70,7 @@ fn only_an_empty_source_search_survives_a_tempo_change() {
             [1.; 2],
             16.,
             false,
-            &[vec![], vec![]],
+            &[&[], &[]],
             0.,
             6.,
             &|_| 0.,
@@ -89,4 +89,68 @@ fn only_an_empty_source_search_survives_a_tempo_change() {
     let session = Session::new(&[&a, &b]);
     let _scope = session.enter();
     assert!(first.lookup().is_none());
+}
+
+#[test]
+fn shared_grid_does_not_alias_tracks_and_ends_with_its_session() {
+    let (a, b, p) = fixture(1.);
+    let c = ctx(&a, &b);
+    let weak = {
+        let session = Session::new(&[&a, &b]);
+        let _scope = session.enter();
+        let sources = key(&c, &p).sources(&c, &p).unwrap();
+        assert!(!Arc::ptr_eq(&sources[0], &sources[1]));
+        let measured = evidence::measured_frames(&p, &c, [&sources[0], &sources[1]]).unwrap();
+        assert!(measured.iter().any(|f| f.voice[0] != f.voice[1]));
+        let voices = sources[1].voices(&p.incoming_source, &b, 16.);
+        let again = sources[1].voices(&p.incoming_source, &b, 16.);
+        assert!(!voices.is_empty() && std::ptr::eq(voices, again));
+        Arc::downgrade(&sources[1])
+    };
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn part_sampler_agrees_with_the_original_meter_on_three_and_four_stems() {
+    let (mut a, b, _) = fixture(1.);
+    for (i, frame) in a.stems.as_mut().unwrap().frames.iter_mut().enumerate() {
+        frame.bass_band_db = (i % 2 == 0).then_some([-24., -40., -18.]);
+    }
+    for prepared in [false, true] {
+        let power = crate::level::evidence::Evidence::new(&a, &b);
+        let _scope = prepared.then(|| power.enter());
+        crate::level::evidence::with_part_frames(&a, |frames| {
+            for sec in [
+                -1.,
+                0.,
+                0.05,
+                0.1,
+                0.125,
+                0.25,
+                0.5,
+                3.75,
+                7.25,
+                a.duration_sec,
+            ] {
+                let expected =
+                    crate::level::evidence::frame_with_bass(&a, sec).map(|(f, parts, bass)| {
+                        let [vocals, drums, mut music] = parts;
+                        let bass = if let Some(bass) = bass {
+                            for i in 0..3 {
+                                music[i] = (music[i] - bass[i]).max(0.);
+                            }
+                            bass
+                        } else {
+                            let low = music[0];
+                            music[0] = 0.;
+                            [low, 0., 0.]
+                        };
+                        (f.vocal_activity, [vocals, drums, music, bass])
+                    });
+                assert_eq!(frames.at(sec), expected);
+            }
+            Some(())
+        })
+        .unwrap();
+    }
 }

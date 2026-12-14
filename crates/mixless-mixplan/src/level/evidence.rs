@@ -19,6 +19,53 @@ pub(crate) struct TrackPower {
     vocal: OnceLock<crate::vocals::VocalIndex>,
 }
 
+fn split_parts(f: &Power, bass: &Option<[f32; 3]>) -> [[f32; 3]; 4] {
+    if let Some(bp) = bass {
+        [
+            f[0],
+            f[1],
+            [
+                (f[2][0] - bp[0]).max(0.),
+                (f[2][1] - bp[1]).max(0.),
+                (f[2][2] - bp[2]).max(0.),
+            ],
+            *bp,
+        ]
+    } else {
+        [f[0], f[1], [0., f[2][1], f[2][2]], [f[2][0], 0., 0.]]
+    }
+}
+
+/// Keep the track lookup outside the loop over a whole source window.
+pub(crate) fn with_part_frames<T>(
+    t: &TrackAnalysis,
+    f: impl FnOnce(PartFrames<'_>) -> Option<T>,
+) -> Option<T> {
+    let frames = &t.stems.as_ref()?.frames;
+    with_track(t, |power| f(PartFrames { frames, power }))
+}
+
+pub(crate) struct PartFrames<'a> {
+    frames: &'a [StemFrame],
+    power: Option<&'a TrackPower>,
+}
+
+impl PartFrames<'_> {
+    #[inline]
+    pub(crate) fn at(&self, sec: f32) -> Option<(f32, [[f32; 3]; 4])> {
+        let i = self.power.map_or_else(
+            || self.frames.partition_point(|f| f.end_sec <= sec),
+            |v| v.index.at(sec),
+        );
+        let frame = self.frames.get(i).filter(|f| f.start_sec <= sec)?;
+        let parts = self.power.map_or_else(
+            || split_parts(&measure(frame), &measure_bass(frame)),
+            |v| v.parts[i],
+        );
+        Some((frame.vocal_activity, parts))
+    }
+}
+
 impl TrackPower {
     pub(crate) fn new(t: &TrackAnalysis) -> Arc<Self> {
         let frames: Vec<Power> = t
@@ -36,22 +83,7 @@ impl TrackPower {
         let parts: Vec<[[f32; 3]; 4]> = frames
             .iter()
             .zip(&bass_frames)
-            .map(|(f, bass)| {
-                if let Some(bp) = bass {
-                    [
-                        f[0],
-                        f[1],
-                        [
-                            (f[2][0] - bp[0]).max(0.),
-                            (f[2][1] - bp[1]).max(0.),
-                            (f[2][2] - bp[2]).max(0.),
-                        ],
-                        *bp,
-                    ]
-                } else {
-                    [f[0], f[1], [0., f[2][1], f[2][2]], [f[2][0], 0., 0.]]
-                }
-            })
+            .map(|(f, bass)| split_parts(f, bass))
             .collect();
         Arc::new(Self {
             index: index::Index::new(t.stems.as_ref().map_or(&[], |s| &s.frames)),

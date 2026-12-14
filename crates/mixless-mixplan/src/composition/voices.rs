@@ -2,7 +2,7 @@
 use super::Fade;
 
 pub(super) fn pairs(
-    voices: &[Vec<Fade>; 2],
+    voices: &[&[Fade]; 2],
     tonal: f32,
     _handoff: f32,
     harmonic: bool,
@@ -10,9 +10,9 @@ pub(super) fn pairs(
     search(voices, tonal, harmonic, !cfg!(feature = "trace"))
 }
 
-fn search(voices: &[Vec<Fade>; 2], tonal: f32, harmonic: bool, bounded: bool) -> Vec<(Fade, Fade)> {
+fn search(voices: &[&[Fade]; 2], tonal: f32, harmonic: bool, bounded: bool) -> Vec<(Fade, Fade)> {
     let mut selected: Vec<(Fade, Fade)> = Vec::new();
-    let v1 = &voices[1];
+    let v1 = voices[1];
     let global_closest = v1.partition_point(|f| f.start < tonal);
     let pick_from = |first: usize| -> Option<Fade> {
         let closest = global_closest.max(first);
@@ -32,7 +32,7 @@ fn search(voices: &[Vec<Fade>; 2], tonal: f32, harmonic: bool, bounded: bool) ->
     // Four legal sequential proposals bound the fourth-best distance.
     // The interleaved pass cannot be worse on those same four exits,
     // since its incoming rest is unconstrained. Keep every possible tie.
-    let outgoing = &voices[0][..];
+    let outgoing = voices[0];
     let outgoing = if bounded && outgoing.len() >= 32 {
         let mid = outgoing.partition_point(|f| f.start < tonal);
         let from = mid.saturating_sub(4);
@@ -155,7 +155,7 @@ mod tests {
         };
         for size in [31, 32, 33, 64, 257, 1024] {
             for count in [0, 1, 17, size, size * 2] {
-                let voices = [generate(size), generate(count)];
+                let voices: [&[Fade]; 2] = [&generate(size), &generate(count)];
                 for tonal in (0..60).map(|i| i as f32 * 0.5) {
                     for harmonic in [true, false] {
                         let bits = |pairs: Vec<(Fade, Fade)>| {

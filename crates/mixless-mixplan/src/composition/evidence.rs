@@ -15,8 +15,10 @@ pub(super) struct Frame {
 #[derive(Default)]
 pub(crate) struct SourceWindow {
     power: OnceLock<Option<Vec<Power>>>,
-    voices: OnceLock<Vec<Fade>>,
+    voices: OnceLock<Box<[Fade]>>,
 }
+
+const POWER_SAMPLES: usize = 129;
 
 struct Power {
     bands: [[f32; 3]; 4],
@@ -24,10 +26,25 @@ struct Power {
 }
 
 impl SourceWindow {
-    pub(super) fn voices(&self, source: &Polyline, t: &TrackAnalysis, n: f32) -> Vec<Fade> {
+    // Reserve before publication so concurrent lazy fills cannot overshoot
+    // the cache budget. At most one chop per quarter bar and one breath
+    // per stem frame. Box the sorted list to discard Vec growth slack.
+    pub(crate) fn reservation(t: &TrackAnalysis, source: &Polyline, n: f32) -> usize {
+        let frames = t.stems.as_ref().map_or(0, |s| {
+            let lo = source.sample(0.);
+            let hi = source.sample(n);
+            s.frames
+                .partition_point(|f| f.start_sec < hi)
+                .saturating_sub(s.frames.partition_point(|f| f.start_sec < lo))
+        });
+        let fades = frames.saturating_add((n * 4.) as usize + 1);
+        (std::mem::size_of::<Self>() + POWER_SAMPLES * std::mem::size_of::<Power>())
+            .saturating_add(fades.saturating_mul(std::mem::size_of::<Fade>()))
+    }
+
+    pub(super) fn voices(&self, source: &Polyline, t: &TrackAnalysis, n: f32) -> &[Fade] {
         self.voices
-            .get_or_init(|| voice_windows(source, t, n, 0.125))
-            .clone()
+            .get_or_init(|| voice_windows(source, t, n, 0.125).into_boxed_slice())
     }
 
     fn power(&self, t: &TrackAnalysis, source: &Polyline, n: f32, launch: f32) -> Option<&[Power]> {
@@ -38,44 +55,32 @@ impl SourceWindow {
 }
 
 fn measure(t: &TrackAnalysis, source: &Polyline, n: f32, launch: f32) -> Option<Vec<Power>> {
-    t.stems.as_ref()?;
-    let mut cursor = crate::cursor::PolylineCursor::new(source);
-    let mut result = Vec::with_capacity(129);
-    for i in 0..=128 {
-        let u = n * i as f32 / 128.;
-        let mut bands = [[0.; 3]; 4];
-        let mut voice = 0f32;
-        // Never sample a parked source before its audible launch.
-        if u + 0.0001 >= launch {
-            let base_sec = cursor.sample(u);
-            let max_sec = t.duration_sec - 0.001;
-            for j in 0..5 {
-                let sec = (base_sec + (j as f32 - 2.) * 0.05).clamp(0., max_sec);
-                let (f, power, bass) = crate::level::evidence::frame_with_bass(t, sec)?;
-                voice = voice.max(f.vocal_activity);
-                if let Some(bass_p) = bass {
-                    // True 4-stem measurement: separate bass from upper instruments.
-                    for band in 0..3 {
-                        bands[0][band] += power[0][band] / 5.;
-                        bands[1][band] += power[1][band] / 5.;
-                        let inst_p = (power[2][band] - bass_p[band]).max(0.);
-                        bands[2][band] += inst_p / 5.;
-                        bands[3][band] += bass_p[band] / 5.;
-                    }
-                } else {
-                    for part in 0..3 {
+    crate::level::evidence::with_part_frames(t, |frames| {
+        let mut cursor = crate::cursor::PolylineCursor::new(source);
+        let mut result = Vec::with_capacity(POWER_SAMPLES);
+        for i in 0..POWER_SAMPLES {
+            let u = n * i as f32 / (POWER_SAMPLES - 1) as f32;
+            let mut bands = [[0.; 3]; 4];
+            let mut voice = 0f32;
+            // Never sample a parked source before its audible launch.
+            if u + 0.0001 >= launch {
+                let base_sec = cursor.sample(u);
+                let max_sec = t.duration_sec - 0.001;
+                for j in 0..5 {
+                    let sec = (base_sec + (j as f32 - 2.) * 0.05).clamp(0., max_sec);
+                    let (activity, parts) = frames.at(sec)?;
+                    voice = voice.max(activity);
+                    for (sum, part) in bands.iter_mut().zip(parts) {
                         for band in 0..3 {
-                            // Legacy 3-group payload: low instruments act as bass proxy.
-                            let s = if part == 2 && band == 0 { 3 } else { part };
-                            bands[s][band] += power[part][band] / 5.;
+                            sum[band] += part[band] / 5.;
                         }
                     }
                 }
             }
+            result.push(Power { bands, voice });
         }
-        result.push(Power { bands, voice });
-    }
-    Some(result)
+        Some(result)
+    })
 }
 
 #[cfg(test)]
@@ -93,9 +98,9 @@ pub(super) fn measured_frames(
     let a = windows[0].power(ctx.outgoing, &p.outgoing_source, n, 0.)?;
     let b = windows[1].power(ctx.incoming, &p.incoming_source, n, p.incoming_start_bar)?;
     let mut clk_c = crate::cursor::PolylineCursor::new(&p.clock);
-    let mut result = Vec::with_capacity(129);
+    let mut result = Vec::with_capacity(POWER_SAMPLES);
     for (i, (a, b)) in a.iter().zip(b).enumerate() {
-        let u = n * i as f32 / 128.;
+        let u = n * i as f32 / (POWER_SAMPLES - 1) as f32;
         result.push(Frame {
             u,
             sec: clk_c.sample(u),

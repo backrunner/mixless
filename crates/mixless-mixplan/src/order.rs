@@ -45,14 +45,19 @@ fn planned_cost(
     rough: f32,
     energy: f32,
 ) -> f32 {
-    let plan = planner.ranked_next(&crate::PlanContext {
-        outgoing: a,
-        incoming: b,
-        cues_out: &[],
-        cues_in: &[],
-        offset_a: Default::default(),
-        offset_b: Default::default(),
-    });
+    let plan = planner
+        .compute_choices(
+            &crate::PlanContext {
+                outgoing: a,
+                incoming: b,
+                cues_out: &[],
+                cues_in: &[],
+                offset_a: Default::default(),
+                offset_b: Default::default(),
+            },
+            false,
+        )
+        .remove(0);
     let _scope = crate::level::evidence::Evidence::new(a, b).enter();
     let mut cost = audible_cost(&plan, a, b, rough, energy);
     // Apply the same repair surcharge in the initial matrix. Otherwise

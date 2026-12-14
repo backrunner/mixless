@@ -168,7 +168,7 @@ fn coordinated_bass_is_searched_alongside_the_original_shape() {
             reference,
             16.,
             false,
-            &voices,
+            &[&voices[0], &voices[1]],
             10.,
             2.,
             || Some(&samples),

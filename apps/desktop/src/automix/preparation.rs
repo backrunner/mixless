@@ -2,6 +2,7 @@
 mod order_cache;
 mod ordering;
 mod pair_cache;
+mod plans;
 mod preview;
 mod queue;
 mod selection;
@@ -18,7 +19,7 @@ pub(super) use queue::entries;
 pub use selection::set_best;
 pub use selection::set_order_mode;
 pub use selection::{default_to_best, prefer_cached_best, reset_order_for_playlist};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{
     Mutex, OnceLock,
     mpsc::{Sender, channel},
@@ -36,8 +37,7 @@ pub struct Preparation {
     revision: AtomicU64,
     input_revision: AtomicU64,
     sender: OnceLock<Sender<(u64, Vec<TrackId>)>>,
-    pub(super) plans: Mutex<HashMap<String, mixless_protocol::MixPlan>>,
-    pub(super) order: Mutex<VecDeque<String>>,
+    pub(super) plans: Mutex<plans::Plans>,
     sequence: Mutex<Sequence>,
     pub preview_revision: AtomicU64,
     best: std::sync::atomic::AtomicBool,
@@ -64,7 +64,6 @@ impl Default for Preparation {
             input_revision: AtomicU64::default(),
             sender: OnceLock::default(),
             plans: Mutex::default(),
-            order: Mutex::default(),
             sequence: Mutex::default(),
             preview_revision: AtomicU64::default(),
             best: std::sync::atomic::AtomicBool::new(false),

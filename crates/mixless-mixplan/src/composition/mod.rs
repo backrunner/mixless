@@ -243,7 +243,7 @@ pub(crate) fn arrange_bounded(
         return empty();
     }
     let local = [SourceWindow::default(), SourceWindow::default()];
-    let saved = window.as_ref().and_then(|w| w.sources(ctx));
+    let saved = window.as_ref().and_then(|w| w.sources(ctx, p));
     let source = saved
         .as_ref()
         .map_or([&local[0], &local[1]], |[a, b]| [a.as_ref(), b.as_ref()]);
@@ -262,21 +262,27 @@ pub(crate) fn arrange_bounded(
             }
             return empty();
         }
-        let mut voices = [
-            outgoing,
-            source[1].voices(&p.incoming_source, ctx.incoming, n),
-        ];
+        let incoming = source[1].voices(&p.incoming_source, ctx.incoming, n);
         // A source entrance already at a complete breath can open the voice at
         // launch. Requiring a second rest later would hide its first whole line.
         // Natural voice overlap is still checked against the outgoing source.
         let launch = p.incoming_start_bar;
-        if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch)) {
-            voices[1].push(Fade {
+        let mut opened;
+        let incoming = if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch))
+        {
+            opened = Vec::with_capacity(incoming.len() + 1);
+            opened.extend_from_slice(incoming);
+            opened.push(Fade {
                 start: launch,
                 end: launch,
             });
-            voices[1].sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-        }
+            // A chop and a breath may share a start but end differently.
+            opened.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+            &opened[..]
+        } else {
+            incoming
+        };
+        let voices = [outgoing, incoming];
         let protected = if manual {
             0.
         } else {

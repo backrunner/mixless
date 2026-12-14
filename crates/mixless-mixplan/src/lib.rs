@@ -33,6 +33,7 @@ mod lookahead;
 mod melody;
 mod melody_release;
 mod memo;
+pub use memo::plan_buffer_bytes;
 mod musical;
 mod naturalness;
 pub mod order;
@@ -217,21 +218,27 @@ impl Planner {
 
     fn plan_choices(&self, ctx: &PlanContext<'_>, collect: bool) -> Vec<MixPlan> {
         memo::plans(ctx, &self.options, collect, || {
-            with_evidence(ctx, self.options.stem_playback, || {
-                let mut choices = Vec::new();
-                let plan = self.plan_next_base(ctx, collect.then_some(&mut choices), false);
-                choices.retain(|p| {
-                    p.t_in_b != plan.t_in_b
-                        || p.t_out_a != plan.t_out_a
-                        || p.t_end_b != plan.t_end_b
-                });
-                choices.insert(0, plan);
-                let mut results = Vec::with_capacity(choices.len());
-                for p in choices {
-                    self.finish_choices(ctx, p, collect, &mut results);
-                }
-                results
-            })
+            self.compute_choices(ctx, collect)
+        })
+    }
+
+    // The cold cost matrix already visits every directed pair at most once.
+    // Its caller holds the playlist session for shared source measurements.
+    // Keep the numeric cost there and avoid cloning the full automation into
+    // the memo reserved for the later lookahead and repair searches.
+    fn compute_choices(&self, ctx: &PlanContext<'_>, collect: bool) -> Vec<MixPlan> {
+        with_evidence(ctx, self.options.stem_playback, || {
+            let mut choices = Vec::new();
+            let plan = self.plan_next_base(ctx, collect.then_some(&mut choices), false);
+            choices.retain(|p| {
+                p.t_in_b != plan.t_in_b || p.t_out_a != plan.t_out_a || p.t_end_b != plan.t_end_b
+            });
+            choices.insert(0, plan);
+            let mut results = Vec::with_capacity(choices.len());
+            for p in choices {
+                self.finish_choices(ctx, p, collect, &mut results);
+            }
+            results
         })
     }
 

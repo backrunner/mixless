@@ -236,12 +236,12 @@ fn request_budgets_scale_without_unbounded_allocation() {
     let small = Limits::for_tracks(2);
     let large = Limits::for_tracks(29);
     assert_eq!(small.entries, 256);
-    assert_eq!(small.bytes, 64 * 1024 * 1024);
+    assert_eq!(small.bytes, 16 * 1024 * 1024);
     assert!(large.entries >= 29 * 28);
     assert!(large.bytes > small.bytes);
     let huge = Limits::for_tracks(usize::MAX);
     assert_eq!(huge.entries, 8192);
-    assert_eq!(huge.bytes, 512 * 1024 * 1024);
+    assert_eq!(huge.bytes, 64 * 1024 * 1024);
 }
 
 #[test]

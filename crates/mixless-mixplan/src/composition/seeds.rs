@@ -13,7 +13,7 @@ pub(super) fn candidates(
     reference: [f32; 2],
     n: f32,
     manual: bool,
-    voices: &[Vec<Fade>; 2],
+    voices: &[&[Fade]; 2],
     protected: f32,
     handoff: f32,
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
@@ -53,7 +53,7 @@ pub(super) fn generate<'a>(
     reference: [f32; 2],
     n: f32,
     manual: bool,
-    voices: &[Vec<Fade>; 2],
+    voices: &[&[Fade]; 2],
     protected: f32,
     handoff: f32,
     samples: impl Fn() -> Option<&'a [participation::Sample]> + Sync,
@@ -175,7 +175,7 @@ pub(super) fn generate<'a>(
                     vec![shape]
                 } else {
                     phrasing::shapes_with_arrival(
-                        windows, p, ctx, shape, &voices[1], tonality, protected, arrival, n,
+                        windows, p, ctx, shape, voices[1], tonality, protected, arrival, n,
                     )
                 };
 
