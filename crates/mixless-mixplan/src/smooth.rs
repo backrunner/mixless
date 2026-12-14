@@ -312,7 +312,20 @@ pub(crate) fn plan(
 ) -> MixPlan {
     let a = ctx.outgoing;
     let b = ctx.incoming;
-    let outs = points(a, ctx.cues_out, true, options.earliest_outgoing_sec);
+    let mut outs = points(a, ctx.cues_out, true, options.earliest_outgoing_sec);
+    // An ordinary exit cannot cut a protected peak short at any length.
+    // Keep manual ranges and possible vocal carries for the full evaluation.
+    if !cfg!(feature = "trace") && user_range(ctx.cues_out, a.sample_rate).is_none() {
+        let ride = options.strategy.is_none()
+            && options.stem_playback
+            && a.stems.is_some()
+            && b.stems.is_some();
+        outs.retain(|&out| {
+            let end = Grid(a).sec(out);
+            crate::drops::allows(a, end, end, options.outgoing_entry_sec, true)
+                || ride && crate::phrasing::vocal_release(a, end)
+        });
+    }
     let ins = points(b, ctx.cues_in, false, 0.);
     let mut best: Option<(f32, MixPlan)> = None;
     let mut entrances: Vec<Option<(f32, MixPlan)>> = vec![None; ins.len()];

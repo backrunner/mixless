@@ -5,33 +5,14 @@ pub fn automatic_cues(t: &TrackAnalysis) -> Vec<Cue> {
     if t.sample_rate == 0 || !t.duration_sec.is_finite() || t.duration_sec <= 0. {
         return vec![];
     }
-    let audible: Vec<_> = t
-        .bars
-        .iter()
-        .filter(|b| b.rms > 0.001 && b.section != S::Silence)
-        .collect();
-    let (Some(first), Some(last)) = (audible.first(), audible.last()) else {
+    let Some(mixless_protocol::MixCuePoints {
+        entry,
+        exit,
+        audible_end,
+    }) = mixless_protocol::automatic_mix_points(t)
+    else {
         return vec![];
     };
-    let entry = first.start_sec;
-    // The natural exit follows the main drop, the moment the track builds
-    // towards, not a shorter preview drop before it.
-    let exit = mixless_protocol::main_peak(t, entry)
-        .filter(|&(start, end)| {
-            end - start >= 8.
-                && end > entry + 16.
-                && mixless_protocol::drop_suspension(t, end).is_none()
-        })
-        .or_else(|| {
-            mixless_protocol::peak_ranges(t)
-                .into_iter()
-                .find(|&(start, end)| {
-                    end - start >= 8.
-                        && end > entry + 16.
-                        && mixless_protocol::drop_suspension(t, end).is_none()
-                })
-        })
-        .map_or(last.end_sec.min(t.duration_sec), |(_, end)| end);
     let mut selected = vec![(entry, 1., CueKind::In), (exit, 1., CueKind::Out)];
     let spacing = (8. * 60. / t.tempo.global_bpm.max(20.)).max(1.);
     let mut candidates = Vec::new();
@@ -76,7 +57,7 @@ pub fn automatic_cues(t: &TrackAnalysis) -> Vec<Cue> {
             break;
         }
         if candidate.0 >= entry
-            && candidate.0 < last.end_sec
+            && candidate.0 < audible_end
             && selected
                 .iter()
                 .all(|c| (c.0 - candidate.0).abs() >= spacing)

@@ -4,6 +4,43 @@ use crate::{SectionLabel as S, TrackAnalysis};
 mod relative;
 pub use relative::{relative_recoveries, PeakEvidence, PeakScope, TrackPeaks};
 
+/// Primary cue locations and the end of non-silent bars, in source seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixCuePoints {
+    pub entry: f32,
+    pub exit: f32,
+    pub audible_end: f32,
+}
+
+/// Audible IN and the natural OUT after the main peak, in source seconds.
+/// Keep the visible cue suggestions and the planner on the same anchors.
+pub fn automatic_mix_points(t: &TrackAnalysis) -> Option<MixCuePoints> {
+    let mut audible = t
+        .bars
+        .iter()
+        .filter(|b| b.rms > 0.001 && b.section != S::Silence);
+    let first = audible.next()?;
+    let last = audible.next_back().unwrap_or(first);
+    let entry = first.start_sec;
+    // The natural exit follows the main drop, the moment the track builds
+    // towards, not a shorter preview drop before it.
+    let exit = main_peak(t, entry)
+        .filter(|&(start, end)| {
+            end - start >= 8. && end > entry + 16. && drop_suspension(t, end).is_none()
+        })
+        .or_else(|| {
+            peak_ranges(t).into_iter().find(|&(start, end)| {
+                end - start >= 8. && end > entry + 16. && drop_suspension(t, end).is_none()
+            })
+        })
+        .map_or(last.end_sec.min(t.duration_sec), |(_, end)| end);
+    Some(MixCuePoints {
+        entry,
+        exit,
+        audible_end: last.end_sec,
+    })
+}
+
 /// Merge adjacent peak variations before applying the minimum duration. A
 /// timbre or vocal change inside a drop does not finish its musical phrase.
 pub fn peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {

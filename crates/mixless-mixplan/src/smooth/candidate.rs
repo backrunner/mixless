@@ -62,6 +62,25 @@ fn choose_variant(
 #[path = "variant_tests.rs"]
 mod variant_tests;
 
+pub(super) struct Tempo {
+    outgoing_bpm: f32,
+    incoming_bpm: f32,
+    factor: f32,
+    pub(super) correction: f32,
+}
+
+pub(super) fn tempo(ctx: &PlanContext<'_>, out: f32, input: f32) -> Tempo {
+    let outgoing_bpm = Grid(ctx.outgoing).bpm((out - 0.01).max(0.)) * ctx.offset_a.rate;
+    let incoming_bpm = Grid(ctx.incoming).bpm(input) * ctx.offset_b.rate;
+    let factor = crate::grid::tempo_factor(outgoing_bpm / incoming_bpm);
+    Tempo {
+        outgoing_bpm,
+        incoming_bpm,
+        factor,
+        correction: outgoing_bpm * factor / incoming_bpm,
+    }
+}
+
 pub(super) fn direct(
     ctx: &PlanContext<'_>,
     options: &PlannerOptions,
@@ -87,10 +106,12 @@ pub(super) fn direct(
     let ga = Grid(a);
     let gb = Grid(b);
     crate::trace::candidate(ga.sec(out), gb.sec(input), length, mode as u8);
-    let outgoing_bpm = ga.bpm((out - 0.01).max(0.)) * ctx.offset_a.rate;
-    let incoming_bpm = gb.bpm(input) * ctx.offset_b.rate;
-    let ratio = outgoing_bpm / incoming_bpm;
-    let factor = crate::grid::tempo_factor(ratio);
+    let Tempo {
+        outgoing_bpm,
+        incoming_bpm,
+        factor,
+        correction,
+    } = tempo(ctx, out, input);
     let map = if factor == 1. {
         BarMap::OneToOne
     } else {
@@ -125,7 +146,6 @@ pub(super) fn direct(
     if options.strategy == Some(S::LoopOut) && !blend {
         return miss!();
     }
-    let correction = outgoing_bpm * factor / incoming_bpm;
     if blend && ((correction - 1.).abs() > 0.08 || ga.meter() != gb.meter()) {
         return miss!();
     }
