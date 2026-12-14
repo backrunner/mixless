@@ -40,7 +40,7 @@ def main():
     if args.cmd == 'score':
         observer = load(args.eval)
         pcm = load(args.pcm) if args.pcm else None
-        if pcm and pcm.get('version') == 3:
+        if pcm and pcm.get('version') in (3, 4):
             for name, path in [('plans', args.plans), ('analyses', args.analyses)]:
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 if digest != pcm.get(name + '_sha256') or digest not in observer.get('input_sha256', {}).values():
@@ -56,7 +56,13 @@ def main():
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
         result = dict(report['axes'])
         if report['quality']:
-            result['coverage'] = report['quality']['summary']['transition_quality']
+            summary = report['quality']['summary']
+            result['coverage'] = summary['transition_quality']
+            if 'content_fit' in summary:
+                result['content_coverage'] = summary['content_fit']
+                result['partial_content'] = summary['partial_content']
+            if 'seam' in summary:
+                result['seam'] = summary['seam']
         print(json.dumps(result, indent=2))
     elif args.cmd == 'summarize':
         report = corpus((p.stem, load(p)) for p in args.reports)

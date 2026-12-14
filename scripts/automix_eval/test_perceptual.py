@@ -99,6 +99,35 @@ class PerceptualBenchmarkTests(unittest.TestCase):
         self.assertTrue(any('realism_score' in r for r in cmp_res['regressions']))
         self.assertTrue(any('planner runtime' in r for r in cmp_res['regressions']))
 
+    def test_consistent_smooth_blends_are_not_penalized_and_fixed_queues_ignore_playlist_jumps(self):
+        # Consistent PhraseBlend set with erratic fixed-queue track energies and same artist
+        erratic_analyses = [{'bars': [{'rms': 0.05 if i % 2 else 0.50}]} for i in range(5)]
+        same_artist = [{'artist': 'Same DJ'} for _ in range(5)]
+        smooth_plans = [{'summary': {'strategy': 'PhraseBlend', 'length_bars': 16}, 'lanes': {}} for _ in range(4)]
+        trick_plans = [{'summary': {'strategy': 'Spinback', 'length_bars': 1}, 'lanes': {}} for _ in range(4)]
+
+        fixed_eval = _mock_eval(score=90.0, playouts=0, heard_4bar=4, transposed=0.02, deviating=0)
+        fixed_smooth = perceptual.evaluate_set_naturalness(
+            fixed_eval, smooth_plans, erratic_analyses, _mock_pcm(), metadata=same_artist,
+        )
+        self.assertEqual(fixed_smooth['axes']['live_dj_craft'], 100.0)
+
+        trick_eval = _mock_eval(score=90.0, playouts=0, heard_4bar=0, transposed=0.02, deviating=0)
+        for p in trick_eval['runs'][0]['pairs']:
+            p['handoff']['overlap']['seconds_lower'] = 0.5
+        fixed_tricks = perceptual.evaluate_set_naturalness(
+            trick_eval, trick_plans, erratic_analyses, _mock_pcm(),
+        )
+        self.assertLess(fixed_tricks['axes']['live_dj_craft'], fixed_smooth['axes']['live_dj_craft'] - 25.0)
+
+        # When AutoMix actively chose the order ('order': 'best'), erratic energy jumps and same-artist repeats DO cost points
+        best_eval = _mock_eval(score=90.0, playouts=0, heard_4bar=4, transposed=0.02, deviating=0)
+        best_eval['runs'][0]['order'] = 'best'
+        best_erratic = perceptual.evaluate_set_naturalness(
+            best_eval, smooth_plans, erratic_analyses, _mock_pcm(), metadata=same_artist,
+        )
+        self.assertLess(best_erratic['axes']['live_dj_craft'], 90.0)
+
 
 if __name__ == '__main__':
     unittest.main()

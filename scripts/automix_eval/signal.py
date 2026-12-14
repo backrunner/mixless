@@ -12,6 +12,16 @@ def power(db):
     return 0.0 if db <= -90 else 10 ** (db / 10)
 
 
+def stem_powers(frame, reference=1.):
+    """Map three measured sources to four mixer lanes, using instrument lows for bass."""
+    parts = [[0.0] * 3 for _ in range(4)]
+    for stem in range(3):
+        for band in range(3):
+            part = 3 if stem == 2 and band == 0 else stem
+            parts[part][band] = power(frame['band_db'][stem][band]) / reference
+    return parts
+
+
 class Curve:
     def __init__(self, value, default=0, logarithmic=False):
         nodes = value.get('nodes', []) if value else []
@@ -72,18 +82,10 @@ class Track:
                 covered = max(0, min(note['end_sec'], f['end_sec']) - max(note['start_sec'], f['start_sec']))
                 self.chroma[i][group][note['midi'] % 12] += note['confidence'] * covered
         totals = [sum(power(db) for band in f['band_db'] for db in band) for f in self.frames]
-        active = [v for v in totals if v > max(totals, default=0) * .001]
+        floor = max(totals, default=0) * .001
+        active = [v for v in totals if v > floor]
         self.reference = max(quantile(active, .75) or 0, 1e-12)
-        self.powers = []
-        for f in self.frames:
-            # The analysis groups bass with instruments; only the low band is
-            # available as an estimate of its contribution to the fourth lane.
-            p = [[0.0] * 3 for _ in range(4)]
-            for stem in range(3):
-                for band in range(3):
-                    part = 3 if stem == 2 and band == 0 else stem
-                    p[part][band] = power(f['band_db'][stem][band]) / self.reference
-            self.powers.append(p)
+        self.powers = [stem_powers(f, self.reference) for f in self.frames]
         self.onsets = [0.0]
         for f in self.frames:
             self.onsets.append(self.onsets[-1] + max(0, f['onset'][2]))
@@ -271,43 +273,48 @@ class Plan:
                 hi = mid
         return self.clock.at((lo + hi) / 2)
 
+    def playing(self, side, wall, u):
+        if wall < 0 or wall >= self.duration:
+            return side == (0 if wall < 0 else 1)
+        return u >= self.data.get('incoming_start_bar', 0) if side else wall < self.mix_end
+
+    def control_gains(self, side, wall, u):
+        """Dry power gains on the plan clock, including muted pre-roll and solo context."""
+        if not self.playing(side, wall, u):
+            return [[0.] * 3 for _ in range(4)]
+        if wall < 0 or wall >= self.duration:
+            return [[1.] * 3 for _ in range(4)]
+        c = self.curves[side]
+        x = max(0, min(1, (self.xfader.at(u) + 1) / 2))
+        level = (x if side else 1 - x) * power(c['gain'].at(u))
+        lp, hp = max(1, c['lp'].at(u)), max(1, c['hp'].at(u))
+        bands = [level * power(c['eq'][band].at(u)) /
+                 ((1 + (hz / lp) ** 4) * (1 + (hp / hz) ** 4))
+                 for band, hz in enumerate((70, 600, 5000))]
+        gains = []
+        for lane in c['stems']:
+            stem = max(0, min(1, lane.at(u))) ** 2
+            gains.append([gain * stem for gain in bands])
+        return gains
+
     def at(self, wall):
         u = self.inverse.at(wall)
-        x = max(0, min(1, (self.xfader.at(u) + 1) / 2))
         result = []
         for side, track in enumerate((self.a, self.b)):
             c = self.curves[side]
             sec = self.source_at(side, u)
-            playing = not side or u >= self.data.get('incoming_start_bar', 0)
+            playing = self.playing(side, wall, u)
             if side == 0 and wall >= self.mix_end:
-                playing = False
                 sec = self.data['t_out_a'] + self.advance_source(side, self.mix_bar, u)
-            fader_power = (x if side else 1 - x) if playing else 0
             # Context makes cuts measurable, and prevents silent preparation
             # from reading a stationary incoming source as audible material.
             if wall < 0:
-                playing = side == 0
                 sec = (self.data['t_in_a'] + wall * c['rate'].at(0)) if playing else sec
             elif wall >= self.duration:
-                playing = side == 1
                 end = self.data['t_end_b'] if side else self.data['t_out_a']
                 sec = end + (wall - self.duration) * c['rate'].at(u)
             raw = track.at(sec)
-            level = fader_power * power(c['gain'].at(u))
-            lp, hp = max(1, c['lp'].at(u)), max(1, c['hp'].at(u))
-            band_gains = [level * power(c['eq'][band].at(u)) /
-                          ((1 + (hz / lp) ** 4) * (1 + (hp / hz) ** 4))
-                          for band, hz in enumerate((70, 600, 5000))]
-            gains = []
-            for part in range(4):
-                bands = []
-                stem = max(0, min(1, c['stems'][part].at(u))) ** 2
-                for gain in band_gains:
-                    g = gain * stem
-                    if wall < 0 or wall >= self.duration:
-                        g = 1.0 if playing else 0.0
-                    bands.append(g)
-                gains.append(bands)
+            gains = self.control_gains(side, wall, u)
             heard = [[p * g for p, g in zip(r, gs)] for r, gs in zip(raw['power'], gains)] if raw else None
             rate, pitch = c['rate'].at(u), c['pitch'].at(u)
             if side and self.data.get('incoming_varispeed'):

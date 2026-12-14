@@ -15,9 +15,9 @@ so improvements in one axis can never conceal a regression in another.
 """
 from collections import Counter
 import math
-from . import quality
+from . import quality, seam
 
-VERSION = 3
+VERSION = 5
 
 
 def _clamp01(value):
@@ -160,7 +160,7 @@ def evaluate_pcm_transition(pcm):
 
 
 def evaluate_live_craft(eval_run, plans, analyses, metadata=None):
-    """Evaluate Live-DJ expressiveness, anti-playout naturalness and set flow."""
+    """Evaluate smooth Live-DJ mixing craft without penalizing consistent smooth blends."""
     n = len(plans)
     if n == 0:
         return {'live_dj_craft': None, 'details': {}}
@@ -169,7 +169,9 @@ def evaluate_live_craft(eval_run, plans, analyses, metadata=None):
     overlap = realism.get('overlap') or {}
     pairs = eval_run.get('pairs') or []
 
-    # 1. Meaningful mixing vs tail play-outs / dry cuts
+    # 1. Smooth, purposeful mixing vs tail play-outs / abrupt cuts.
+    # Consistent smooth beat/stem blends are never penalized; zero-overlap accent
+    # tricks (spinback/scratch cuts) do not earn smooth-blend credit on their own.
     playouts = overlap.get('played_out_pairs', overlap.get('played_out', 0))
     playout_rate = playouts / n
     heard_4bar = overlap.get('heard_blend_pairs', overlap.get('at_least_four_heard_bars', 0))
@@ -183,42 +185,40 @@ def evaluate_live_craft(eval_run, plans, analyses, metadata=None):
         pair = pairs[i] if i < len(pairs) else {}
         handoff = pair.get('handoff') or {}
         heard_sec = (handoff.get('overlap') or {}).get('seconds_lower') or 0.0
-        if heard_sec >= 5.0 or (length >= 4 and fam != 'dry_cut') or fam in ('accent_cut', 'fx_bridge', 'loop_mix', 'vocal_ride'):
+        if (heard_sec >= 4.0
+                or (length >= 4 and fam not in ('dry_cut', 'accent_cut'))
+                or (fam in ('fx_bridge', 'loop_mix', 'vocal_ride') and (heard_sec >= 2.0 or length >= 2))):
             purposeful += 1
     purposeful_rate = purposeful / n
     heard_4bar_rate = heard_4bar / n
 
-    # 2. Technique diversity (normalized entropy + anti-repetition)
+    # 2. Technique descriptors (retained as telemetry; never used to force trick variety)
     counts = Counter(families)
     if len(counts) > 1:
         entropy = -sum((c / n) * math.log2(c / n) for c in counts.values())
-        norm_entropy = entropy / math.log2(min(len(counts), 5)) if len(counts) >= 2 else 0.0
-        # Reward using at least 2-3 distinct non-dry families across a multi-track set
-        diversity_s = _clamp01(entropy / math.log2(3.0))
     else:
         entropy = 0.0
-        norm_entropy = 0.0
-        diversity_s = 0.15 if families[0] != 'dry_cut' else 0.0
     repeats = sum(1 for a, b in zip(families, families[1:]) if a == b)
     repeat_rate = repeats / max(1, n - 1)
-    anti_repeat_s = _score_below(repeat_rate, 0.35, 1.0)
 
-    # 3. Transposition restraint (real DJs transpose ~2.5% of tracks)
+    # 3. Transposition restraint (discounting native key clashes demanded by the queue)
     dj_ref = realism.get('dj_reference') or {}
     tr_block = dj_ref.get('transposed')
     if isinstance(tr_block, dict):
         transposed = tr_block.get('share') or 0.0
     else:
         transposed = dj_ref.get('transposed_share') or 0.0
-    transposition_s = _score_below(transposed, 0.08, 0.45)
+    clash_pairs = ((realism.get('queue') or {}).get('native_key_clash_pairs') or 0)
+    clash_allowance = 0.5 * (clash_pairs / max(1, n + 1))
+    transposition_s = _score_below(max(0.0, transposed - clash_allowance), 0.08, 0.45)
 
-    # 4. Set-level energy flow & artist separation
+    # 4. Set-level energy flow & artist separation (scored only when AutoMix chose the order)
+    reordered = str(eval_run.get('order') or '').strip().lower() == 'best'
     energies = [_track_energy_proxy(t) for t in analyses]
     if len(energies) >= 3:
         jumps = [abs(b - a) for a, b in zip(energies, energies[1:])]
         mean_jump = sum(jumps) / len(jumps)
         max_jump = max(jumps)
-        # Prefer gentle flow without erratic > 6 dB cliff swings
         flow_s = 0.6 * _score_below(mean_jump, 1.8, 5.5) + 0.4 * _score_below(max_jump, 4.0, 10.0)
     else:
         mean_jump, max_jump, flow_s = 0.0, 0.0, 1.0
@@ -237,14 +237,14 @@ def evaluate_live_craft(eval_run, plans, analyses, metadata=None):
     blend_s = 0.55 * _score_above(purposeful_rate, 0.3, 0.95) + 0.45 * _score_above(heard_4bar_rate, 0.25, 0.80)
 
     parts = [
-        (0.28, anti_playout_s),
-        (0.24, blend_s),
-        (0.18, 0.65 * diversity_s + 0.35 * anti_repeat_s),
-        (0.16, transposition_s),
-        (0.14, flow_s),
+        (0.42, anti_playout_s),
+        (0.38, blend_s),
+        (0.20, transposition_s),
     ]
-    if artist_sep_s is not None:
-        parts.append((0.08, artist_sep_s))
+    if reordered:
+        parts.append((0.14, flow_s))
+        if artist_sep_s is not None:
+            parts.append((0.08, artist_sep_s))
     wsum = sum(w for w, _ in parts)
     craft_score = 100.0 * sum(w * s for w, s in parts) / wsum
 
@@ -252,6 +252,7 @@ def evaluate_live_craft(eval_run, plans, analyses, metadata=None):
         'live_dj_craft': round(craft_score, 2),
         'details': {
             'transitions': n,
+            'order_evaluated': reordered,
             'playouts': playouts,
             'playout_rate': round(playout_rate, 4),
             'heard_4bar_rate': round(heard_4bar_rate, 4),
@@ -320,11 +321,14 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
     composite = (round(sum(w * s for w, s in weighted), 2)
                  if all(s is not None for _, s in weighted) else None)
 
+    version = {3: 3, 4: VERSION}.get((pcm_report or {}).get('version'), 4)
     return {
-        'version': VERSION,
+        'version': version,
         'quality': measured,
         'axes': {
             **{key: measured['summary'][key]['mean'] if measured else None for key in quality.AXES},
+            **{key: measured['summary'][key]['mean'] for key in quality.CONTENT_AXES
+               if measured and key in measured['summary']},
             'audio_smoothness': round(audio_smoothness, 2) if audio_smoothness is not None else None,
             'beat_precision_and_punch': round(beat_precision, 2) if beat_precision is not None else None,
             'musical_integrity_v3': round(integrity_score, 2) if integrity_score is not None else None,
@@ -349,7 +353,7 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
     }
 
 
-def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_tolerance=2.5, perf_ratio_limit=1.20, baseline_sec=None, candidate_sec=None):
+def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_tolerance=2.0, pair_tolerance=5.5, perf_ratio_limit=1.20, baseline_sec=None, candidate_sec=None):
     """Verify non-regression on legacy benchmarks, planner speed, and perceptual axes."""
     regressions = []
     improvements = []
@@ -361,7 +365,8 @@ def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_toleranc
     if versions(baseline) != versions(candidate):
         raise ValueError('Re-evaluate both reports with the same observer and PCM versions')
     if baseline.get('quality') or candidate.get('quality'):
-        regressions.extend(quality.compare(baseline.get('quality'), candidate.get('quality'), axis_tolerance))
+        regressions.extend(quality.compare(baseline.get('quality'), candidate.get('quality'),
+                                           axis_tolerance, pair_tolerance=pair_tolerance))
 
     b_real = baseline['legacy_benchmark'].get('realism_score')
     c_real = candidate['legacy_benchmark'].get('realism_score')
@@ -377,7 +382,7 @@ def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_toleranc
     if c_dev > b_dev + 1:
         regressions.append(f'default deviating transitions grew {b_dev} -> {c_dev}')
 
-    for axis in (*quality.AXES, 'audio_smoothness', 'beat_precision_and_punch',
+    for axis in (*quality.AXES, *quality.CONTENT_AXES, 'audio_smoothness', 'beat_precision_and_punch',
                  'musical_integrity_v3', 'live_dj_craft', 'composite_naturalness'):
         bv = baseline['axes'].get(axis)
         cv = candidate['axes'].get(axis)
@@ -398,9 +403,12 @@ def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_toleranc
             improvements.append(f'planner runtime faster {baseline_sec:.2f}s -> {candidate_sec:.2f}s ({ratio:.2f}x)')
 
     complete = all(r.get('quality') and r['quality']['transitions']
-                   and not r['quality']['summary']['missing'] for r in (baseline, candidate))
+                   and not r['quality']['summary']['missing']
+                   and not r['quality']['summary'].get('partial_content') for r in (baseline, candidate))
     return {
         'passed_non_regression': not regressions and complete,
+        **({'seam_changes': seam.compare(baseline['quality'], candidate['quality'])}
+           if baseline.get('quality') and 'seam' in baseline['quality']['summary'] else {}),
         'incomplete_evidence': not complete,
         'regressions': regressions,
         'improvements': improvements,

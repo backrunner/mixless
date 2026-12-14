@@ -2,6 +2,8 @@
 import math
 from statistics import mean
 
+from .originals import References, check_frame, _distance, _band_losses
+
 # The v3 profile contains complete 400 ms windows on a 50 ms grid.
 STEP = .05
 HALF = 4
@@ -17,25 +19,16 @@ def percentile(values, q):
     return xs[i] + (xs[math.ceil(at)] - xs[i]) * (at - i)
 
 
-def _distance(a, b):
-    # Hellinger distance on energy shares. The square root gives quieter
-    # audible bands a voice without treating a nearly empty band as full scale.
-    return math.sqrt(.5 * sum((math.sqrt(x) - math.sqrt(y)) ** 2 for x, y in zip(a, b)))
-
-
 def _amplitude_loss(lu):
-    return 1 - 10 ** (-max(0., lu) / 20)
+    # Ignore sub-JND micro-ripples (<= 0.5 LU) and ease in with a C1 quadratic
+    # knee before full perceptual loss across audible steps and holes.
+    u = max(0., lu - .5)
+    if not u:
+        return 0.
+    return 1 - 10 ** (-(u * u / (u + 1.)) / 18)
 
 
-def _band_losses(shape, clipped):
-    # Relative amplitude catches simultaneous loss of presence and treble
-    # under a loud bass line. A soft floor 30 dB below total power keeps near
-    # empty bins from dominating. One missing band alone has limited weight.
-    return [1 - math.sqrt((min(x, y) + .001) / (max(x, y) + .001))
-            for x, y in zip(shape, clipped)]
-
-
-def _summary(rows, threshold):
+def _summary(rows, threshold, focus=None):
     """Balance whole-window loss with the worst continuous second and peak."""
     values = [x for _, x in rows if x is not None]
     result = {'windows': len(rows), 'measured': len(values), 'score': None}
@@ -53,23 +46,30 @@ def _summary(rows, threshold):
                   mean_loss=round(mean(values), 4),
                   anomaly_seconds=round(STEP * sum(x >= threshold for x in values), 3))
     if runs and len(values) * 2 >= len(rows):
-        loss = .3 * mean(values) + .5 * max(runs) + .2 * peak
+        average = mean(values)
+        if focus is not None:
+            # Muted playback cannot dilute the audible exchange. Keep the
+            # whole-window average as a floor, plus the worst second and peak.
+            core = [x for t, x in rows if focus[0] - .2 <= t < focus[1] + .2 and x is not None]
+            if core:
+                result['heard_mean_loss'] = round(mean(core), 4)
+                average = max(average, mean(core))
+        loss = .3 * average + .5 * max(runs) + .2 * peak
         result['worst_window_loss'] = round(max(runs), 4)
         result['score'] = round(100 * (1 - min(1., loss)), 2)
     return result
 
 
-def measure(profile, duration):
+def measure(profile, duration, *, source_aware=False, timing=None, gains=None):
     """Use two local references. A cut still has a seam and a 400 ms footprint."""
     frames = profile['frames']
     if not math.isfinite(duration) or duration < 0 or not math.isfinite(profile['first_center_sec']):
         raise ValueError('Invalid PCM timing')
     times = [profile['first_center_sec'] + i * STEP for i in range(len(frames))]
-    for level, bands in frames:
-        if not math.isfinite(level) or (bands is not None and (
-                len(bands) != 7 or not all(math.isfinite(x) and x >= 0 for x in bands)
-                or abs(sum(bands) - 1) > .0001)):
-            raise ValueError('Invalid 400 ms PCM profile')
+    for frame in frames:
+        check_frame(frame)
+    originals = References(profile, times, duration, timing, gains=gains) if source_aware else None
+    focus = originals.focus if originals else None
     # Adjacent 400 ms windows centred 200 ms either side of a test point.
     # No reference window can straddle a boundary.
     edges = []
@@ -111,12 +111,17 @@ def measure(profile, duration):
         level, shape = frames[i]
         a, x = frames[i - HALF]
         b, y = frames[i + HALF]
-        dips += level <= low - 3
-        surges += level >= high + 3
         silent += level <= -70
         # A planned rest should not look like two extra discontinuities.
         jump = abs(a - b) - step if min(a, b) > -70 else 0.
         depth = max(low - level, level - high)
+        supported = (originals.residual(frames, i, HALF)
+                     if originals else None)
+        if supported:
+            depth = min(depth, supported.depth)
+            jump = min(jump, supported.jump)
+        dips += depth >= 3 and level < low
+        surges += depth >= 3 and level > high
         level_rows.append((t, 1. if level <= -70 else _amplitude_loss(max(depth, jump))))
         loss = None
         if shape is not None:
@@ -127,6 +132,10 @@ def measure(profile, duration):
             losses = _band_losses(shape, clipped)
             relative = math.sqrt(sum(x * x for x in losses) / len(losses))
             motion = _distance(x, y) - change if x is not None and y is not None else 0.
+            if supported:
+                imbalance = min(imbalance, supported.colour)
+                relative = min(relative, supported.colour)
+                motion = min(motion, supported.motion)
             loss = max(imbalance, motion, relative)
             if loss > peak_colour:
                 peak_colour = loss
@@ -142,15 +151,25 @@ def measure(profile, duration):
                          'share_delta_pp': round(100 * (new[band] - old[band]), 3)}
         colour_rows.append((t, loss))
 
-    colour = _summary(colour_rows, .25)
+    colour = _summary(colour_rows, .25, focus)
     colour['largest_contributor'] = cause
-    level = _summary(level_rows, _amplitude_loss(3))
+    level = _summary(level_rows, _amplitude_loss(3), focus)
     level.update(dip_seconds=round(dips * STEP, 3), surge_seconds=round(surges * STEP, 3),
                  silent_seconds=round(silent * STEP, 3))
     score = None
     if level['score'] is not None and colour['score'] is not None:
         score = round((level['score'] + colour['score']) / 2, 2)
-    return {'status': 'observed' if score is not None else 'insufficient_transition',
-            'score': score, 'spectral_naturalness': colour, 'level_continuity': level,
-            'reference': {'level_range_lufs': [round(low, 3), round(high, 3)],
-                          'step_lu': round(step, 3), 'shape_change': round(change, 4)}}
+    result = {
+        'status': 'observed' if score is not None else 'insufficient_transition',
+        'score': score, 'spectral_naturalness': colour, 'level_continuity': level,
+        'reference': {'level_range_lufs': [round(low, 3), round(high, 3)],
+                      'step_lu': round(step, 3), 'shape_change': round(change, 4)},
+    }
+
+    if originals:
+        result['attribution'] = {
+            'heard_window_sec': [round(t, 4) for t in focus] if focus else None,
+            'source_trim_db': [round(t, 3) if t is not None else None for t in originals.trim],
+            'supported_windows': originals.support, 'total_windows': len(level_rows),
+        }
+    return result

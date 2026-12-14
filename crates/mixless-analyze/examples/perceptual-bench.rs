@@ -7,10 +7,14 @@
 //! roughness and limiter activity.
 //!
 //! Usage:
-//!   perceptual-bench WAV AUDIT.json ROUTING.jsonl ANALYSES.json PLANS.json OUTPUT.json [--clips-dir DIR]
+//!   perceptual-bench WAV AUDIT.json ROUTING.jsonl ANALYSES.json PLANS.json OUTPUT.json [--sources PATHS.json] [--clips-dir DIR]
 
 #[path = "perceptual/continuity.rs"]
 mod continuity;
+#[path = "perceptual/dsp.rs"]
+mod dsp;
+#[path = "perceptual/originals.rs"]
+mod originals;
 #[path = "perceptual/profile.rs"]
 mod profile;
 
@@ -41,11 +45,30 @@ struct AuditTransition {
 }
 
 struct RoutingRow {
+    position: Option<originals::Position>,
     frame: u64,
+    xfader: f32,
+    playing: [bool; 2],
+    faders: [f32; 2],
+    gain_db: [f32; 2],
     stems: [[f32; 4]; 2],
     eq: [[f32; 3]; 2],
     limiter_gr_db: f32,
     compressor_gr_db: f32,
+}
+
+impl RoutingRow {
+    fn deck_audible_gain(&self, d: usize) -> f32 {
+        if !self.playing[d] {
+            return 0.0;
+        }
+        let xf = if d == 0 {
+            ((1.0 - self.xfader) * 0.5).clamp(0.0, 1.0).sqrt()
+        } else {
+            ((1.0 + self.xfader) * 0.5).clamp(0.0, 1.0).sqrt()
+        };
+        xf * self.faders[d].clamp(0.0, 1.0) * 10.0f32.powf(self.gain_db[d] / 20.0)
+    }
 }
 
 fn parse_audit(v: &Value) -> Result<AuditFile, Box<dyn Error>> {
@@ -92,8 +115,31 @@ fn parse_routing(v: &Value) -> RoutingRow {
             }
         }
     }
+    let mut playing = [true; 2];
+    if let Some(arr) = v["playing"].as_array() {
+        for (d, val) in arr.iter().take(2).enumerate() {
+            playing[d] = val.as_bool().unwrap_or(true);
+        }
+    }
+    let mut faders = [1.0f32; 2];
+    if let Some(arr) = v["faders"].as_array() {
+        for (d, val) in arr.iter().take(2).enumerate() {
+            faders[d] = val.as_f64().unwrap_or(1.0) as f32;
+        }
+    }
+    let mut gain_db = [0.0f32; 2];
+    if let Some(arr) = v["gain"].as_array() {
+        for (d, val) in arr.iter().take(2).enumerate() {
+            gain_db[d] = val.as_f64().unwrap_or(0.0) as f32;
+        }
+    }
     RoutingRow {
+        position: originals::Position::parse(v),
         frame: v["frame"].as_u64().unwrap_or(0),
+        xfader: v["xfader"].as_f64().unwrap_or(0.0) as f32,
+        playing,
+        faders,
+        gain_db,
         stems,
         eq,
         limiter_gr_db: v["master"]["limiter"]["reduction_db"]
@@ -163,6 +209,21 @@ impl Biquad {
             (1.0 - cos) * 0.5 / a0,
             (1.0 - cos) / a0,
             (1.0 - cos) * 0.5 / a0,
+            -2.0 * cos / a0,
+            (1.0 - alpha) / a0,
+        )
+    }
+
+    /// 2nd-order Butterworth high-pass for transient band isolation.
+    fn highpass(sr: f64, cutoff: f64) -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * cutoff / sr;
+        let alpha = w0.sin() / std::f64::consts::SQRT_2;
+        let cos = w0.cos();
+        let a0 = 1.0 + alpha;
+        Self::new(
+            (1.0 + cos) * 0.5 / a0,
+            -(1.0 + cos) / a0,
+            (1.0 + cos) * 0.5 / a0,
             -2.0 * cos / a0,
             (1.0 - alpha) / a0,
         )
@@ -350,240 +411,6 @@ fn power_db(p: f64) -> f64 {
     }
 }
 
-/// Measure PCM beat-transient alignment (anti-flam), attack sharpness (FWHM)
-/// and beat crest factor (punch) directly on rendered 48 kHz audio.
-struct TransientStats {
-    beat_count: usize,
-    flam_sidelobe_ratio: f64,
-    transient_width_ms: f64,
-    crest_db: f64,
-}
-
-fn measure_transients(samples: &[f32], sr: u32, start_sec: f64, end_sec: f64) -> TransientStats {
-    let hop = 128usize; // 2.667 ms at 48 kHz
-    let total = samples.len() / 2;
-    let s = ((start_sec * sr as f64).round() as usize).min(total);
-    let e = ((end_sec * sr as f64).round() as usize).min(total);
-    if e <= s + hop * 20 {
-        return TransientStats {
-            beat_count: 0,
-            flam_sidelobe_ratio: 0.0,
-            transient_width_ms: 0.0,
-            crest_db: 0.0,
-        };
-    }
-    let mut lp = Biquad::lowpass(sr as f64, 180.0);
-    let n_hops = (e - s) / hop;
-    let mut low_env = Vec::with_capacity(n_hops);
-    let mut full_peak = Vec::with_capacity(n_hops);
-    let mut full_rms2 = Vec::with_capacity(n_hops);
-    for h in 0..n_hops {
-        let base = s + h * hop;
-        let mut le = 0.0f64;
-        let mut fp = 0.0f64;
-        let mut fr = 0.0f64;
-        for f in 0..hop {
-            let idx = (base + f) * 2;
-            let mono = 0.5 * (samples[idx] as f64 + samples[idx + 1] as f64);
-            let low = lp.process(mono);
-            le += low * low;
-            fp = fp
-                .max(samples[idx].abs() as f64)
-                .max(samples[idx + 1].abs() as f64);
-            fr += mono * mono;
-        }
-        low_env.push((le / hop as f64).sqrt());
-        full_peak.push(fp);
-        full_rms2.push(fr / hop as f64);
-    }
-    // Positive half-wave flux of low-band amplitude envelope.
-    let mut flux = vec![0.0f64; n_hops];
-    for i in 1..n_hops {
-        flux[i] = (low_env[i] - low_env[i - 1]).max(0.0);
-    }
-    // Find prominent beat attack peaks (refractory >= 200 ms = 75 hops).
-    let hop_ms = hop as f64 * 1000.0 / sr as f64; // 2.667 ms
-    let refractory = (200.0 / hop_ms).round() as usize;
-    let side_lo = (12.0 / hop_ms).round() as usize; // ~4 hops (10.7 ms)
-    let side_hi = (45.0 / hop_ms).round() as usize; // ~17 hops (45.3 ms)
-    let local_win = (400.0 / hop_ms).round() as usize;
-
-    let mut median_flux = flux
-        .iter()
-        .copied()
-        .filter(|&v| v > 1e-6)
-        .collect::<Vec<_>>();
-    let thresh = if median_flux.is_empty() {
-        1e9
-    } else {
-        median_flux.sort_by(f64::total_cmp);
-        let med = median_flux[median_flux.len() / 2];
-        let p90 = median_flux[(median_flux.len() - 1) * 9 / 10];
-        (med * 3.0).max(p90 * 0.45)
-    };
-
-    let mut flams = Vec::new();
-    let mut widths = Vec::new();
-    let mut crests = Vec::new();
-    let mut last_peak = 0usize;
-    for i in side_hi..n_hops.saturating_sub(side_hi) {
-        if flux[i] < thresh {
-            continue;
-        }
-        if flux[i] < flux[i - 1] || flux[i] <= flux[i + 1] {
-            continue;
-        }
-        if !flams.is_empty() && i < last_peak + refractory {
-            continue;
-        }
-        // Confirm local maximum inside ±25 ms before declaring primary beat peak.
-        let win_check = (25.0 / hop_ms).round() as usize;
-        let max_near = flux[i.saturating_sub(win_check)..=(i + win_check).min(n_hops - 1)]
-            .iter()
-            .copied()
-            .fold(0.0f64, f64::max);
-        if flux[i] + 1e-12 < max_near {
-            continue;
-        }
-        last_peak = i;
-        // Measure secondary sidelobe peak in [12 ms, 45 ms] on either side (catches flamming!).
-        let mut sidelobe = 0.0f64;
-        for d in side_lo..=side_hi {
-            if i >= d {
-                let j = i - d;
-                if flux[j] >= flux[j.saturating_sub(1)] && flux[j] >= flux[(j + 1).min(n_hops - 1)]
-                {
-                    sidelobe = sidelobe.max(flux[j]);
-                }
-            }
-            let j = i + d;
-            if j + 1 < n_hops && flux[j] >= flux[j - 1] && flux[j] >= flux[j + 1] {
-                sidelobe = sidelobe.max(flux[j]);
-            }
-        }
-        flams.push((sidelobe / flux[i].max(1e-9)).clamp(0.0, 1.0));
-
-        // Measure FWHM of the flux impulse (catches STFT smearing or close micro-drift).
-        let half = flux[i] * 0.5;
-        let mut left = i;
-        while left > 0 && flux[left] >= half && i - left < side_hi {
-            left -= 1;
-        }
-        let mut right = i;
-        while right + 1 < n_hops && flux[right] >= half && right - i < side_hi {
-            right += 1;
-        }
-        widths.push((right - left) as f64 * hop_ms);
-
-        // Beat crest factor: 15 ms local peak vs 400 ms local RMS.
-        let pk_lo = i.saturating_sub(2);
-        let pk_hi = (i + 4).min(n_hops);
-        let pk = full_peak[pk_lo..pk_hi]
-            .iter()
-            .copied()
-            .fold(0.0f64, f64::max);
-        let rms_lo = i.saturating_sub(local_win / 2);
-        let rms_hi = (i + local_win / 2).min(n_hops);
-        let rms = (full_rms2[rms_lo..rms_hi].iter().sum::<f64>() / (rms_hi - rms_lo).max(1) as f64)
-            .sqrt()
-            .max(1e-9);
-        if pk > 1e-6 {
-            crests.push(20.0 * (pk / rms).log10());
-        }
-    }
-
-    let mean = |v: &[f64]| {
-        if v.is_empty() {
-            0.0
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64
-        }
-    };
-    TransientStats {
-        beat_count: flams.len(),
-        flam_sidelobe_ratio: mean(&flams),
-        transient_width_ms: mean(&widths),
-        crest_db: mean(&crests),
-    }
-}
-
-/// Measure acoustic timing lag between sharp bass/stem control handoffs and
-/// actual low-band energy inflection in the rendered WAV.
-fn measure_control_audio_lag_ms(
-    routing: &[RoutingRow],
-    spec: &SpectrumTrack,
-    spec_origin_sec: f64,
-    sr: u32,
-    launch: f64,
-    overlap_end: f64,
-) -> Option<f64> {
-    if overlap_end - launch < 2.0 || spec.bands_pow.len() < 40 {
-        return None;
-    }
-    let rows: Vec<&RoutingRow> = routing
-        .iter()
-        .filter(|r| {
-            let t = r.frame as f64 / sr as f64;
-            t >= launch && t <= overlap_end
-        })
-        .collect();
-    if rows.len() < 8 {
-        return None;
-    }
-    // Find largest single-deck bass stem or low-EQ transition inside overlap.
-    let mut best_t = None;
-    let mut best_mag = 0.0f64;
-    for w in rows.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let dt = (b.frame - a.frame) as f64 / sr as f64;
-        if dt <= 0.0 {
-            continue;
-        }
-        for d in 0..2 {
-            let stem_diff = (b.stems[d][3] - a.stems[d][3]).abs() as f64;
-            let eq_diff = ((b.eq[d][0] - a.eq[d][0]).abs() / 24.0) as f64;
-            let mag = stem_diff.max(eq_diff);
-            if mag > best_mag && mag >= 0.12 {
-                best_mag = mag;
-                best_t = Some(0.5 * (a.frame + b.frame) as f64 / sr as f64);
-            }
-        }
-    }
-    let control_t = best_t?;
-    // Locate nearest acoustic low-band (Sub+Bass) spectral flux peak in [-150ms, +300ms].
-    let center_idx = ((control_t - spec_origin_sec) / spec.hop_sec).round() as isize;
-    let lo_off = (-0.15 / spec.hop_sec).round() as isize;
-    let hi_off = (0.30 / spec.hop_sec).round() as isize;
-    let mut best_diff = 0.0f64;
-    let mut best_off = 0isize;
-    for off in lo_off..=hi_off {
-        let idx = center_idx + off;
-        if idx < 4 || (idx as usize) + 4 >= spec.bands_pow.len() {
-            continue;
-        }
-        let i = idx as usize;
-        let before: f64 = spec.bands_pow[i - 4..i]
-            .iter()
-            .map(|b| b[0] + b[1])
-            .sum::<f64>()
-            / 4.0;
-        let after: f64 = spec.bands_pow[i..i + 4]
-            .iter()
-            .map(|b| b[0] + b[1])
-            .sum::<f64>()
-            / 4.0;
-        let diff = (power_db(after) - power_db(before)).abs();
-        if diff > best_diff {
-            best_diff = diff;
-            best_off = off;
-        }
-    }
-    if best_diff < 1.5 {
-        return None;
-    }
-    Some(best_off as f64 * spec.hop_sec * 1000.0)
-}
-
 fn export_clip(
     samples: &[f32],
     sr: u32,
@@ -622,7 +449,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 6 {
         return Err(
-            "Usage: perceptual-bench WAV AUDIT.json ROUTING.jsonl ANALYSES.json PLANS.json OUTPUT.json [--clips-dir DIR]"
+            "Usage: perceptual-bench WAV AUDIT.json ROUTING.jsonl ANALYSES.json PLANS.json OUTPUT.json [--sources PATHS.json] [--clips-dir DIR]"
                 .into(),
         );
     }
@@ -640,16 +467,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let analysis_bytes = std::fs::read(&args[3])?;
     let analyses_sha256 = sha256(&analysis_bytes);
-    let _: Vec<TrackAnalysis> = serde_json::from_slice(&analysis_bytes)?;
+    let analyses: Vec<TrackAnalysis> = serde_json::from_slice(&analysis_bytes)?;
     drop(analysis_bytes);
     let plan_bytes = std::fs::read(&args[4])?;
     let plans_sha256 = sha256(&plan_bytes);
     let plans: Vec<MixPlan> = serde_json::from_slice(&plan_bytes)?;
     let out_path = Path::new(&args[5]);
-    let clips_dir = args
-        .windows(2)
-        .find(|w| w[0] == "--clips-dir")
-        .map(|w| Path::new(&w[1]).to_path_buf());
+    let mut sources = None;
+    let mut clips_dir = None;
+    for flag in args[6..].chunks(2) {
+        match flag {
+            [key, path] if key == "--sources" && sources.is_none() => {
+                sources = Some(Path::new(path))
+            }
+            [key, path] if key == "--clips-dir" && clips_dir.is_none() => {
+                clips_dir = Some(Path::new(path))
+            }
+            _ => return Err("Unknown, duplicated or incomplete measurement option".into()),
+        }
+    }
     if let Some(dir) = &clips_dir {
         std::fs::create_dir_all(dir)?;
     }
@@ -731,9 +567,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let pre_m = momentary_slice(pre_lo, pre_hi);
         let post_m = momentary_slice(post_lo, post_hi);
-        let mix_m = momentary_slice(mix_lo, mix_hi);
-        let pre_med = percentile(pre_m.clone(), 0.5);
-        let post_med = percentile(post_m.clone(), 0.5);
+        let pre_med = percentile(pre_m, 0.5);
+        let post_med = percentile(post_m, 0.5);
         let pre_step_p95 = percentile(step_slice(pre_lo, pre_hi), 0.95);
         let post_step_p95 = percentile(step_slice(post_lo, post_hi), 0.95);
         let natural_step = pre_step_p95.max(post_step_p95);
@@ -741,18 +576,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let max_momentary_step_lu = mix_steps.iter().copied().fold(0.0f64, f64::max);
         let excess_step_lu = (max_momentary_step_lu - natural_step).max(0.0);
 
-        let mix_min = mix_m.iter().copied().fold(f64::INFINITY, f64::min);
-        let mix_max = mix_m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let loudness_dip_lu = if mix_min.is_finite() && pre_med > -70.0 && post_med > -70.0 {
-            (pre_med.min(post_med) - mix_min).max(0.0)
-        } else {
-            0.0
-        };
-        let loudness_surge_lu = if mix_max.is_finite() && pre_med > -70.0 && post_med > -70.0 {
-            (mix_max - pre_med.max(post_med)).max(0.0)
-        } else {
-            0.0
-        };
+        let (loudness_dip_lu, loudness_surge_lu) =
+            dsp::measure_loudness_excursions_lu(&k_power, hop_at, launch, overlap_end, total_sec);
 
         // 3s short-term LUFS range across transition ±2s.
         let st_lo = hop_at((launch - 2.0).max(0.0));
@@ -807,8 +632,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let pre_b = band_roll_db(win_start_sec, (launch - 0.2).max(win_start_sec), mask);
             let post_b = band_roll_db((overlap_end + 0.2).min(win_end_sec), win_end_sec, mask);
             let mix_b = band_roll_db(launch, overlap_end.max(launch + 0.4), mask);
-            let ref_hi = percentile(pre_b, 0.85).max(percentile(post_b, 0.85));
-            let mix_hi = percentile(mix_b, 0.95);
+            let ref_hi = percentile(pre_b, 0.90).max(percentile(post_b, 0.90));
+            let mix_hi = percentile(mix_b, 0.90);
             if ref_hi > -100.0 && mix_hi > -100.0 {
                 (mix_hi - ref_hi).max(0.0)
             } else {
@@ -817,75 +642,65 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let low_doubling_db = excess_band_db(&[0, 1]);
         let mud_buildup_db = excess_band_db(&[2]);
-        let vocal_masking_db = excess_band_db(&[4]);
-
-        // Spectral seam discontinuity at launch & overlap_end vs solo baseline.
-        let seam_jump = |at_sec: f64| -> f64 {
-            let half = (0.2 / spectrum.hop_sec).round().max(1.0) as usize;
-            let c = s_idx(at_sec);
-            let mut max_d = 0.0f64;
-            let lo = c.saturating_sub(half * 2).max(half);
-            let hi = (c + half * 2).min(spectrum.bands_pow.len().saturating_sub(half + 1));
-            for i in lo..=hi {
-                let mut sq = 0.0f64;
-                for b in 0..7 {
-                    let p0: f64 = spectrum.bands_pow[i - half..i]
+        let solo_band4_p90 = percentile(
+            band_roll_db(win_start_sec, (launch - 0.2).max(win_start_sec), &[4]),
+            0.90,
+        )
+        .max(percentile(
+            band_roll_db((overlap_end + 0.2).min(win_end_sec), win_end_sec, &[4]),
+            0.90,
+        ));
+        let band4_win = (0.4 / spectrum.hop_sec).round().max(1.0) as usize;
+        let vocal_masking_db = dsp::measure_vocal_masking_db(
+            &analyses,
+            &routing,
+            plan,
+            tr.pair,
+            idx,
+            tr.launch,
+            launch,
+            overlap_end,
+            sr,
+            solo_band4_p90,
+            |wall_sec| {
+                let end = (s_idx(wall_sec) + 1).min(spectrum.bands_pow.len());
+                let start = end.saturating_sub(band4_win);
+                (end > start).then(|| {
+                    let avg = spectrum.bands_pow[start..end]
                         .iter()
-                        .map(|r| r[b])
+                        .map(|row| row[4])
                         .sum::<f64>()
-                        / half as f64;
-                    let p1: f64 = spectrum.bands_pow[i..i + half]
-                        .iter()
-                        .map(|r| r[b])
-                        .sum::<f64>()
-                        / half as f64;
-                    let d = (power_db(p1).max(-80.0) - power_db(p0).max(-80.0)).abs();
-                    sq += d * d;
-                }
-                max_d = max_d.max((sq / 7.0).sqrt());
-            }
-            max_d
-        };
-        let seam_spectral_jump_db = seam_jump(launch).max(seam_jump(overlap_end));
+                        / (end - start) as f64;
+                    power_db(avg)
+                })
+            },
+        );
 
-        // PCM beat-transient alignment, flamming & punch retention.
-        let pre_tr = measure_transients(&samples, sr, (launch - 8.0).max(0.0), launch);
+        let seam_spectral_jump_db = dsp::measure_seam_spectral_jump_db(
+            &spectrum,
+            win_start_sec,
+            win_end_sec,
+            launch,
+            overlap_end,
+        );
+
+        // Dual-band PCM beat-transient alignment (ripple-free kick + upper percussion),
+        // flamming & punch retention.
+        let pre_tr = dsp::measure_transients(&samples, sr, (launch - 8.0).max(0.0), launch);
         let mix_tr = if overlap_sec >= 2.0 {
-            measure_transients(&samples, sr, launch, overlap_end)
+            dsp::measure_transients(&samples, sr, launch, overlap_end)
         } else {
-            TransientStats {
-                beat_count: 0,
-                flam_sidelobe_ratio: 0.0,
-                transient_width_ms: 0.0,
-                crest_db: 0.0,
-            }
+            dsp::DualTransients::default()
         };
-        let post_tr = measure_transients(
+        let post_tr = dsp::measure_transients(
             &samples,
             sr,
             (overlap_end + 0.4).min(total_sec),
             (overlap_end + 8.4).min(total_sec),
         );
-        let flam_excess = if mix_tr.beat_count >= 3 && pre_tr.beat_count >= 3 {
-            (mix_tr.flam_sidelobe_ratio
-                - pre_tr.flam_sidelobe_ratio.max(post_tr.flam_sidelobe_ratio))
-            .max(0.0)
-        } else {
-            0.0
-        };
-        let width_excess_ms = if mix_tr.beat_count >= 3 && pre_tr.beat_count >= 3 {
-            (mix_tr.transient_width_ms - pre_tr.transient_width_ms.max(post_tr.transient_width_ms))
-                .max(0.0)
-        } else {
-            0.0
-        };
-        let punch_loss_db = if mix_tr.beat_count >= 3 && pre_tr.beat_count >= 3 {
-            (pre_tr.crest_db.min(post_tr.crest_db) - mix_tr.crest_db).max(0.0)
-        } else {
-            0.0
-        };
+        let tr_cmp = dsp::compare_transients(pre_tr, mix_tr, post_tr);
 
-        let control_audio_lag_ms = measure_control_audio_lag_ms(
+        let control_audio_lag_ms = dsp::measure_control_audio_lag_ms(
             &routing,
             &spectrum,
             win_start_sec,
@@ -974,16 +789,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "seam_spectral_jump_db": seam_spectral_jump_db,
             },
             "transients": {
-                "overlap_beats": mix_tr.beat_count,
-                "pre_flam_ratio": pre_tr.flam_sidelobe_ratio,
-                "overlap_flam_ratio": mix_tr.flam_sidelobe_ratio,
-                "flam_excess": flam_excess,
-                "overlap_width_ms": mix_tr.transient_width_ms,
-                "width_excess_ms": width_excess_ms,
-                "pre_crest_db": pre_tr.crest_db,
-                "overlap_crest_db": mix_tr.crest_db,
-                "post_crest_db": post_tr.crest_db,
-                "punch_loss_db": punch_loss_db,
+                "overlap_beats": tr_cmp.overlap_beats,
+                "pre_flam_ratio": tr_cmp.pre_flam_ratio,
+                "overlap_flam_ratio": tr_cmp.overlap_flam_ratio,
+                "flam_excess": tr_cmp.flam_excess,
+                "overlap_width_ms": tr_cmp.overlap_width_ms,
+                "width_excess_ms": tr_cmp.width_excess_ms,
+                "pre_crest_db": tr_cmp.pre_crest_db,
+                "overlap_crest_db": tr_cmp.overlap_crest_db,
+                "post_crest_db": tr_cmp.post_crest_db,
+                "punch_loss_db": tr_cmp.punch_loss_db,
             },
             "timing": {
                 "control_audio_lag_ms": control_audio_lag_ms,
@@ -999,8 +814,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }));
     }
 
-    let report = serde_json::json!({
-        "version": 3,
+    drop(samples);
+    let mut report = serde_json::json!({
+        "version": if sources.is_some() { 4 } else { 3 },
         "analyses_sha256": analyses_sha256,
         "plans_sha256": plans_sha256,
         "sample_rate": sr,
@@ -1010,6 +826,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "true_peak_dbtp": set_true_peak_dbtp,
         "transitions": transition_reports,
     });
+    if let Some(paths) = sources {
+        let hashes = originals::attach(paths, &analyses, &routing, &audit_val, &mut report)?;
+        report["source_blake3"] = serde_json::json!(hashes);
+        report["source_hashes_checked"] = Value::Bool(audit_val.get("source_blake3").is_some());
+    }
     std::fs::write(out_path, serde_json::to_vec_pretty(&report)?)?;
     println!(
         "perceptual-bench: {} transitions analyzed ({:.1}s, true_peak={:.2} dBTP)",

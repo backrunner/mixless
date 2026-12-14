@@ -85,6 +85,16 @@ class MasterScoreTests(unittest.TestCase):
         self.assertLess(score(-18)['level_continuity']['score'], 100)
         self.assertEqual(score(-18)['level_continuity']['windows'], 8)
 
+    def test_sub_jnd_level_ripple_scores_full_marks_while_audible_steps_drop(self):
+        ripple = output.measure(profile(level=lambda t: -18 + (0.45 if 2 <= t < 5 else 0)), 8)
+        self.assertEqual(ripple['level_continuity']['score'], 100)
+        self.assertEqual(ripple['level_continuity']['anomaly_seconds'], 0)
+        step3 = output.measure(profile(level=lambda t: -18 - (3.1 if 2 <= t < 5 else 0)), 8)
+        step6 = output.measure(profile(level=lambda t: -18 - (6.0 if 2 <= t < 5 else 0)), 8)
+        self.assertLess(step3['level_continuity']['score'], 95)
+        self.assertGreater(step3['level_continuity']['anomaly_seconds'], 2.5)
+        self.assertLess(step6['level_continuity']['score'], step3['level_continuity']['score'])
+
     def test_silence_never_gets_perfect_colour_or_level(self):
         full = output.measure(profile(level=lambda t: -120 if 0 <= t <= 8 else -18), 8)
         self.assertIsNone(full['score'])
@@ -232,6 +242,18 @@ class ScoringTests(unittest.TestCase):
         x, y = candidate['transitions']
         x['transition_quality'], y['transition_quality'] = y['transition_quality'], x['transition_quality']
         self.assertTrue(any('index 0' in flag for flag in quality.compare(base, candidate, 2.5)))
+        # Minor single-pair trade-off (< 5.5 pts) does not fail when aggregate mean/p10 improve,
+        # while an aggregate drop > 2.0 pts still flags immediately.
+        improved = deepcopy(base)
+        improved['transitions'][0]['transition_quality'] = 97.0
+        improved['transitions'][1]['transition_quality'] = 72.0
+        improved['summary'] = quality.summarize(improved['transitions'])
+        self.assertEqual(quality.compare(base, improved, 2.0, pair_tolerance=5.5), [])
+        regressed_mean = deepcopy(base)
+        regressed_mean['transitions'][0]['transition_quality'] = 96.5
+        regressed_mean['transitions'][1]['transition_quality'] = 58.0
+        regressed_mean['summary'] = quality.summarize(regressed_mean['transitions'])
+        self.assertTrue(any('mean dropped' in f for f in quality.compare(base, regressed_mean, 2.0, pair_tolerance=5.5)))
         candidate['analyses_sha256'] = 'different'
         with self.assertRaises(ValueError):
             quality.compare(base, candidate, 2.5)

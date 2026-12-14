@@ -3,6 +3,25 @@
 use super::{window_lufs, MixPlan, SpectrumTrack, Value};
 use serde_json::json;
 
+pub(super) fn shares(spec: &SpectrumTrack, offset: f64, level: f64) -> Option<[f32; 7]> {
+    // Only FFTs contained in this 400 ms window. N = 4 hops. Sum
+    // stereo power *before* normalizing, so silence has no colour.
+    let lo = ((offset - 0.2) / spec.hop_sec).ceil() as usize;
+    let hi = (((offset + 0.2) / spec.hop_sec).floor() as usize)
+        .saturating_sub(3)
+        .min(spec.bands_pow.len());
+    let mut bands = [0.; 7];
+    if hi > lo {
+        for row in &spec.bands_pow[lo..hi] {
+            for (b, x) in bands.iter_mut().zip(row) {
+                *b += x;
+            }
+        }
+    }
+    let sum = bands.iter().sum::<f64>();
+    (sum > 0. && level > -70.).then(|| bands.map(|x| (x / sum) as f32))
+}
+
 pub(super) fn measure(
     spec: &SpectrumTrack,
     origin: f64,
@@ -27,23 +46,7 @@ pub(super) fn measure(
     for h in first..=last {
         let center = h as f64 / 20.;
         let level = window_lufs(k, h + 3, 8);
-        // Only FFTs contained in this 400 ms window. N = 4 hops. Sum
-        // stereo power *before* normalizing, so silence has no colour.
-        let offset = center - origin;
-        let lo = ((offset - 0.2) / spec.hop_sec).ceil() as usize;
-        let hi = (((offset + 0.2) / spec.hop_sec).floor() as usize)
-            .saturating_sub(3)
-            .min(spec.bands_pow.len());
-        let mut bands = [0.; 7];
-        if hi > lo {
-            for row in &spec.bands_pow[lo..hi] {
-                for (b, x) in bands.iter_mut().zip(row) {
-                    *b += x;
-                }
-            }
-        }
-        let sum = bands.iter().sum::<f64>();
-        let shares = (sum > 0. && level > -70.).then(|| bands.map(|x| (x / sum) as f32));
+        let shares = shares(spec, center - origin, level);
         frames.push((level as f32, shares));
     }
     let source = plan.mix_windows().map(|w| {

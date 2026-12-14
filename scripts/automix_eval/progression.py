@@ -105,7 +105,58 @@ def _overlap(plan, runs, a, b):
     return worst
 
 
-def measure(plan, pair, arrangements):
+def _peak_handoff(plan, pair, a, b, arrival):
+    """A build can resolve on B while percussion from A finishes.
+
+    Require marked section boundaries and a measured tonal release. A singer
+    still in progress, a late entry or a peak already underway never qualifies.
+    """
+    h = pair['handoff']
+    tonal = h.get('outgoing_last_tonal')
+    last = h['outgoing_last_heard']
+    runs = h.get('heard_runs_wall_seconds')
+    if (not tonal or not runs or not any(lo <= last['wall_seconds'] <= hi for lo, hi in runs[1])
+            or tonal['wall_seconds'] >= last['wall_seconds']
+            or h['incoming_first_heard']['wall_seconds'] > last['wall_seconds']
+            or pair.get('voice_exit_crossing') is not False
+            or pair.get('voice_entry_crossing') is not False
+            or pair['integrity'].get('vocal_phrase_damage') != 0):
+        return None
+
+    def marked_peak(track, pos):
+        for i, section in enumerate(track.sections):
+            start = section['start_sec']
+            if section['label'] not in PEAKS or not start <= pos < section['end_sec']:
+                continue
+            j = track.locate(start)
+            if j is None:
+                return None
+            bar = track.bars[j]['end_sec'] - track.starts[j]
+            if not any(abs(start - mark) <= .25 * bar for mark in track.marks):
+                return None
+            return i, start, bar
+        return None
+
+    left = marked_peak(a, last['source_seconds'] - .0001)
+    right = marked_peak(b, arrival)
+    if not left or not right:
+        return None
+    i, downbeat, bar = left
+    if (i == 0 or a.sections[i - 1]['label'] != 'build_up'
+            or abs(a.sections[i - 1]['end_sec'] - downbeat) > 1e-4
+            or abs(tonal['source_seconds'] - downbeat) > .5 * bar):
+        return None
+    # The incoming peak must take over within a local bar of tonal release
+    # and A's final residual drum must leave within its opening bar.
+    _, takeover, incoming_bar = right
+    at_release = plan.source_at(1, plan.inverse.at(tonal['wall_seconds']))
+    if (arrival - takeover > incoming_bar or abs(at_release - takeover) > incoming_bar
+            or h['incoming_first_heard']['source_seconds'] > takeover + .25 * incoming_bar):
+        return None
+    return a.edge(tonal['source_seconds'], True)
+
+
+def measure(plan, pair, arrangements, *, source_aware=False):
     h = pair['handoff']
     first, last = h.get('incoming_first_heard'), h.get('outgoing_last_heard')
     if h.get('status') != 'observed' or not first or not last:
@@ -120,10 +171,12 @@ def measure(plan, pair, arrangements):
     if exit_edge is None or entry_edge is None or join is None:
         return {'status': 'missing_structure', 'score': None, 'exit': exit_edge, 'entry': entry_edge}
 
+    release = _peak_handoff(plan, pair, a, b, arrival) if source_aware else None
+    scored_exit = release or exit_edge
     overlap = _overlap(plan, h['overlap']['runs_wall_seconds'], a, b)
     phrase = mean(min(1., max(0., (edge['phrase_distance_bars'] - .25) / 1.75))
-                  for edge in (exit_edge, entry_edge))
-    interruption = max(exit_edge['peak_interruption'], entry_edge['peak_interruption'])
+                  for edge in (scored_exit, entry_edge))
+    interruption = max(scored_exit['peak_interruption'], entry_edge['peak_interruption'])
     # A build ending on an actual peak can be answered across tracks. Check
     # the arrival section, not just B's first (often drums-only) instant.
     landing = next((s['label'] for s in b.sections if s['start_sec'] <= arrival < s['end_sec']), None)
@@ -136,6 +189,7 @@ def measure(plan, pair, arrangements):
         'status': 'observed',
         'score': round(100 * (1 - (.30 * phrase + .35 * section + .35 * movement)), 2),
         'exit': exit_edge, 'entry': entry_edge, 'arrival_section': landing,
+        **({'peak_handoff_release': release} if source_aware else {}),
         'arrival_source_sec': round(arrival, 3), 'unanswered_build': lost_build,
         'phrase_fit': round(100 * (1 - phrase), 2),
         'section_fit': round(100 * (1 - section), 2),
