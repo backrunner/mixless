@@ -44,7 +44,8 @@ struct Values {
 
 #[derive(Default)]
 struct TrackCache {
-    windows: blends::SourceWindows,
+    windows: Mutex<blends::SourceWindows>,
+    grooves: Mutex<HashMap<[u32; 2], Option<Groove>>>,
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,
     peaks: OnceLock<mixless_protocol::TrackPeaks>,
@@ -236,6 +237,31 @@ pub(crate) fn energy_reference(
         return *cache.energy_ref.get_or_init(|| compute(t));
     }
     compute(t)
+}
+
+type Groove = ([f32; 12], f32);
+
+/// Phase bins depend only on this track and the exact source interval.
+/// A different partner or playback offset can reuse the measurement,
+/// but the compatibility of the two decks is still computed per pair.
+pub(crate) fn groove(
+    t: &TrackAnalysis,
+    range: (f32, f32),
+    compute: impl FnOnce(&TrackAnalysis, f32, f32) -> Option<Groove>,
+) -> Option<Groove> {
+    let Some(cache) = track_cache(t) else {
+        return compute(t, range.0, range.1);
+    };
+    let key = [range.0.to_bits(), range.1.to_bits()];
+    if let Some(value) = cache.grooves.lock().unwrap().get(&key) {
+        return *value;
+    }
+    let value = compute(t, range.0, range.1);
+    let mut entries = cache.grooves.lock().unwrap();
+    if entries.len() < 4096 {
+        entries.insert(key, value);
+    }
+    value
 }
 
 pub(crate) fn melody_edges(

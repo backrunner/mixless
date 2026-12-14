@@ -253,8 +253,17 @@ pub(crate) fn arrange_bounded(
     let candidates = if let Some(cached) = cached {
         cached
     } else {
+        // Both the ordinary pairings and the joint phrase exchanges
+        // require an outgoing rest. Avoid measuring B if none exists.
+        let outgoing = source[0].voices(&p.outgoing_source, ctx.outgoing, n);
+        if outgoing.is_empty() {
+            if let Some(window) = window {
+                window.reject_geometry();
+            }
+            return empty();
+        }
         let mut voices = [
-            source[0].voices(&p.outgoing_source, ctx.outgoing, n),
+            outgoing,
             source[1].voices(&p.incoming_source, ctx.incoming, n),
         ];
         // A source entrance already at a complete breath can open the voice at

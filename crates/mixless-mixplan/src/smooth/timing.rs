@@ -9,6 +9,7 @@ pub(super) struct Timing {
     pub master: Polyline,
     pub b_end: f32,
     pub start_b: f32,
+    pub pending: Option<Playback>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24,6 +25,7 @@ pub(super) fn prepare(
     key_shift: f32,
     harmonic: bool,
     explicit_in: bool,
+    defer_blend: bool,
     precomputed_overlap: Option<crate::tempo_masking::OverlapCurve>,
 ) -> Option<Timing> {
     let (a, b) = (ctx.outgoing, ctx.incoming);
@@ -31,7 +33,6 @@ pub(super) fn prepare(
     let start = ga.sec(start_beat);
     let end = ga.sec(start_beat + n * ga.meter());
     let incoming_bpm = gb.bpm(input) * ctx.offset_b.rate;
-    let bpm_start = ga.bpm(start_beat) * ctx.offset_a.rate;
     let blend = mode == TransitionMode::BeatBlend;
     let loop_roll = mode == TransitionMode::LoopRoll;
     // Reject impossible incoming windows before integrating thousands of clock
@@ -118,177 +119,47 @@ pub(super) fn prepare(
     lanes.rate_b.nodes.clear();
     lanes.pitch_a = Polyline::constant(ctx.offset_a.pitch_semitones);
     lanes.pitch_b = Polyline::constant(ctx.offset_b.pitch_semitones + key_shift);
-    let mut clock = Polyline::default();
-    let mut source_a = Polyline::default();
-    let mut source_b = Polyline::default();
-    let mut master = Polyline::default();
-    let nodes = n as usize * 64 + 2;
-    for line in [&mut clock, &mut source_a, &mut master, &mut lanes.rate_a] {
-        line.nodes.reserve(nodes);
-    }
-    if blend || loop_roll {
-        source_b.nodes.reserve(nodes);
-        lanes.rate_b.nodes.reserve(nodes);
-    }
-    let mut wall = 0f64;
-    let mut prev_a = start as f64;
-    let mut prev_rate = ctx.offset_a.rate as f64;
-    let mut prev_log = bpm_start.ln();
-    let target = if hold {
-        bpm_start
-    } else {
-        incoming_bpm / factor
+    let meter = ga.meter();
+    let source = |grid: &Grid<'_>, beat: f32, scale: f32| Polyline {
+        nodes: (0..=n as usize * 64)
+            .map(|j| {
+                let u = j as f32 / 64.;
+                (u, grid.sec(beat + u * meter * scale))
+            })
+            .collect(),
     };
-    let bpm_start_log = bpm_start.ln();
-    let log_change = (target / bpm_start).ln();
-    let masked_glide = if blend && log_change != 0. {
-        if let Some(curve) = precomputed_overlap {
-            Some(curve)
-        } else {
-            let Some(curve) = crate::tempo_masking::overlap_curve(
-                a,
-                b,
-                start_beat,
-                input,
-                n,
-                factor,
-                ctx.offset_a.rate,
-                log_change,
-            ) else {
-                return miss!();
-            };
-            Some(curve)
-        }
+    let source_a = source(&ga, start_beat, 1.);
+    let mut source_b = if blend {
+        source(&gb, input, factor)
     } else {
-        None
+        Polyline::default()
     };
-    // A bridge replaces the next phrase's downbeat. Starting B on A's last
-    // beat anticipates that downbeat and sounds like a one-beat phrase error.
     let start_b = if blend || loop_roll { 0. } else { n };
-    let has_tempo_drift = |t: &TrackAnalysis| -> bool {
-        let mut lo = f32::INFINITY;
-        let mut hi = 0f32;
-        for s in &t.tempo.segments {
-            if s.bpm.is_finite() && s.bpm > 0. {
-                lo = lo.min(s.bpm);
-                hi = hi.max(s.bpm);
-            }
-        }
-        lo.is_finite() && lo > 0. && (hi / lo - 1.) > 0.002
+    let playback = Playback {
+        n,
+        start_beat,
+        input,
+        factor,
+        hold,
+        blend,
+        precomputed_overlap,
     };
-    let drift_a = has_tempo_drift(a);
-    let drift_b = has_tempo_drift(b);
-    let bpm_at_hint = |t: &TrackAnalysis, drift: bool, hint: &mut usize, beat: f32| -> f32 {
-        if drift && t.tempo.beats.len() >= 4 {
-            let i = (beat.max(0.).floor() as usize).min(t.tempo.beats.len() - 2);
-            let lo = i.saturating_sub(1);
-            let hi = (i + 2).min(t.tempo.beats.len() - 1);
-            let span = t.tempo.beats[hi] - t.tempo.beats[lo];
-            if hi > lo && span > 0.05 {
-                let local = 60. * (hi - lo) as f32 / span;
-                if local.is_finite() && (20.0..=400.0).contains(&local) {
-                    return local;
-                }
-            }
-        }
-        let segs = &t.tempo.segments;
-        let mut raw = t.tempo.global_bpm;
-        if !segs.is_empty() {
-            let mut idx = (*hint).min(segs.len() - 1);
-            if beat < segs[idx].start_beat {
-                idx = 0;
-            }
-            while idx < segs.len() && beat >= segs[idx].end_beat {
-                idx += 1;
-            }
-            if idx < segs.len() {
-                *hint = idx;
-                if beat >= segs[idx].start_beat && beat < segs[idx].end_beat && segs[idx].bpm > 0.0
-                {
-                    raw = segs[idx].bpm;
-                }
-            }
-        }
-        if raw.is_finite() && raw > 0.0 {
-            raw.clamp(20.0, 400.0)
-        } else {
-            120.0
-        }
-    };
-    let mut seg_a = 0usize;
-    let mut seg_b = 0usize;
-    let (mut lim_a, mut lim_b) = (0usize, 0usize);
-    let meter_a = ga.meter();
-    let const_bpm = (log_change == 0.).then(|| {
-        let bpm = bpm_start_log.exp();
-        (bpm, bpm.ln())
-    });
-    for j in 0..=n as usize * 64 {
-        let u = j as f32 / 64.;
-        let ba = start_beat + u * meter_a;
-        let ta = ga.sec(ba);
-        let bpm_a_nat = bpm_at_hint(a, drift_a, &mut seg_a, ba);
-        let (bpm, bpm_log) = if blend {
-            if let Some((cb, cbl)) = const_bpm {
-                (cb, cbl)
-            } else {
-                let p = masked_glide
-                    .as_ref()
-                    .map_or_else(|| ease(u / n), |curve| curve.progress_at(j));
-                let b = (bpm_start_log + log_change * p).exp();
-                (b, b.ln())
-            }
-        } else {
-            (bpm_a_nat * ctx.offset_a.rate, 0.)
-        };
-        let ra = if blend {
-            bpm / bpm_a_nat
-        } else {
-            ctx.offset_a.rate
-        };
-        if !(0.88..=1.12).contains(&(ra / ctx.offset_a.rate)) {
-            return miss!();
-        }
-        let blend_b = if blend {
-            let bb = input + u * meter_a * factor;
-            Some((bb, gb.sec(bb)))
-        } else {
-            None
-        };
-        if j > 0 {
-            let dt = 2. * (ta as f64 - prev_a) / (ra as f64 + prev_rate);
-            if dt <= 0. {
-                return miss!();
-            }
-            if let Some(curve) = &masked_glide {
-                let tb = blend_b.expect("masked_glide implies blend").1;
-                let limit = curve.limit_at(&mut lim_a, &mut lim_b, ta, tb);
-                let step_slope = (bpm_log - prev_log).abs() / dt as f32;
-                if step_slope > limit * 1.05 {
-                    return miss!();
-                }
-            }
-            wall += dt;
-        }
-        clock.nodes.push((u, wall as f32));
-        source_a.nodes.push((u, ta));
-        master.nodes.push((u, bpm));
-        lanes.rate_a.nodes.push((u, ra));
-        if let Some((bb, tb)) = blend_b {
-            source_b.nodes.push((u, tb));
-            let rb = bpm * factor / bpm_at_hint(b, drift_b, &mut seg_b, bb);
-            if !(0.5..=2.).contains(&ra)
-                || !(0.5..=2.).contains(&rb)
-                || !(0.88..=1.12).contains(&(rb / ctx.offset_b.rate))
-            {
-                return miss!();
-            }
-            lanes.rate_b.nodes.push((u, rb));
-        }
-        prev_a = ta as f64;
-        prev_rate = ra as f64;
-        prev_log = bpm_log;
+    // Plain blends rank source windows before they consume playback seconds.
+    // A varispeed proposal checks the real clock up front. Bridge and loop
+    // candidates need it here for their tail and release calculations too.
+    if blend && defer_blend {
+        return Some(Timing {
+            lanes,
+            clock: Polyline::default(),
+            master: Polyline::default(),
+            source_a,
+            source_b,
+            b_end: blend_end,
+            start_b,
+            pending: Some(playback),
+        });
     }
+    let (mut clock, master, wall) = playback.integrate(ctx, &mut lanes, &source_a, &source_b)?;
     // Keep the plan alive for one incoming beat after the cut. This lets the
     // engine launch B exactly at n even when A finishes at the file boundary.
     let correction =
@@ -361,5 +232,260 @@ pub(super) fn prepare(
         master,
         b_end,
         start_b,
+        pending: None,
     })
 }
+
+pub(super) struct Playback {
+    n: f32,
+    start_beat: f32,
+    input: f32,
+    factor: f32,
+    hold: bool,
+    blend: bool,
+    precomputed_overlap: Option<crate::tempo_masking::OverlapCurve>,
+}
+
+impl Playback {
+    pub(super) fn integrate(
+        self,
+        ctx: &PlanContext<'_>,
+        lanes: &mut AutomationLanes,
+        source_a: &Polyline,
+        source_b: &Polyline,
+    ) -> Option<(Polyline, Polyline, f64)> {
+        let Self {
+            n,
+            start_beat,
+            input,
+            factor,
+            hold,
+            blend,
+            precomputed_overlap,
+        } = self;
+        let (a, b) = (ctx.outgoing, ctx.incoming);
+        let (ga, gb) = (Grid(a), Grid(b));
+        let start = source_a.nodes[0].1;
+        let incoming_bpm = gb.bpm(input) * ctx.offset_b.rate;
+        let bpm_start = ga.bpm(start_beat) * ctx.offset_a.rate;
+        let mut clock = Polyline::default();
+        let mut master = Polyline::default();
+        let nodes = source_a.nodes.len() + 1;
+        for line in [&mut clock, &mut master, &mut lanes.rate_a] {
+            line.nodes.reserve(nodes);
+        }
+        if blend {
+            lanes.rate_b.nodes.reserve(nodes);
+        }
+        let mut wall = 0f64;
+        let mut prev_a = start as f64;
+        let mut prev_rate = ctx.offset_a.rate as f64;
+        let mut prev_log = bpm_start.ln();
+        let target = if hold {
+            bpm_start
+        } else {
+            incoming_bpm / factor
+        };
+        let bpm_start_log = bpm_start.ln();
+        let log_change = (target / bpm_start).ln();
+        let masked_glide = if blend && log_change != 0. {
+            if let Some(curve) = precomputed_overlap {
+                Some(curve)
+            } else {
+                let Some(curve) = crate::tempo_masking::overlap_curve(
+                    a,
+                    b,
+                    start_beat,
+                    input,
+                    n,
+                    factor,
+                    ctx.offset_a.rate,
+                    log_change,
+                ) else {
+                    return miss!();
+                };
+                Some(curve)
+            }
+        } else {
+            None
+        };
+        let has_tempo_drift = |t: &TrackAnalysis| -> bool {
+            let mut lo = f32::INFINITY;
+            let mut hi = 0f32;
+            for s in &t.tempo.segments {
+                if s.bpm.is_finite() && s.bpm > 0. {
+                    lo = lo.min(s.bpm);
+                    hi = hi.max(s.bpm);
+                }
+            }
+            lo.is_finite() && lo > 0. && (hi / lo - 1.) > 0.002
+        };
+        let drift_a = has_tempo_drift(a);
+        let drift_b = has_tempo_drift(b);
+        let bpm_at_hint = |t: &TrackAnalysis, drift: bool, hint: &mut usize, beat: f32| -> f32 {
+            if drift && t.tempo.beats.len() >= 4 {
+                let i = (beat.max(0.).floor() as usize).min(t.tempo.beats.len() - 2);
+                let lo = i.saturating_sub(1);
+                let hi = (i + 2).min(t.tempo.beats.len() - 1);
+                let span = t.tempo.beats[hi] - t.tempo.beats[lo];
+                if hi > lo && span > 0.05 {
+                    let local = 60. * (hi - lo) as f32 / span;
+                    if local.is_finite() && (20.0..=400.0).contains(&local) {
+                        return local;
+                    }
+                }
+            }
+            let segs = &t.tempo.segments;
+            let mut raw = t.tempo.global_bpm;
+            if !segs.is_empty() {
+                let mut idx = (*hint).min(segs.len() - 1);
+                if beat < segs[idx].start_beat {
+                    idx = 0;
+                }
+                while idx < segs.len() && beat >= segs[idx].end_beat {
+                    idx += 1;
+                }
+                if idx < segs.len() {
+                    *hint = idx;
+                    if beat >= segs[idx].start_beat
+                        && beat < segs[idx].end_beat
+                        && segs[idx].bpm > 0.0
+                    {
+                        raw = segs[idx].bpm;
+                    }
+                }
+            }
+            if raw.is_finite() && raw > 0.0 {
+                raw.clamp(20.0, 400.0)
+            } else {
+                120.0
+            }
+        };
+        let mut seg_a = 0usize;
+        let mut seg_b = 0usize;
+        let (mut lim_a, mut lim_b) = (0usize, 0usize);
+        let meter_a = ga.meter();
+        let const_bpm = (log_change == 0.).then(|| {
+            let bpm = bpm_start_log.exp();
+            (bpm, bpm.ln())
+        });
+        for j in 0..=n as usize * 64 {
+            let u = j as f32 / 64.;
+            let ba = start_beat + u * meter_a;
+            let ta = source_a.nodes[j].1;
+            let bpm_a_nat = bpm_at_hint(a, drift_a, &mut seg_a, ba);
+            let (bpm, bpm_log) = if blend {
+                if let Some((cb, cbl)) = const_bpm {
+                    (cb, cbl)
+                } else {
+                    let p = masked_glide
+                        .as_ref()
+                        .map_or_else(|| ease(u / n), |curve| curve.progress_at(j));
+                    let b = (bpm_start_log + log_change * p).exp();
+                    (b, b.ln())
+                }
+            } else {
+                (bpm_a_nat * ctx.offset_a.rate, 0.)
+            };
+            let ra = if blend {
+                bpm / bpm_a_nat
+            } else {
+                ctx.offset_a.rate
+            };
+            if !(0.88..=1.12).contains(&(ra / ctx.offset_a.rate)) {
+                return miss!();
+            }
+            let blend_b = if blend {
+                let bb = input + u * meter_a * factor;
+                Some((bb, source_b.nodes[j].1))
+            } else {
+                None
+            };
+            if j > 0 {
+                let dt = 2. * (ta as f64 - prev_a) / (ra as f64 + prev_rate);
+                if dt <= 0. {
+                    return miss!();
+                }
+                if let Some(curve) = &masked_glide {
+                    let tb = blend_b.expect("masked_glide implies blend").1;
+                    let limit = curve.limit_at(&mut lim_a, &mut lim_b, ta, tb);
+                    let step_slope = (bpm_log - prev_log).abs() / dt as f32;
+                    if step_slope > limit * 1.05 {
+                        return miss!();
+                    }
+                }
+                wall += dt;
+            }
+            clock.nodes.push((u, wall as f32));
+            master.nodes.push((u, bpm));
+            lanes.rate_a.nodes.push((u, ra));
+            if let Some((bb, _)) = blend_b {
+                let rb = bpm * factor / bpm_at_hint(b, drift_b, &mut seg_b, bb);
+                if !(0.5..=2.).contains(&ra)
+                    || !(0.5..=2.).contains(&rb)
+                    || !(0.88..=1.12).contains(&(rb / ctx.offset_b.rate))
+                {
+                    return miss!();
+                }
+                lanes.rate_b.nodes.push((u, rb));
+            }
+            prev_a = ta as f64;
+            prev_rate = ra as f64;
+            prev_log = bpm_log;
+        }
+        Some((clock, master, wall))
+    }
+}
+
+/// Scan the uniform source grid from prepare(). The same subdivision is
+/// sampled on both decks. Use the exact interpolant even when multiplication
+/// by the window length rounds u to either side of a knot.
+pub(super) struct VoiceCursor<'a> {
+    bars: &'a [mixless_protocol::BarFeature],
+    grid: &'a [(f32, f32)],
+    next: usize,
+}
+
+impl<'a> VoiceCursor<'a> {
+    pub(super) fn new(t: &'a TrackAnalysis, source: &'a Polyline) -> Self {
+        Self {
+            bars: &t.bars,
+            grid: &source.nodes,
+            next: usize::MAX,
+        }
+    }
+    #[inline]
+    pub(super) fn source(&self, u: f32) -> f32 {
+        let i = (u * 64.) as usize;
+        let (a, x) = self.grid[i];
+        let Some(&(b, y)) = self.grid.get(i + 1) else {
+            return x;
+        };
+        let t = ((u - a) / (b - a)).clamp(0., 1.);
+        x + t * (y - x)
+    }
+    #[inline]
+    pub(super) fn level(&mut self, sec: f32, confidence: bool) -> f32 {
+        // Seek on the first query and after every source-loop wrap.
+        if self.next == usize::MAX || self.next > 0 && self.bars[self.next - 1].end_sec > sec {
+            self.next = self.bars.partition_point(|b| b.end_sec <= sec);
+        } else {
+            while self.next < self.bars.len() && self.bars[self.next].end_sec <= sec {
+                self.next += 1;
+            }
+        }
+        self.bars
+            .get(self.next)
+            .filter(|b| b.start_sec <= sec)
+            .map_or(1., |bar| {
+                if confidence {
+                    crate::vocals::risk(bar)
+                } else {
+                    bar.vocal_presence
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests;

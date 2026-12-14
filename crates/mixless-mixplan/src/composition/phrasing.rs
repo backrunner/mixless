@@ -124,10 +124,11 @@ pub(super) fn shapes_with_arrival(
                     start: arrival,
                     end: arrival,
                 });
-                let Some(voice) = voices
+                let first = voices.partition_point(|f| f.start < voice_gate - 0.001);
+                let Some(voice) = voices[first..]
                     .iter()
                     .copied()
-                    .find(|f| f.start >= voice_gate - 0.001 && f.end <= arrival + 0.01)
+                    .find(|f| f.end <= arrival + 0.01)
                     .or(landed)
                 else {
                     continue;
@@ -159,10 +160,11 @@ pub(super) fn shapes_with_arrival(
     {
         let mut candidate = shape;
         exchange(&mut candidate, arrival);
-        candidate[1][0] = voices
+        let first = voices.partition_point(|f| f.start < swap - 0.001);
+        candidate[1][0] = voices[first..]
             .iter()
             .copied()
-            .find(|f| f.start >= swap - 0.001 && f.end <= arrival + 0.01)
+            .find(|f| f.end <= arrival + 0.01)
             .unwrap_or(Fade {
                 start: arrival,
                 end: arrival,

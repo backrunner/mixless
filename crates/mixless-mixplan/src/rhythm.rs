@@ -132,7 +132,10 @@ pub(crate) fn groove_compatibility(
         let swing_ratio = swing_e / (swing_e + straight_e).max(1e-4);
         Some((bins, swing_ratio))
     }
-    let (Some((pa, sa)), Some((pb, sb))) = (profile(a, ra.0, ra.1), profile(b, rb.0, rb.1)) else {
+    let (Some((pa, sa)), Some((pb, sb))) = (
+        crate::memo::groove(a, ra, profile),
+        crate::memo::groove(b, rb, profile),
+    ) else {
         return 1.0;
     };
     let cosine: f32 = pa

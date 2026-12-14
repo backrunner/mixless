@@ -334,3 +334,37 @@ fn schedules_belong_only_to_the_same_generated_blend() {
     }];
     assert!(Blend::new(&ctx, &plan, grid, false, Tonality::Compatible, 1.).is_none());
 }
+
+#[test]
+#[cfg(not(feature = "trace"))]
+fn groove_evidence_is_bound_to_the_exact_interval_and_session() {
+    use crate::memo::{groove, Session};
+    let t = crate::tests::track(
+        1,
+        120.,
+        "8A",
+        mixless_protocol::SectionLabel::Intro,
+        16,
+        0.7,
+        0.4,
+    );
+    let other = t.clone();
+    let range = (1., 8.);
+    let value = Some(([0.; 12], 0.5));
+    {
+        let session = Session::new(&[&t, &other]);
+        let _scope = session.enter();
+        assert_eq!(groove(&t, range, |_, _, _| value), value);
+        assert_eq!(groove(&t, range, |_, _, _| panic!("miss")), value);
+        assert_eq!(groove(&t, (1., 8f32.next_up()), |_, _, _| None), None);
+        assert_eq!(groove(&t, (1f32.next_down(), 8.), |_, _, _| None), None);
+        assert_eq!(groove(&other, range, |_, _, _| None), None);
+        assert_eq!(
+            groove(&other, range, |_, _, _| panic!("missing evidence lost")),
+            None
+        );
+    }
+    let session = Session::new(&[&t]);
+    let _scope = session.enter();
+    assert_eq!(groove(&t, range, |_, _, _| None), None);
+}

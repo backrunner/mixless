@@ -616,6 +616,7 @@ pub(super) fn direct(
         master,
         b_end,
         start_b,
+        pending,
     } = timing::prepare(
         ctx,
         mode,
@@ -628,6 +629,7 @@ pub(super) fn direct(
         key_shift,
         harmonic,
         explicit_in,
+        unlocked.is_none() && !cfg!(feature = "trace"),
         precomputed_overlap,
     )?;
     // The segment BPM samples are an inexpensive first pass. The engine
@@ -896,11 +898,13 @@ pub(super) fn direct(
     let mut vocal_b = 0.;
     let mut clash_run = 0.;
     let samples = (n * ga.meter() * 4.) as usize;
+    let mut voice_a = super::timing::VoiceCursor::new(a, &source_a);
+    let mut voice_b = super::timing::VoiceCursor::new(b, &source_b);
     for j in 0..samples {
         let t = (j as f32 + 0.5) / samples as f32;
         let (ta, tb) = if blend || loop_roll {
             let u = n * t;
-            let mut ta = source_a.sample(u);
+            let mut ta = voice_a.source(u);
             if let Some(op) = &lanes.loop_a {
                 // The looped deck wraps inside its phrase; feature sampling
                 // must hear what is actually playing.
@@ -910,11 +914,11 @@ pub(super) fn direct(
                     ta = origin + (ta - origin).rem_euclid(length);
                 }
             }
-            let mut tb = source_b.sample(u);
+            let mut tb = voice_b.source(u);
             if let Some(op) = &lanes.loop_b {
                 let length = op.length_src_frames as f32 / b.sample_rate as f32;
                 let repeated = if u < op.off_bar {
-                    ((source_b.sample(u) - bin) / length + 0.0001).floor()
+                    ((tb - bin) / length + 0.0001).floor()
                 } else {
                     ((source_b.sample(op.off_bar) - bin) / length).round() - 1.
                 };
@@ -925,17 +929,18 @@ pub(super) fn direct(
             // Only compare the foregrounds at the actual bridge boundary.
             (end - (1. - t) * 60. / outgoing_bpm, bin + t * (b_end - bin))
         };
-        let level = |t: &TrackAnalysis, sec: f32| {
-            if harmonic || filtered {
-                feature(t, sec).map_or(1., crate::vocals::risk)
-            } else {
-                feature(t, sec).map_or(1., |f| f.vocal_presence)
-            }
-        };
         // A chop is foreground rhythm, not a lyric: it does not own the
         // window the way a sung line does.
-        let va = if chop_a { 0. } else { level(a, ta) };
-        let vb = if chop_b { 0. } else { level(b, tb) };
+        let va = if chop_a {
+            0.
+        } else {
+            voice_a.level(ta, harmonic || filtered)
+        };
+        let vb = if chop_b {
+            0.
+        } else {
+            voice_b.level(tb, harmonic || filtered)
+        };
         vocal_a += va / samples as f32;
         vocal_b += vb / samples as f32;
         if va > 0.5 && vb > 0.5 {
@@ -1369,6 +1374,15 @@ pub(super) fn direct(
     if score <= minimum_score {
         return miss!();
     }
+    // No score above consumed the playback clock of a locked blend.
+    // Integrate at full resolution and run every rate and slope guard
+    // before this window can be considered a valid transition.
+    let (clock, master) = if let Some(playback) = pending {
+        let (clock, master, _) = playback.integrate(ctx, &mut lanes, &source_a, &source_b)?;
+        (clock, master)
+    } else {
+        (clock, master)
+    };
     // Every decoded source has its own gated loudness trim. Pair-relative RMS
     // boosts would undo it, amplify quiet intros and accumulate across a set.
     let trim_b = 0.;

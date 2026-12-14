@@ -442,12 +442,35 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
 
 /// Fit a release using measured note cycles/rests as well as structural edges.
 /// Note evidence adds layer windows, never a whole-track phrase-cut permission.
+#[cfg(test)]
 pub(crate) fn windows(
     t: &TrackAnalysis,
     source: &Polyline,
     n: f32,
     desired: (f32, f32),
     outgoing: bool,
+) -> Vec<(f32, f32)> {
+    structural(t, source, n, desired, outgoing, &Default::default())
+}
+
+type Span = (f32, f32);
+
+/// Project absolute phrase and note boundaries onto one immutable source
+/// clock once. Only their distance to the current gate changes between
+/// proposals. Keep source order for stable ties, including duplicate anchors.
+#[derive(Default)]
+struct Proposals {
+    structure: std::cell::OnceCell<Vec<(Span, CachedWindow)>>,
+    notes: std::cell::OnceCell<Vec<(Span, f32)>>,
+}
+
+fn structural(
+    t: &TrackAnalysis,
+    source: &Polyline,
+    n: f32,
+    desired: (f32, f32),
+    outgoing: bool,
+    proposals: &Proposals,
 ) -> Vec<(f32, f32)> {
     let (start, end) = (source.sample(desired.0), source.sample(desired.1));
     let lower = source.sample(0.);
@@ -483,22 +506,25 @@ pub(crate) fn windows(
             }
         }
     } else {
-        let cache = cached_melody(t);
-        let list = if outgoing {
-            &cache.outgoing_windows
-        } else {
-            &cache.incoming_windows
-        };
-        let lo_min = lower - 0.05;
-        let hi_max = upper + 0.05;
-        for w in list {
-            if w.lo >= lo_min && w.hi <= hi_max {
-                choices.push((
-                    (coordinate(source, w.lo), coordinate(source, w.hi)),
-                    (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. },
-                ));
-            }
-        }
+        let list = proposals.structure.get_or_init(|| {
+            let cache = cached_melody(t);
+            let list = if outgoing {
+                &cache.outgoing_windows
+            } else {
+                &cache.incoming_windows
+            };
+            list.iter()
+                .filter(|w| w.lo >= lower - 0.05 && w.hi <= upper + 0.05)
+                .map(|w| ((coordinate(source, w.lo), coordinate(source, w.hi)), *w))
+                .collect()
+        });
+        choices.reserve(list.len());
+        choices.extend(list.iter().map(|&(pos, w)| {
+            (
+                pos,
+                (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. },
+            )
+        }));
     }
     choices.sort_by(|a, b| a.1.total_cmp(&b.1));
     choices.into_iter().map(|p| p.0).collect()
@@ -507,28 +533,31 @@ pub(crate) fn windows(
 /// Keep note proposals separate until after feasibility filtering. Adding a
 /// nearby note rest must not evict a previously viable structural candidate
 /// from the bounded search before either arrangement has been evaluated.
-pub(crate) fn note_windows(
+fn note_windows(
     t: &TrackAnalysis,
     source: &Polyline,
     n: f32,
     desired: (f32, f32),
     outgoing: bool,
+    proposals: &Proposals,
 ) -> Vec<(f32, f32)> {
-    let (lower, upper) = (source.sample(0.), source.sample(n));
-    let anchor = source.sample(if outgoing { desired.1 } else { desired.0 });
-    let mut choices: Vec<_> = notes::windows(t)
-        .into_iter()
-        .filter(|(lo, hi)| *lo >= lower - 0.001 && *hi <= upper + 0.001 && hi > lo)
-        .collect();
-    choices.sort_by(|a, b| {
-        ((if outgoing { a.1 } else { a.0 }) - anchor)
-            .abs()
-            .total_cmp(&((if outgoing { b.1 } else { b.0 }) - anchor).abs())
+    let points = proposals.notes.get_or_init(|| {
+        let (lower, upper) = (source.sample(0.), source.sample(n));
+        notes::windows(t)
+            .into_iter()
+            .filter(|(lo, hi)| *lo >= lower - 0.001 && *hi <= upper + 0.001 && hi > lo)
+            .map(|(lo, hi)| {
+                (
+                    (coordinate(source, lo), coordinate(source, hi)),
+                    if outgoing { hi } else { lo },
+                )
+            })
+            .collect()
     });
-    choices
-        .into_iter()
-        .map(|(lo, hi)| (coordinate(source, lo), coordinate(source, hi)))
-        .collect()
+    let anchor = source.sample(if outgoing { desired.1 } else { desired.0 });
+    let mut choices = points.clone();
+    choices.sort_by(|a, b| (a.1 - anchor).abs().total_cmp(&(b.1 - anchor).abs()));
+    choices.into_iter().map(|p| p.0).collect()
 }
 
 #[cfg(test)]

@@ -86,7 +86,10 @@ mod tests {
         let source = Polyline {
             nodes: vec![(0., 0.), (16., 32.)],
         };
-        assert!(super::super::note_windows(&t, &source, 16., (4., 5.), true).contains(&(4., 5.)));
+        assert!(
+            super::super::note_windows(&t, &source, 16., (4., 5.), true, &Default::default())
+                .contains(&(4., 5.))
+        );
         // Neither silence in the note transcript alone nor a long note that
         // crosses the proposed boundary creates a release window.
         t.stems.as_mut().unwrap().notes[2].end_sec = 11.;

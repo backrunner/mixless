@@ -107,8 +107,7 @@ pub(super) fn generate<'a>(
             }
         })
     };
-    let job = |index: usize| {
-        let mut windows = crate::melody::Search::new(ctx, p, n);
+    let job = |index: usize, windows: &mut crate::melody::Search<'_>| {
         let mut candidates = Vec::new();
         let mut seen = search::FxHashSet::default();
         let mut failures = search::Failures::default();
@@ -125,7 +124,7 @@ pub(super) fn generate<'a>(
             }
         };
         if index == 4 {
-            for shape in alternatives::shapes(&mut windows, p, ctx, voices, tonality, n) {
+            for shape in alternatives::shapes(windows, p, ctx, voices, tonality, n) {
                 consider(&mut failures, shape);
             }
         } else {
@@ -176,15 +175,7 @@ pub(super) fn generate<'a>(
                     vec![shape]
                 } else {
                     phrasing::shapes_with_arrival(
-                        &mut windows,
-                        p,
-                        ctx,
-                        shape,
-                        &voices[1],
-                        tonality,
-                        protected,
-                        arrival,
-                        n,
+                        windows, p, ctx, shape, &voices[1], tonality, protected, arrival, n,
                     )
                 };
 
@@ -267,9 +258,14 @@ pub(super) fn generate<'a>(
         candidates
     };
     let groups = if !parallel {
-        (0..5).map(job).collect()
+        // Pair-level workers visit all five anchors on this same clock.
+        // Retain projected phrases and any exact gate queries between jobs.
+        let mut windows = crate::melody::Search::new(ctx, p, n);
+        (0..5).map(|i| job(i, &mut windows)).collect()
     } else {
-        crate::order::parallel::map(5, |i| evidence.run(|| job(i)))
+        crate::order::parallel::map(5, |i| {
+            evidence.run(|| job(i, &mut crate::melody::Search::new(ctx, p, n)))
+        })
     };
     let mut seen = search::FxHashSet::default();
     let mut result: Vec<_> = groups

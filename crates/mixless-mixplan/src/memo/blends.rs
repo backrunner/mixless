@@ -9,7 +9,28 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) type SourceWindows = Mutex<HashMap<[u32; 4], Arc<crate::composition::SourceWindow>>>;
+type GridKey = [u32; 4];
+
+#[derive(Default)]
+pub(super) struct SourceWindows {
+    entries: HashMap<GridKey, Arc<crate::composition::SourceWindow>>,
+    fifo: VecDeque<GridKey>,
+}
+
+impl SourceWindows {
+    fn get(&mut self, grid: GridKey, capacity: usize) -> Arc<crate::composition::SourceWindow> {
+        if let Some(hit) = self.entries.get(&grid) {
+            return Arc::clone(hit);
+        }
+        // Evict just one cold window. Clearing the entire track here would
+        // discard all of the entrances shared by concurrent pair searches.
+        if self.entries.len() >= capacity {
+            self.entries.remove(&self.fifo.pop_front().unwrap());
+        }
+        self.fifo.push_back(grid);
+        Arc::clone(self.entries.entry(grid).or_default())
+    }
+}
 
 // Input geometry determines the source frames and the legal seed shapes.
 // The complete blend key below also fixes the playback clock and tuning.
@@ -128,18 +149,13 @@ impl Blend {
         CURRENT.with(|current| {
             let active = current.borrow();
             let shared = active.as_ref()?;
-            // Keep up to 512 source windows per track and about 16k across
-            // a large playlist. Only the map operation holds the track lock.
-            let capacity = (16384 / shared.tracks.len().max(1)).clamp(1, 512);
-            let get = |track: usize, grid: [u32; 4]| {
+            // Budget by immutable track, not number of directed pairs.
+            // A window carries 129 power samples plus the measured breaths.
+            // A small request never reserves the entire playlist budget.
+            let capacity = (32768 / shared.tracks.len().max(1)).clamp(1, 1024);
+            let get = |track: usize, grid: GridKey| {
                 let mut windows = shared.tracks.get(&track)?.windows.lock().unwrap();
-                if let Some(hit) = windows.get(&grid) {
-                    return Some(Arc::clone(hit));
-                }
-                if windows.len() >= capacity {
-                    windows.clear();
-                }
-                Some(Arc::clone(windows.entry(grid).or_default()))
+                Some(windows.get(grid, capacity))
             };
             let [a, b] = self.geometry.tracks;
             Some([
@@ -195,5 +211,22 @@ impl Blend {
             };
             f(&mut s.blends.shard(self).lock().unwrap());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_window_only_evicts_the_oldest_grid_and_keeps_borrowers_alive() {
+        let mut windows = SourceWindows::default();
+        let a = windows.get([0; 4], 2);
+        let b = windows.get([1; 4], 2);
+        windows.get([2; 4], 2);
+        assert!(Arc::ptr_eq(&b, &windows.get([1; 4], 2)));
+        assert!(!Arc::ptr_eq(&a, &windows.get([0; 4], 2)));
+        assert_eq!(windows.fifo.len(), 2);
+        assert_eq!(windows.entries.len(), 2);
     }
 }
