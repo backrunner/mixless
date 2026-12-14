@@ -92,7 +92,8 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
                     } else {
                         let db = gain_c.sample(u) - reference + eq_c.sample(u);
                         let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
-                        fader.sqrt() * stem * g / mid_filter_denom(lp_c.sample(u), hp_c.sample(u))
+                        fader.sqrt() * stem * g
+                            / mid_filter_denom(lp_c.sample_log(u), hp_c.sample_log(u))
                     };
                     if side == 0 {
                         amplitude < 0.5
@@ -108,14 +109,23 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
 }
 
 pub(crate) fn preserved(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
-    preserved_inner(p, ctx, true)
+    preserved_inner(p, ctx, true, None)
 }
 
-pub(crate) fn preserved_without_melody(p: &MixPlan, ctx: &PlanContext<'_>) -> bool {
-    preserved_inner(p, ctx, false)
+pub(crate) fn preserved_without_melody(
+    p: &MixPlan,
+    ctx: &PlanContext<'_>,
+    grid: &crate::level::routed::Projection,
+) -> bool {
+    preserved_inner(p, ctx, false, Some(grid))
 }
 
-fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bool {
+fn preserved_inner(
+    p: &MixPlan,
+    ctx: &PlanContext<'_>,
+    check_melody: bool,
+    grid: Option<&crate::level::routed::Projection>,
+) -> bool {
     let outgoing_override = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate)
         .is_some()
         || p.lanes.loop_a.is_some();
@@ -140,9 +150,35 @@ fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bo
         .stem_mix
         .as_ref()
         .map(|s| &s.incoming[StemKind::Vocals.index()]);
+    let projected = |u: f32, deck: usize, part: usize| {
+        let row = grid?.get(u)?;
+        let x = row.route.crossfader;
+        let fader = ((if deck == 0 { 1. - x } else { 1. + x }) * 0.5).clamp(0., 1.);
+        let stem = row.route.stems[deck][part];
+        if stem == 0. || fader == 0. {
+            return Some(0.);
+        }
+        let mut db = row.gain(deck);
+        if deck == 1 {
+            db -= reference_b;
+        }
+        if part == 0 {
+            db += row.eq[deck][1];
+        }
+        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        let amp = fader.sqrt() * stem * g;
+        Some(if part == 0 {
+            amp / mid_filter_denom(20000., row.cutoff(deck))
+        } else {
+            amp
+        })
+    };
     let mut in_hints = [0usize; 6];
     let mut src_in = PolylineCursor::new(&p.incoming_source);
     let mut incoming_voice = |u: f32| {
+        if let Some(v) = projected(u, 1, 0) {
+            return v;
+        }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
         let (xf, br) = sb(&l.xfader, &mut in_hints[0], u);
         let fader = ((1. + xf) * 0.5).clamp(0., 1.);
@@ -155,8 +191,8 @@ fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bo
         let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
         fader.sqrt() * stem * g
             / mid_filter_denom(
-                ss(&l.filter_b.lp_hz, &mut in_hints[4], u, br),
-                ss(&l.filter_b.hp_hz, &mut in_hints[5], u, br),
+                crate::cursor::sample_log_with_hint(&l.filter_b.lp_hz, &mut in_hints[4], u),
+                crate::cursor::sample_log_with_hint(&l.filter_b.hp_hz, &mut in_hints[5], u),
             )
     };
     // Once the whole singer is present (the same -3 dB presence floor used
@@ -208,6 +244,9 @@ fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bo
     let mut out_hints = [0usize; 6];
     let mut src_out = PolylineCursor::new(&p.outgoing_source);
     let mut voice_gain = |u: f32| {
+        if let Some(v) = projected(u, 0, 0) {
+            return v;
+        }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
         let (xf, br) = sb(&l.xfader, &mut out_hints[0], u);
         let fader = ((1. - xf) * 0.5).clamp(0., 1.);
@@ -220,8 +259,8 @@ fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bo
         let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
         fader.sqrt() * stem * g
             / mid_filter_denom(
-                ss(&l.filter_a.lp_hz, &mut out_hints[4], u, br),
-                ss(&l.filter_a.hp_hz, &mut out_hints[5], u, br),
+                crate::cursor::sample_log_with_hint(&l.filter_a.lp_hz, &mut out_hints[4], u),
+                crate::cursor::sample_log_with_hint(&l.filter_a.hp_hz, &mut out_hints[5], u),
             )
     };
     // A continuing drum layer does not own the old melodic foreground.
@@ -231,6 +270,9 @@ fn preserved_inner(p: &MixPlan, ctx: &PlanContext<'_>, check_melody: bool) -> bo
         .map(|s| &s.outgoing[StemKind::Instruments.index()]);
     let mut bed_hints = [0usize; 3];
     let mut bed_gain = |u: f32| {
+        if let Some(v) = projected(u, 0, 2) {
+            return v;
+        }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
         let (xf, br) = sb(&l.xfader, &mut bed_hints[0], u);
         let fader = ((1. - xf) * 0.5).clamp(0., 1.);

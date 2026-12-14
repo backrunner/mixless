@@ -15,7 +15,8 @@ mod stems;
 
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
-    t * t * t * (10. + t * (-15. + 6. * t))
+    // Roundoff near one must not turn the complementary square root into NaN.
+    (t * t * t * (10. + t * (-15. + 6. * t))).clamp(0., 1.)
 }
 fn db(gain: f32) -> f32 {
     if gain <= 0.00002 {

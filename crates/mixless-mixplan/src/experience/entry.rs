@@ -134,3 +134,76 @@ pub(crate) fn arrival_debt(p: &MixPlan, b: &TrackAnalysis) -> f32 {
     }
     debt
 }
+
+/// A legal breath need not start a new line. Only hearing a few last syllables
+/// can lose most of a phrase, even with the backing and the total level intact.
+/// Do not penalize an entirely withheld singer or a complete new entrance.
+pub(crate) fn vocal_fragment(p: &MixPlan, b: &TrackAnalysis) -> bool {
+    if p.summary.is_none() || p.failure_reason.is_some() || p.lanes.loop_b.is_some() {
+        return false;
+    }
+    // An immediate launch has no source ramp. It still exposes the remainder
+    // of the line at the source cue, at full level.
+    let immediate = p.incoming_source.nodes.is_empty();
+    if immediate
+        && !p.summary.as_ref().is_some_and(|s| {
+            s.length_bars == 0 && s.strategy == mixless_protocol::StrategyId::DryCut
+        })
+    {
+        return false;
+    }
+    let Some(stems) = &b.stems else { return false };
+    let Some(reference) = signal::reference(b) else {
+        return false;
+    };
+    let gap = 2. * crate::vocals::normalized_pulse(b.tempo.global_bpm);
+    let trim = 10f32
+        .powf(p.lanes.gain_b.sample(p.overlap_end_bar()) / 10.)
+        .max(1e-12);
+    let mut sampler = signal::Sampler::new(p);
+    // The complete source phrase can extend on both sides of the mix. At
+    // least 150 ms must emerge above half power and over 6 dB of the phrase's
+    // energy must be missing. Short, fully muted phrases do not qualify.
+    let fragment = |raw: f32, heard: f32, exposed: f32| exposed >= 0.15 && heard < raw * 0.25;
+    let mut last = f32::NEG_INFINITY;
+    let (mut raw, mut heard, mut exposed) = (0., 0., 0.);
+    for frame in &stems.frames {
+        if frame.start_sec > p.t_end_b && frame.start_sec - last > gap {
+            break;
+        }
+        let sec = 0.5 * (frame.start_sec + frame.end_sec);
+        let power = frame.band_db[0]
+            .iter()
+            .map(|db| 10f32.powf(*db / 10.))
+            .sum::<f32>();
+        if power < 0.002 * reference
+            || (frame.vocal_activity < 0.2 && !crate::vocals::held_note(b, sec))
+        {
+            continue;
+        }
+        if frame.start_sec - last > gap {
+            if fragment(raw, heard, exposed) {
+                return true;
+            }
+            (raw, heard, exposed) = (0., 0., 0.);
+        }
+        last = frame.end_sec;
+        let dt = frame.end_sec - frame.start_sec;
+        let gain = if sec < p.t_in_b {
+            0.
+        } else if immediate || sec >= p.t_end_b {
+            1.
+        } else {
+            let Some(sample) = sampler.sample_incoming(b, signal::bar_at(p, sec)) else {
+                return false;
+            };
+            (sample.heard[0] / (sample.raw[0] * trim).max(1e-12)).clamp(0., 1.)
+        };
+        raw += power * dt;
+        heard += power * dt * gain;
+        if gain > 0.5 {
+            exposed += dt;
+        }
+    }
+    fragment(raw, heard, exposed)
+}

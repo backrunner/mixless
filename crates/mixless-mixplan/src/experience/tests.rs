@@ -445,3 +445,39 @@ fn closed_fader_edges_match_full_overlap_scan() {
         assert_eq!(overlap_with_reference(&p, &a, &b, reference), full);
     }
 }
+
+#[test]
+fn repair_only_an_audible_fragment_not_a_withheld_singer_or_a_complete_line() {
+    for gain in [0.1, 1., 2.] {
+        let (mut b, mut p) = fixture(120., gain, 0.);
+        for frame in &mut b.stems.as_mut().unwrap().frames {
+            if frame.start_sec < 8. && !(6.5..7.).contains(&frame.start_sec) {
+                frame.vocal_activity = 0.9;
+                frame.band_db[0] = [-15. + 20. * gain.log10(); 3];
+            }
+        }
+        assert!(!vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(0.);
+        assert!(!vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline {
+            nodes: vec![(0., 0.), (3.25, 0.), (3.5, 1.)],
+        };
+        assert!(vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(1.);
+        p.t_in_b = 7.;
+        p.incoming_source.nodes = vec![(0., 7.), (16., 39.)];
+        p.t_end_b = 39.;
+        assert!(vocal_fragment(&p, &b));
+        p.incoming_source.nodes.clear();
+        p.summary.as_mut().unwrap().length_bars = 0;
+        p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+        p.t_end_b = p.t_in_b + 0.25;
+        assert!(vocal_fragment(&p, &b));
+        for frame in &mut b.stems.as_mut().unwrap().frames {
+            if (5.5..7.).contains(&frame.start_sec) {
+                frame.vocal_activity = 0.;
+            }
+        }
+        assert!(!vocal_fragment(&p, &b));
+    }
+}

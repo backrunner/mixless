@@ -159,7 +159,83 @@ impl SourceGrid {
     }
 }
 
+/// Exact control values at knots shared by the render and screening grids.
+/// The compact polylines remain authoritative outside the covered run.
+#[derive(Default)]
+pub(crate) struct Projection {
+    first: usize,
+    rows: Vec<Knot>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Knot {
+    pub route: crate::part_routing::Routing,
+    pub gain_a: f32,
+    pub hp: [f32; 2],
+    pub eq: [[f32; 3]; 2],
+}
+
+impl Knot {
+    #[inline]
+    pub fn gain(&self, deck: usize) -> f32 {
+        if deck == 0 {
+            self.gain_a
+        } else {
+            self.route.gain_db
+        }
+    }
+
+    #[inline]
+    pub fn cutoff(&self, deck: usize) -> f32 {
+        // Even at an interior knot, sample_log does a log/exp round trip.
+        let hz = self.hp[deck];
+        if hz == 20. {
+            20.0f32.ln().exp()
+        } else {
+            hz.max(1.).ln().exp()
+        }
+    }
+}
+
+impl Projection {
+    pub fn reset(&mut self, count: usize) {
+        self.rows.clear();
+        self.rows.reserve(count);
+    }
+
+    #[inline]
+    pub fn record(&mut self, u: f32, n: f32, knot: Knot) {
+        if u <= 0. || u >= n {
+            return;
+        }
+        let step = u * 32.;
+        let i = step as usize;
+        if i as f32 != step {
+            return;
+        }
+        if self.rows.is_empty() {
+            self.first = i;
+        }
+        // A near-coincident endpoint can displace a grid knot. Never
+        // substitute a neighbouring control or extrapolate over that hole.
+        if i == self.first + self.rows.len() {
+            self.rows.push(knot);
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, u: f32) -> Option<&Knot> {
+        let step = u * 32.;
+        let i = step as usize;
+        if i as f32 != step {
+            return None;
+        }
+        self.rows.get(i.wrapping_sub(self.first))
+    }
+}
+
 struct Cache {
+    projection: Option<Arc<Projection>>,
     identity: [usize; 3],
     gen: u64,
     grid_len: usize,
@@ -174,6 +250,7 @@ struct Cache {
 impl Cache {
     fn new() -> Self {
         Self {
+            projection: None,
             identity: [0; 3],
             gen: 0,
             grid_len: 0,
@@ -229,6 +306,7 @@ impl Drop for Scope<'_> {
         let finished = CURRENT.with(|c| c.replace(self.0.take()));
         if let Some(mut cache) = finished {
             cache.sources = None;
+            cache.projection = None;
             SPARE.with(|s| {
                 let mut spare = s.borrow_mut();
                 if spare
@@ -279,6 +357,17 @@ pub(crate) fn with_plan_sources<T>(
     sources: Option<Arc<SourceGrid>>,
     f: impl FnOnce() -> T,
 ) -> T {
+    with_projection(p, a, b, sources, None, f)
+}
+
+pub(crate) fn with_projection<T>(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    sources: Option<Arc<SourceGrid>>,
+    projection: Option<Arc<Projection>>,
+    f: impl FnOnce() -> T,
+) -> T {
     let grid_len = p
         .summary
         .as_ref()
@@ -287,8 +376,21 @@ pub(crate) fn with_plan_sources<T>(
         .with(|s| s.borrow_mut().take())
         .unwrap_or_else(Cache::new);
     cache.reset(identity(p, a, b), grid_len, sources);
+    cache.projection = projection;
     let _scope = Scope(CURRENT.with(|c| c.replace(Some(cache))), PhantomData);
     f()
+}
+
+/// Only the active plan owns these controls. A nested or foreign plan
+/// must continue sampling its own polylines.
+pub(crate) fn projection(p: &MixPlan) -> Option<Arc<Projection>> {
+    CURRENT.with(|c| {
+        let borrow = c.borrow();
+        let cache = borrow.as_ref()?;
+        (cache.identity[0] == p as *const _ as usize)
+            .then(|| cache.projection.clone())
+            .flatten()
+    })
 }
 
 pub(crate) fn source_unmixed_a_power(
@@ -356,7 +458,10 @@ pub(super) fn eval_full(
                 Some(c) => c,
                 None => {
                     let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
-                    let c = compute_controls(&mut cache.hints, pre);
+                    let c = match (pre, cache.projection.as_ref().and_then(|grid| grid.get(u))) {
+                        (Some(src), Some(row)) => super::projected_controls(p, u, row, src),
+                        _ => compute_controls(&mut cache.hints, pre),
+                    };
                     cache.slot(k).controls = Some(c);
                     c
                 }
@@ -427,7 +532,10 @@ pub(super) fn eval_foreground(
                 Some(c) => c,
                 None => {
                     let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
-                    let c = compute_controls(&mut cache.hints, pre);
+                    let c = match (pre, cache.projection.as_ref().and_then(|grid| grid.get(u))) {
+                        (Some(src), Some(row)) => super::projected_controls(p, u, row, src),
+                        _ => compute_controls(&mut cache.hints, pre),
+                    };
                     cache.slot(k).controls = Some(c);
                     c
                 }

@@ -66,13 +66,15 @@ pub(super) fn arrange(
     technique: Technique,
 ) -> Vec<MixStage> {
     if mode != TransitionMode::BeatBlend {
-        for line in [
-            &mut lanes.xfader,
-            &mut lanes.gain_a,
-            &mut lanes.gain_b,
-            &mut lanes.eq_a.low,
-            &mut lanes.fx_send_a,
-        ] {
+        // Clean cuts already have a sampled, joint fader and gain envelope.
+        if !matches!(
+            technique,
+            Technique::DryCut | Technique::DropCut | Technique::ScratchCut
+        ) {
+            soften(&mut lanes.xfader, false);
+            soften(&mut lanes.gain_a, false);
+        }
+        for line in [&mut lanes.gain_b, &mut lanes.eq_a.low, &mut lanes.fx_send_a] {
             soften(line, false);
         }
         soften(&mut lanes.filter_a.lp_hz, true);

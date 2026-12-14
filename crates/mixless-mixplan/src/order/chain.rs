@@ -7,6 +7,7 @@ use mixless_protocol::{PerformanceOffset, StrategyId};
 #[derive(Clone, Copy)]
 struct Step {
     emergency: bool,
+    fragment: bool,
     rushed: bool,
     cost: f32,
     offset: PerformanceOffset,
@@ -55,11 +56,15 @@ fn step(
         ),
         || serde_json::json!({"plan":plan,"entry":entry,"earliest":earliest,"offset":offset}),
     );
+    let _scope = crate::level::evidence::Evidence::new(a, b).enter();
+    let fragment = crate::experience::vocal_fragment(&plan, b);
     Step {
+        fragment,
         rushed: crate::drops::brief(a, crate::experience::foreground_exit(&plan), entry) > 0.1,
         emergency: unavailable
             || plan.failure_reason.is_some()
             || crate::experience::needs_repair(&plan, a, b)
+            || fragment
             || plan
                 .summary
                 .as_ref()
@@ -91,6 +96,7 @@ pub(super) fn repair(
     active: &impl Fn() -> Option<OrderPriority>,
 ) -> Option<Vec<usize>> {
     let mut best: Option<(usize, f32, Vec<usize>)> = None;
+    let mut fewest_fragments = usize::MAX;
     // Repair rounds often keep part of the chain. Reuse a forecast only when
     // all three tracks and every bit of its carried entry/rate/key match.
     // This cache lives for this immutable request and is bounded by rounds*(n+1).
@@ -101,6 +107,7 @@ pub(super) fn repair(
         let (mut entry, mut earliest) = (0f32, 0f32);
         let mut observed_costs = Vec::with_capacity(order.len() + 1);
         let mut failed = Vec::new();
+        let mut fragments = Vec::new();
         let mut rushed = Vec::new();
         let mut corrections = Vec::new();
         // Revisit the first departure with the closing transition's actual
@@ -129,6 +136,9 @@ pub(super) fn repair(
                     earliest,
                 )
             });
+            if step.fragment {
+                fragments.push((from, to));
+            }
             if step.emergency {
                 failed.push((from, to));
             }
@@ -152,16 +162,23 @@ pub(super) fn repair(
         failed.dedup();
         rushed.sort_unstable();
         rushed.dedup();
-        if best
-            .as_ref()
-            .is_none_or(|b| failed.len() < b.0 || (failed.len() == b.0 && total < b.1))
+        // A damaged lyric must not tie an otherwise clean terminal handoff.
+        // Count each affected edge once, including its cold/closing contexts.
+        fragments.sort_unstable();
+        fragments.dedup();
+        if fragments.len() < fewest_fragments
+            || (fragments.len() == fewest_fragments
+                && best
+                    .as_ref()
+                    .is_none_or(|b| failed.len() < b.0 || (failed.len() == b.0 && total < b.1)))
         {
+            fewest_fragments = fragments.len();
             best = Some((failed.len(), total, order.clone()));
         }
         #[cfg(feature = "audit")]
         super::audit::write(
             &format!("round-{round}"),
-            || serde_json::json!({"order":order,"failed":failed,"rushed":rushed,"corrections":corrections,"total":total,"best":best}),
+            || serde_json::json!({"order":order,"fragments":fragments,"failed":failed,"rushed":rushed,"corrections":corrections,"total":total,"best":best}),
         );
         if failed.is_empty() && rushed.is_empty() && corrections.is_empty() {
             break;

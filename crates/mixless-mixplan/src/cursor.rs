@@ -88,6 +88,17 @@ impl<'a> PolylineCursor<'a> {
     }
 }
 
+/// Cutoffs follow the playback engine's logarithmic frequency ramp, even
+/// when an adjacent gain lane has the same timestamps.
+#[inline]
+pub(crate) fn sample_log_with_hint(line: &Polyline, hint: &mut usize, bar: f32) -> f32 {
+    let mut cursor = PolylineCursor::new(line);
+    cursor.next = (*hint).min(line.nodes.len());
+    let value = cursor.sample_log(bar);
+    *hint = cursor.next;
+    value
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Bracket {
     next: usize,
@@ -204,6 +215,21 @@ pub(crate) fn sample_shared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hinted_cutoff_follows_octaves_in_both_directions() {
+        let line = Polyline {
+            nodes: vec![(0., 20.), (2., 2000.), (3., 80.)],
+        };
+        let mut hint = 0;
+        for u in [-1., 0., 1., 2.5, 3., 4., 2., 1., 0.] {
+            assert_eq!(
+                sample_log_with_hint(&line, &mut hint, u),
+                line.sample_log(u)
+            );
+        }
+        assert!((sample_log_with_hint(&line, &mut hint, 1.) - 200.).abs() < 0.001);
+    }
 
     #[test]
     fn cursor_matches_polyline_sample_and_sample_log_bit_for_bit() {

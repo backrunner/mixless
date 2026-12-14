@@ -4,8 +4,8 @@ mod continuity;
 mod entry;
 pub(crate) mod signal;
 pub(crate) use continuity::{continuity, minimum_bar_foreground_retention};
-pub(crate) use entry::arrival_debt;
 pub use entry::established_entry;
+pub(crate) use entry::{arrival_debt, vocal_fragment};
 pub(crate) use signal::Evidence;
 #[cfg(all(test, feature = "trace"))]
 pub(crate) use signal::Scope;

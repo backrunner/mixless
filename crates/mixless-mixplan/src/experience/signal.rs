@@ -86,6 +86,7 @@ pub(super) struct DeckCursors<'a> {
 
 pub(super) struct Sampler<'a> {
     plan: &'a MixPlan,
+    projection: Option<std::sync::Arc<crate::level::routed::Projection>>,
     xfader: crate::cursor::PolylineCursor<'a>,
     decks: [DeckCursors<'a>; 2],
 }
@@ -113,6 +114,7 @@ impl<'a> Sampler<'a> {
             };
         Self {
             plan: p,
+            projection: crate::level::routed::projection(p),
             xfader: crate::cursor::PolylineCursor::new(&l.xfader),
             decks: [
                 deck(
@@ -213,10 +215,26 @@ impl<'a> Sampler<'a> {
             }
             return Some(result);
         }
-        let eq = [d.eq[0].sample(u), d.eq[1].sample(u), d.eq[2].sample(u)];
-        let gain = d.gain.sample(u);
-        let lp = d.lp.sample_log(u).max(1.);
-        let hp = d.hp.sample_log(u).max(1.);
+        let (eq, gain, lp, hp, stem_gain) =
+            if let Some(row) = self.projection.as_ref().and_then(|grid| grid.get(u)) {
+                (
+                    row.eq[side],
+                    row.gain(side),
+                    20000.,
+                    row.cutoff(side),
+                    row.route.stems[side].map(|v| v.clamp(0., 1.)),
+                )
+            } else {
+                let eq = [d.eq[0].sample(u), d.eq[1].sample(u), d.eq[2].sample(u)];
+                let gain = d.gain.sample(u);
+                let lp = d.lp.sample_log(u).max(1.);
+                let hp = d.hp.sample_log(u).max(1.);
+                let stem_gain = match &mut d.stems {
+                    Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
+                    None => [1.; 4],
+                };
+                (eq, gain, lp, hp, stem_gain)
+            };
         let filter_power = [70f32, 600., 5000.]
             .map(|hz| 1. / ((1. + (hz / lp).powi(4)) * (1. + (hp / hz).powi(4))));
         let g0 = gain + eq[0];
@@ -244,10 +262,6 @@ impl<'a> Sampler<'a> {
             }
         };
         let gain_power = [gp0, gp1, gp2];
-        let stem_gain: [f32; 4] = match &mut d.stems {
-            Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
-            None => [1.; 4],
-        };
         let stem_p2 = [
             stem_gain[0] * stem_gain[0],
             stem_gain[1] * stem_gain[1],

@@ -1168,3 +1168,86 @@ fn short_blend_deficit_preserves_pruning_lower_bound_and_exempts_manual_or_four_
 
 #[cfg(not(feature = "trace"))]
 mod source_reuse;
+
+#[test]
+fn projected_controls_match_curve_sampling_on_and_between_knots() {
+    use crate::level::{self, routed};
+    let (a, b, plan) = fixture(1.);
+    let context = ctx(&a, &b);
+    let frames = evidence::frames(&plan, &context).unwrap();
+    let prepared = render::Prepared::new(&plan, &context, &frames, 16.);
+    let mut buffers = render::Scratch::default();
+    for start in [1., 1.09375, 2.0f32.next_down(), 3.12345] {
+        let mut p = plan.clone();
+        let mut shape = [[Fade { start: 5., end: 9. }; 4]; 2];
+        shape[1][1] = Fade { start: 0., end: 1. };
+        shape[0][1] = Fade {
+            start: 9.,
+            end: 10.,
+        };
+        shape[1][0] = Fade { start, end: 5. };
+        shape[0][0] = Fade { start: 4., end: 4. };
+        render::apply_prepared_compact(&mut p, &frames, &shape, &prepared, &mut buffers).unwrap();
+        let rows = &buffers.projection;
+        assert!(rows.get(0.).is_none() && rows.get(16.).is_none());
+        assert!(rows.get(0.375).is_some());
+        assert!(rows.get(0.375f32.next_up()).is_none());
+        let measure = || {
+            let samples = (0..=16 * 32)
+                .rev()
+                .flat_map(|i| {
+                    let u = i as f32 / 32.;
+                    [u, u.next_up()]
+                })
+                .map(|u| {
+                    let power = level::deck_power(&p, &a, &b, u);
+                    let fg = level::foreground_power(&p, &a, &b, u).unwrap();
+                    (
+                        power.map(f32::to_bits),
+                        fg.0.map(f32::to_bits),
+                        fg.1.map(f32::to_bits),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (samples, crate::experience::arrival_debt(&p, &b).to_bits())
+        };
+        let expected = measure();
+        let projected = routed::with_projection(
+            &p,
+            &a,
+            &b,
+            Some(routed::SourceGrid::new(&p, &a, &b)),
+            Some(rows.clone()),
+            || {
+                assert!(routed::projection(&p.clone()).is_none());
+                let result = measure();
+                routed::with_plan(&p, &a, &b, || assert!(routed::projection(&p).is_none()));
+                assert!(routed::projection(&p).is_some());
+                result
+            },
+        );
+        assert!(routed::projection(&p).is_none());
+        for (i, (expected, got)) in expected.0.iter().zip(&projected.0).enumerate() {
+            assert_eq!(expected, got, "fade {start} sample {i}");
+        }
+        assert_eq!(expected.1, projected.1);
+    }
+}
+
+#[test]
+fn an_unresolved_vocal_window_never_reaches_the_clock() {
+    let (a, b, mut p) = fixture(1.);
+    let context = ctx(&a, &b);
+    let frames = evidence::frames(&p, &context).unwrap();
+    let prepared = render::Prepared::new(&p, &context, &frames, 16.);
+    let mut buffers = render::Scratch::default();
+    let mut shape = [[Fade { start: 3., end: 4. }; 4]; 2];
+    shape[1][0] = Fade {
+        start: f32::INFINITY,
+        end: f32::INFINITY,
+    };
+    assert!(
+        render::apply_prepared_compact(&mut p, &frames, &shape, &prepared, &mut buffers).is_none()
+    );
+    assert!(render::apply_prepared(&mut p, &frames, &shape, &prepared, &mut buffers).is_none());
+}

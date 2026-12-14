@@ -1,5 +1,4 @@
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use super::cost::envelopes::gains;
+use super::cost::envelopes::Envelopes;
 use super::{highpass, power_with_filters, Frame, Shape};
 use mixless_protocol::{MixPlan, Polyline, StemMix};
 
@@ -119,6 +118,7 @@ fn push_compact(nodes: &mut Vec<(f32, f32)>, u: f32, v: f32) {
 /// on every candidate evaluated inside `evaluation::choose`.
 #[derive(Default)]
 pub(super) struct Scratch {
+    pub(super) projection: std::sync::Arc<crate::level::routed::Projection>,
     voice_times: [Vec<f32>; 2],
     points: Vec<(f32, f32)>,
 }
@@ -158,6 +158,10 @@ pub(super) fn apply_prepared_compact(
     prepared: &Prepared,
     buffers: &mut Scratch,
 ) -> Option<()> {
+    // Held singers are placeholders for phrasing, never automation knots.
+    if !shape[1][0].end.is_finite() {
+        return None;
+    }
     let n = p.summary.as_ref()?.length_bars as f32;
     for d in 0..2 {
         let fade = shape[d][0];
@@ -240,20 +244,7 @@ pub(super) fn apply_prepared_compact(
     }
     let clock_n = prepared.clock_n;
     let mut voice_pos = [0usize; 2];
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-        use std::arch::aarch64::*;
-        let zero = vdupq_n_f32(0.);
-        let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-        let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-        let d0 = vsubq_f32(e0, s0);
-        let st0 = vcleq_f32(d0, zero);
-        let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-        let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-        let d1 = vsubq_f32(e1, s1);
-        let st1 = vcleq_f32(d1, zero);
-        (s0, e0, d0, st0, s1, e1, d1, st1)
-    };
+    let envelopes = Envelopes::new(shape);
     let mut prev_g_bits: Option<[[u32; 4]; 2]> = None;
     let mut prev_cutoff = [20f32; 2];
     let mut prev_routing = crate::part_routing::route([[1.; 4], [0.; 4]]);
@@ -267,6 +258,9 @@ pub(super) fn apply_prepared_compact(
     let mut prev_owner = 0usize;
     let mut prev_target1 = 0f32;
     let mut prev_target2 = 0f32;
+    let projection = std::sync::Arc::get_mut(&mut buffers.projection)
+        .expect("previous screening scope finished");
+    projection.reset(points.len() / 2 + 1);
     let last_pt_u = points.last().map_or(n, |&(u, _)| u);
     let last_pt_sec = points.last().map_or(clock_n, |&(_, s)| s);
     macro_rules! emit_route {
@@ -310,38 +304,7 @@ pub(super) fn apply_prepared_compact(
         } else if u >= max_end {
             [[0.; 4], [1.; 4]]
         } else {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            gains(shape, u)
+            envelopes.at(u)
         };
         let g_bits = [g[0].map(f32::to_bits), g[1].map(f32::to_bits)];
         let g_same = prev_g_bits == Some(g_bits);
@@ -461,6 +424,16 @@ pub(super) fn apply_prepared_compact(
             .max(neg_rem)
             .max(vc1);
         previous[1][2] = c12;
+        projection.record(
+            u,
+            n,
+            crate::level::routed::Knot {
+                route: routing,
+                gain_a,
+                hp: cutoff,
+                eq: previous,
+            },
+        );
         let eq_vals = [c00, c01, c02, c10, c11, c12];
         let eq_bits = eq_vals.map(f32::to_bits);
         if prev_eq_bits == Some(eq_bits) {
@@ -555,6 +528,10 @@ pub(super) fn apply_prepared(
     prepared: &Prepared,
     buffers: &mut Scratch,
 ) -> Option<()> {
+    // Held singers are placeholders for phrasing, never automation knots.
+    if !shape[1][0].end.is_finite() {
+        return None;
+    }
     let n = p.summary.as_ref()?.length_bars as f32;
     // Channel EQ also attenuates the singer. Reserve its restoration before
     // each audible vocal entrance, even while that lane is still muted.
@@ -632,20 +609,7 @@ pub(super) fn apply_prepared(
             max_end = max_end.max(fade.start).max(fade.end);
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-        use std::arch::aarch64::*;
-        let zero = vdupq_n_f32(0.);
-        let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-        let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-        let d0 = vsubq_f32(e0, s0);
-        let st0 = vcleq_f32(d0, zero);
-        let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-        let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-        let d1 = vsubq_f32(e1, s1);
-        let st1 = vcleq_f32(d1, zero);
-        (s0, e0, d0, st0, s1, e1, d1, st1)
-    };
+    let envelopes = Envelopes::new(shape);
     let mut prev_g_bits: Option<[[u32; 4]; 2]> = None;
     let mut prev_cutoff = [20f32; 2];
     let mut prev_routing = crate::part_routing::route([[1.; 4], [0.; 4]]);
@@ -663,38 +627,7 @@ pub(super) fn apply_prepared(
         } else if u >= max_end {
             [[0.; 4], [1.; 4]]
         } else {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            gains(shape, u)
+            envelopes.at(u)
         };
         let g_bits = [g[0].map(f32::to_bits), g[1].map(f32::to_bits)];
         let g_same = prev_g_bits == Some(g_bits);

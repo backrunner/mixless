@@ -163,9 +163,21 @@ pub(super) fn shape(
         // its first kick. FX is inserted only when the policy says the gap or
         // tonal conflict needs it; clean rhythmic cuts stay dry.
         let fade = (0.04 * outgoing_bpm / (60. * meter)).min(0.125);
+        lanes.gain_b = Polyline::constant(trim_b);
+        if matches!(
+            technique,
+            Technique::DryCut | Technique::DropCut | Technique::ScratchCut
+        ) {
+            // The release already silences all bands before the first kick.
+            // A second bass kill would truncate the outgoing note early.
+            (lanes.xfader, lanes.gain_a) = crate::part_routing::dry_release(handoff, fade);
+            lanes.eq_a.low = Polyline::constant(0.);
+            lanes.filter_a = neutral().filter_a;
+            lanes.fx_send_a = Polyline::constant(0.);
+            return;
+        }
         lanes.xfader = line(&[(0., -1.), (handoff - fade, -1.), (handoff, 1.)]);
         lanes.gain_a = line(&[(0., 0.), (handoff - fade, 0.), (handoff, KILL)]);
-        lanes.gain_b = Polyline::constant(trim_b);
         lanes.eq_a.low = line(&[
             (0., 0.),
             ((handoff - 0.25).max(0.), 0.),
@@ -193,16 +205,6 @@ pub(super) fn shape(
                 Polyline::constant(0.)
             };
             lanes.fx_send_a.nodes.dedup_by(|a, b| a.0 == b.0);
-        }
-        if matches!(
-            technique,
-            Technique::DryCut | Technique::DropCut | Technique::ScratchCut
-        ) {
-            // A completed build can hand directly to the new drop. Keep its
-            // buildup intact and avoid an FX tail masking the incoming first kick.
-            lanes.filter_a = neutral().filter_a;
-            lanes.fx_send_a = Polyline::constant(0.);
-            lanes.eq_a.low = line(&[(0., 0.), (handoff - fade, 0.), (handoff, KILL)]);
         }
         if technique == Technique::Spinback {
             // The outgoing deck backspins into B's downbeat: full level until

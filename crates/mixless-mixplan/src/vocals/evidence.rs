@@ -23,7 +23,10 @@ impl Continuation {
 
 fn pulse(t: &TrackAnalysis, sec: f32) -> f32 {
     let grid = crate::grid::Grid(t);
-    let mut bpm = grid.bpm(grid.beat(sec));
+    normalized_pulse(grid.bpm(grid.beat(sec)))
+}
+
+pub(crate) fn normalized_pulse(mut bpm: f32) -> f32 {
     if !bpm.is_finite() || bpm <= 0. {
         return 0.5;
     }

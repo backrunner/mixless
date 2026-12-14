@@ -2,8 +2,7 @@
 use super::{power, Frame, Shape};
 use crate::score::Tonality;
 pub(super) mod envelopes;
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use envelopes::gains;
+use envelopes::Envelopes;
 
 #[derive(Debug)]
 pub(super) enum Rejection {
@@ -142,14 +141,7 @@ pub(super) struct PreparedShared {
 
 #[inline(always)]
 fn eval_fade_exact(fade: super::Fade, u: f32, invert: bool) -> f32 {
-    let v = if fade.end <= fade.start {
-        f32::from(u >= fade.end)
-    } else {
-        let x = ((u - fade.start) / (fade.end - fade.start)).clamp(0., 1.);
-        let inner = -15. + 6. * x;
-        let inner = 10. + x * inner;
-        ((x * x) * x) * inner
-    };
+    let v = fade.at(u);
     if invert {
         1. - v
     } else {
@@ -206,20 +198,7 @@ impl Prepared {
                 max_end = max_end.max(fade.start).max(fade.end);
             }
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-            use std::arch::aarch64::*;
-            let zero = vdupq_n_f32(0.);
-            let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-            let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-            let d0 = vsubq_f32(e0, s0);
-            let st0 = vcleq_f32(d0, zero);
-            let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-            let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-            let d1 = vsubq_f32(e1, s1);
-            let st1 = vcleq_f32(d1, zero);
-            (s0, e0, d0, st0, s1, e1, d1, st1)
-        };
+        let envelopes = Envelopes::new(shape);
         let mut frames = Vec::with_capacity(len);
         let mut prev_melody = [0f32; 2];
         let mut slope_terms = Vec::new();
@@ -248,38 +227,7 @@ impl Prepared {
                 previous = f.u;
                 ([0f32, 0., 0.], [1f32, 1., 1.])
             } else {
-                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                let g = unsafe {
-                    use std::arch::aarch64::*;
-                    let zero = vdupq_n_f32(0.);
-                    let one = vdupq_n_f32(1.);
-                    let pos = vdupq_n_f32(f.u);
-                    let eval = |start: float32x4_t,
-                                end: float32x4_t,
-                                diff: float32x4_t,
-                                step_mask: uint32x4_t,
-                                invert: bool|
-                     -> [f32; 4] {
-                        let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                        let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                        let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                        let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                        let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                        let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                        let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                        let value = vbslq_f32(step_mask, step, smooth);
-                        let value = if invert { vsubq_f32(one, value) } else { value };
-                        let mut out = [0f32; 4];
-                        vst1q_f32(out.as_mut_ptr(), value);
-                        out
-                    };
-                    [
-                        eval(start0, end0, diff0, step0, true),
-                        eval(start1, end1, diff1, step1, false),
-                    ]
-                };
-                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-                let g = gains(shape, f.u);
+                let g = envelopes.at(f.u);
                 if tonality != Tonality::Compatible {
                     let sounding = |d: usize, s: usize| data.sounding[d][s];
                     if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {
@@ -499,20 +447,7 @@ impl Prepared {
             .max(shape[0][1].end)
             .max(shape[1][1].start)
             .max(shape[1][1].end);
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-            use std::arch::aarch64::*;
-            let zero = vdupq_n_f32(0.);
-            let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-            let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-            let d0 = vsubq_f32(e0, s0);
-            let st0 = vcleq_f32(d0, zero);
-            let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-            let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-            let d1 = vsubq_f32(e1, s1);
-            let st1 = vcleq_f32(d1, zero);
-            (s0, e0, d0, st0, s1, e1, d1, st1)
-        };
+        let envelopes = Envelopes::new(shape);
         // Evaluate the drum-independent gates first. A failure rejects all
         // drum variants before the routed power pass.
         // Avoid zeroing 4 KB of stack on every call when Pass 1 may reject early.
@@ -581,38 +516,7 @@ impl Prepared {
                 }
                 continue;
             }
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            let g = unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(f.u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            };
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            let g = gains(shape, f.u);
+            let g = envelopes.at(f.u);
             if tonality != Tonality::Compatible {
                 let sounding = |d: usize, s: usize| data.sounding[d][s];
                 if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {

@@ -618,23 +618,25 @@ fn handoff(
             plan.incoming_source = line(&[(1., input), (end_u, input + tail * ctx.offset_b.rate)]);
             plan.t_out_a = out + tail * ctx.offset_a.rate;
             plan.t_end_b = input + tail * ctx.offset_b.rate;
-            // Route independent deck levels so Track B launches immediately at
-            // full unity gain at `u = 1.` (never muffling an opening vocal)
-            // while Track A's beatless natural tail decays smoothly underneath.
+            // Sample the opening attack on its own time scale. A single step
+            // of the tail grid can span several times the entire 40 ms attack.
             let mut xf_nodes = vec![(0., -1.), (1., -1.)];
             let mut ga_nodes = vec![(0., 0.), (1., 0.)];
             let mut gb_nodes = vec![(0., 0.), (1., 0.)];
-            let attack_u = (0.04 / tail.max(0.25)) * tail_u;
+            let attack = 0.04 / tail.max(0.25);
             let steps = 24usize;
-            for k in 1..=steps {
-                let frac = k as f32 / steps as f32;
+            let mut knots: Vec<_> = (1..=steps).map(|k| k as f32 / steps as f32).collect();
+            knots.extend((1..=8).map(|k| attack * (k as f32 / 8.)));
+            knots.sort_unstable_by(f32::total_cmp);
+            knots.dedup_by_key(|f| (1. + tail_u * *f).to_bits());
+            for frac in knots {
                 let u = 1. + tail_u * frac;
                 let s = frac * frac * (3. - 2. * frac);
                 let ga = (1. - s).powf(1.35);
-                let gb = ((u - 1.) / attack_u.max(1e-3)).clamp(0., 1.);
+                let gb = (frac / attack).min(1.);
                 let routed = crate::part_routing::route([[ga; 4], [gb; 4]]);
                 xf_nodes.push((u, routed.crossfader));
-                ga_nodes.push((u, if k == steps { -96. } else { routed.gain_db }));
+                ga_nodes.push((u, if frac == 1. { -96. } else { routed.gain_db }));
                 gb_nodes.push((u, routed.gain_db));
             }
             plan.lanes.xfader = Polyline { nodes: xf_nodes };
@@ -670,8 +672,7 @@ fn handoff(
             plan.outgoing_source = line(&[(0., start), (1., out)]);
             plan.incoming_source = line(&[(1., input), (1.25, input + beat * ctx.offset_b.rate)]);
             plan.t_end_b = input + beat * ctx.offset_b.rate;
-            plan.lanes.xfader = line(&[(0., -1.), (1. - fade, -1.), (1., 1.)]);
-            plan.lanes.gain_a = line(&[(0., 0.), (1. - fade, 0.), (1., -96.)]);
+            (plan.lanes.xfader, plan.lanes.gain_a) = crate::part_routing::dry_release(1., fade);
             plan.lanes.filter_a.lp_hz = Polyline::constant(20000.);
             plan.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
             // No overlap needs a pitch change. Preserve the incoming user's key.
@@ -691,6 +692,25 @@ fn handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_cut_preserves_the_release_until_the_incoming_downbeat() {
+        for fade in [0.04 / 4., 0.14 / 4.] {
+            let (xf, gain) = crate::part_routing::dry_release(1., fade);
+            let mut previous = 1.;
+            for i in 0..=256 {
+                let t = i as f32 / 256.;
+                let u = 1. - fade * (1. - t);
+                let heard = ((1. - xf.sample(u)) * 0.5).sqrt() * 10f32.powf(gain.sample(u) / 20.);
+                let expected = (std::f32::consts::FRAC_PI_2 * t).cos().powi(2);
+                assert!(heard <= previous && (heard - expected).abs() < 0.002);
+                previous = heard;
+            }
+            assert_eq!(previous, 0.);
+            assert_eq!(xf.sample(1.), 1.);
+            assert_eq!(gain.sample(1.), -96.);
+        }
+    }
 
     #[test]
     fn a_complete_sung_release_can_handoff_inside_a_section_but_a_word_gap_cannot() {
@@ -830,6 +850,12 @@ mod tests {
             assert!(p.failure_reason.is_none());
             assert_eq!(p.t_out_a > 32., expected);
             assert_eq!(p.overlap_end_bar() > p.incoming_start_bar, expected);
+            if expected {
+                let u = 1. + 0.04 / p.clock.sample(1.);
+                let amp = ((1. + p.lanes.xfader.sample(u)) * 0.5).sqrt()
+                    * 10f32.powf(p.lanes.gain_b.sample(u) / 20.);
+                assert!((amp - 1.).abs() < 0.001);
+            }
             let window = p.mix_windows().unwrap();
             assert_eq!(window.outgoing.1 > window.outgoing.0, expected);
         }

@@ -4,7 +4,7 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 46;
+pub const ORDER_VERSION: u32 = 47;
 
 pub use crate::scheduling::OrderPriority;
 pub use mixless_protocol::SetArc;
@@ -53,7 +53,13 @@ fn planned_cost(
         offset_a: Default::default(),
         offset_b: Default::default(),
     });
-    let cost = audible_cost(&plan, a, b, rough, energy);
+    let _scope = crate::level::evidence::Evidence::new(a, b).enter();
+    let mut cost = audible_cost(&plan, a, b, rough, energy);
+    // Apply the same repair surcharge in the initial matrix. Otherwise
+    // each round can choose a new predecessor for the same damaged line.
+    if crate::experience::vocal_fragment(&plan, b) {
+        cost += 1.;
+    }
     #[cfg(feature = "audit")]
     audit::write(
         &format!("pair-{}-{}", a.track_id.0, b.track_id.0),

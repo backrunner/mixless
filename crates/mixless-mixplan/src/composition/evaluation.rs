@@ -124,11 +124,12 @@ pub(super) fn choose(
             {
                 return false;
             }
-            crate::level::routed::with_plan_sources(
+            crate::level::routed::with_projection(
                 scratch,
                 ctx.outgoing,
                 ctx.incoming,
                 Some(sources()),
+                Some(buffers.projection.clone()),
                 || {
                     let overlap = crate::experience::overlap_with_reference(
                         scratch,
@@ -140,7 +141,11 @@ pub(super) fn choose(
                         return false;
                     }
                     if !super::arrival::preserved(scratch, ctx, reference)
-                        || !crate::foreground::preserved_without_melody(scratch, ctx)
+                        || !crate::foreground::preserved_without_melody(
+                            scratch,
+                            ctx,
+                            &buffers.projection,
+                        )
                     {
                         return false;
                     }
@@ -173,11 +178,12 @@ pub(super) fn choose(
         {
             return Eval::Infeasible;
         }
-        crate::level::routed::with_plan_sources(
+        crate::level::routed::with_projection(
             scratch,
             ctx.outgoing,
             ctx.incoming,
             Some(sources()),
+            Some(buffers.projection.clone()),
             || {
                 let overlap = crate::experience::overlap_with_reference(
                     scratch,
@@ -198,7 +204,11 @@ pub(super) fn choose(
                     return Eval::BudgetSkippedPreCheck;
                 }
                 if !super::arrival::preserved(scratch, ctx, reference)
-                    || !crate::foreground::preserved_without_melody(scratch, ctx)
+                    || !crate::foreground::preserved_without_melody(
+                        scratch,
+                        ctx,
+                        &buffers.projection,
+                    )
                 {
                     return Eval::Infeasible;
                 }

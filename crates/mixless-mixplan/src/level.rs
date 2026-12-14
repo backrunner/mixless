@@ -284,30 +284,6 @@ fn compute_controls(
         let db0 = ss(&eq.low, &mut hints[base + 2], u, bracket);
         let db1 = ss(&eq.mid, &mut hints[base + 3], u, bracket);
         let db2 = ss(&eq.high, &mut hints[base + 4], u, bracket);
-        let eq0 = lin(db0);
-        let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
-        let eq2 = if db2 == db1 {
-            eq1
-        } else if db2 == db0 {
-            eq0
-        } else {
-            lin(db2)
-        };
-        let lp = ss(&filter.lp_hz, &mut hints[base + 5], u, bracket);
-        let hp = ss(&filter.hp_hz, &mut hints[base + 6], u, bracket);
-        let (fg0, fg1, fg2) = if lp == 20000. && hp == 20. {
-            (
-                NEUTRAL_FILTER_GAIN[0],
-                NEUTRAL_FILTER_GAIN[1],
-                NEUTRAL_FILTER_GAIN[2],
-            )
-        } else {
-            (
-                filter_gain_band(lp, hp, 0),
-                filter_gain_band(lp, hp, 1),
-                filter_gain_band(lp, hp, 2),
-            )
-        };
         let (src, nearby_idx, nearby_count) = match pre_sources {
             Some(s) => s[d],
             None => {
@@ -316,21 +292,96 @@ fn compute_controls(
                 (src, idx, cnt)
             }
         };
-        Some(routed::Deck {
-            source: src,
+        Some(deck_controls(
+            (src, nearby_idx, nearby_count),
             selected,
-            multiplier: [
-                (g * eq0 * fg0).powi(2),
-                (g * eq1 * fg1).powi(2),
-                (g * eq2 * fg2).powi(2),
-            ],
-            nearby_idx,
-            nearby_count,
-        })
+            g,
+            [db0, db1, db2],
+            crate::cursor::sample_log_with_hint(&filter.lp_hz, &mut hints[base + 5], u),
+            crate::cursor::sample_log_with_hint(&filter.hp_hz, &mut hints[base + 6], u),
+        ))
     };
     let d0 = compute_deck(0, hints);
     let d1 = compute_deck(1, hints);
     [d0, d1]
+}
+
+#[inline]
+fn deck_controls(
+    (src, nearby_idx, nearby_count): routed::SourceDeck,
+    selected: [f32; 4],
+    g: f32,
+    [db0, db1, db2]: [f32; 3],
+    lp: f32,
+    hp: f32,
+) -> routed::Deck {
+    let eq0 = lin(db0);
+    let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+    let eq2 = if db2 == db1 {
+        eq1
+    } else if db2 == db0 {
+        eq0
+    } else {
+        lin(db2)
+    };
+    let (fg0, fg1, fg2) = if lp == 20000. && hp == 20. {
+        (
+            NEUTRAL_FILTER_GAIN[0],
+            NEUTRAL_FILTER_GAIN[1],
+            NEUTRAL_FILTER_GAIN[2],
+        )
+    } else {
+        (
+            filter_gain_band(lp, hp, 0),
+            filter_gain_band(lp, hp, 1),
+            filter_gain_band(lp, hp, 2),
+        )
+    };
+    routed::Deck {
+        source: src,
+        selected,
+        multiplier: [
+            (g * eq0 * fg0).powi(2),
+            (g * eq1 * fg1).powi(2),
+            (g * eq2 * fg2).powi(2),
+        ],
+        nearby_idx,
+        nearby_count,
+    }
+}
+
+#[inline]
+fn projected_controls(
+    p: &MixPlan,
+    u: f32,
+    row: &routed::Knot,
+    src: [routed::SourceDeck; 2],
+) -> routed::Controls {
+    let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
+    std::array::from_fn(|d| {
+        let (power, db) = if d == 0 {
+            if p.outgoing_source.nodes.is_empty() {
+                return None;
+            }
+            (1. - x, row.gain_a)
+        } else {
+            if p.incoming_source.nodes.is_empty() || u + 0.0001 < p.incoming_start_bar {
+                return None;
+            }
+            (x, row.route.gain_db)
+        };
+        if power <= 0. {
+            return None;
+        }
+        Some(deck_controls(
+            src[d],
+            row.route.stems[d].map(|v| v.clamp(0., 1.)),
+            power.sqrt() * lin(db),
+            row.eq[d],
+            20000.,
+            row.cutoff(d),
+        ))
+    })
 }
 
 #[inline]
@@ -525,5 +576,40 @@ pub(crate) fn sanitize(plan: &mut MixPlan) {
         for line in stems.outgoing.iter_mut().chain(stems.incoming.iter_mut()) {
             clamp(line, 0., 1.);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_sweep_and_its_geometric_midpoint_predict_the_same_power() {
+        let a = crate::tests::track(
+            1,
+            120.,
+            "8A",
+            mixless_protocol::SectionLabel::Drop,
+            64,
+            0.9,
+            0.2,
+        );
+        let mut plan = MixPlan {
+            outgoing_source: Polyline {
+                nodes: vec![(0., 0.), (2., 4.)],
+            },
+            ..Default::default()
+        };
+        plan.lanes.xfader = Polyline::constant(-1.);
+        plan.lanes.filter_a.hp_hz = Polyline::constant(20.);
+        plan.lanes.filter_a.lp_hz = Polyline {
+            nodes: vec![(0., 20.), (2., 2000.)],
+        };
+        let power = deck_power(&plan, &a, &a, 1.)[0];
+        assert!(power > 0.);
+        plan.lanes.filter_a.lp_hz = Polyline::constant(plan.lanes.filter_a.lp_hz.sample_log(1.));
+        assert_eq!(power, deck_power(&plan, &a, &a, 1.)[0]);
+        plan.lanes.filter_a.lp_hz = Polyline::constant(1010.);
+        assert!(power < deck_power(&plan, &a, &a, 1.)[0]);
     }
 }

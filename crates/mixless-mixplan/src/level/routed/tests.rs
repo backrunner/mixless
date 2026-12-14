@@ -2,7 +2,7 @@ use super::*;
 use crate::level::{bands, filter_gain, lin, parts, CENTRES};
 use mixless_protocol::{Polyline, SectionLabel, StemMix};
 
-// Original route arithmetic, before factor sharing or sample memoization.
+// Independent route arithmetic with the playback engine’s cutoff interpolation.
 fn reference(
     plan: &MixPlan,
     a: &TrackAnalysis,
@@ -32,7 +32,7 @@ fn reference(
         );
         let g = fader * lin(gain.sample(u));
         let eqs = [eq.low.sample(u), eq.mid.sample(u), eq.high.sample(u)].map(lin);
-        let (lp, hp) = (filter.lp_hz.sample(u), filter.hp_hz.sample(u));
+        let (lp, hp) = (filter.lp_hz.sample_log(u), filter.hp_hz.sample_log(u));
         std::array::from_fn(|i| {
             let f = filter_gain(lp, hp, CENTRES[i]);
             p[i] * (g * eqs[i] * f).powi(2)

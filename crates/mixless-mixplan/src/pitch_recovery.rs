@@ -50,8 +50,8 @@ pub(super) fn arrange(
         ]
         .iter()
         .any(|l| l.sample(end_bar).abs() > 0.001)
-        || plan.lanes.filter_b.lp_hz.sample(end_bar) < 19999.
-        || plan.lanes.filter_b.hp_hz.sample(end_bar) > 20.01
+        || plan.lanes.filter_b.lp_hz.sample_log(end_bar) < 19999.
+        || plan.lanes.filter_b.hp_hz.sample_log(end_bar) > 20.01
         || plan.stem_mix.as_ref().is_some_and(|s| {
             s.incoming
                 .iter()
