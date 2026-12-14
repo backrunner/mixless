@@ -220,21 +220,44 @@ struct Sample {
     b: Levels,
 }
 
+fn chroma_at(t: &TrackAnalysis, sec: f32) -> Option<[f32; 12]> {
+    let idx = t.tonal_frames.partition_point(|f| f.end_sec <= sec);
+    t.tonal_frames
+        .get(idx)
+        .filter(|f| f.start_sec <= sec)
+        .map(|f| f.chroma)
+}
+
 impl Sample {
     fn chroma(&self, a: &TrackAnalysis, b: &TrackAnalysis) -> Option<([f32; 12], [f32; 12])> {
-        let chroma_at = |frames: &[mixless_protocol::TonalFrame], sec: f32| -> Option<[f32; 12]> {
-            let idx = frames.partition_point(|f| f.end_sec <= sec);
-            frames
-                .get(idx)
-                .filter(|f| f.start_sec <= sec)
-                .map(|f| f.chroma)
-        };
-
-        Some((
-            chroma_at(&a.tonal_frames, self.sa)?,
-            chroma_at(&b.tonal_frames, self.sb)?,
-        ))
+        Some((chroma_at(a, self.sa)?, chroma_at(b, self.sb)?))
     }
+}
+
+/// Sustained neighbouring pitch classes are stronger evidence of a clash
+/// than a high collision score from a changing or diffuse chord. Keep the
+/// identity of the pair in the outgoing record's pitch coordinates.
+pub(crate) fn source_tension(
+    plan: &MixPlan,
+    ctx: &crate::PlanContext<'_>,
+    u: f32,
+) -> Option<([usize; 2], f32)> {
+    let mut b = chroma_at(ctx.incoming, plan.source_seconds_at(true, u))?;
+    let a = chroma_at(ctx.outgoing, plan.source_seconds_at(false, u))?;
+    let shift = super::keys::relative(plan.lanes.pitch_a.sample(u), plan.incoming_pitch_at(u));
+    b.rotate_right(shift as usize);
+    let dominant = |c: &[f32; 12]| {
+        let mut best = 0;
+        for i in 1..12 {
+            if c[i] > c[best] {
+                best = i;
+            }
+        }
+        best
+    };
+    let pair = [dominant(&a), dominant(&b)];
+    let d = super::tonal::dissonance(&a, &b)?;
+    (d > super::tonal::DISSONANT).then_some((pair, d))
 }
 
 fn collision(ca: &[f32; 12], cb: &[f32; 12], pa: f32, pb: f32) -> Option<f32> {
@@ -292,7 +315,10 @@ pub(crate) fn audible_tonal_clash_cost(
     if m.observed < 1.0 {
         return 0.;
     }
-    let mean_d = m.planned / m.observed;
+    clash_cost(m.planned / m.observed)
+}
+
+pub(crate) fn clash_cost(mean_d: f32) -> f32 {
     if mean_d >= 0.24 {
         ((mean_d - 0.20) * 1.2).clamp(0.05, 0.30)
     } else {

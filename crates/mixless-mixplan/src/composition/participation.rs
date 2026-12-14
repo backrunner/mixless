@@ -4,8 +4,8 @@ use crate::PlanContext;
 use mixless_protocol::MixPlan;
 
 pub(super) struct Sample {
-    u: f32,
-    parts: [[f32; 4]; 2],
+    pub(super) u: f32,
+    pub(super) parts: [[f32; 4]; 2],
 }
 
 pub(super) fn samples(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<Vec<Sample>> {

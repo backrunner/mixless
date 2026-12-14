@@ -6,6 +6,7 @@ mod cost;
 mod description;
 mod evaluation;
 mod evidence;
+mod harmony;
 mod occupancy;
 mod participation;
 mod phrasing;

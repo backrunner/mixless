@@ -53,6 +53,10 @@ pub(super) fn generate(
 ) -> Vec<evaluation::Candidate> {
     let harmonic = tonality == Tonality::Compatible;
     let costs = search::Costs::new(frames, tonality);
+    let conflicts = participation
+        .filter(|_| harmonic && !manual && !ctx.cues_in.iter().any(|c| c.user_set))
+        .map(|samples| harmony::conflicts(p, ctx, samples))
+        .unwrap_or_default();
     let evidence = crate::evidence::Prepared::new(ctx, true);
     let arrival = crate::drops::peaks(ctx.incoming)
         .iter()
@@ -62,7 +66,7 @@ pub(super) fn generate(
     let candidate = |shape: Shape, local_rejected: &mut search::FxHashSet<_>| {
         // Count the audible overlap, not a reserved playback window.
         costs.get_with_local(&shape, local_rejected).map(|c| {
-            let base = (c / 100.).min(0.1);
+            let base = (c / 100.).min(0.1) + harmony::cost(&conflicts, &shape, reference);
             let upper = participation.as_ref().map_or(n, |samples| {
                 participation::upper(samples, &shape, reference)
             });
@@ -196,6 +200,26 @@ pub(super) fn generate(
         .flatten()
         .filter(|c| seen.insert(search::key(&c.shape)))
         .collect();
+    if !conflicts.is_empty() {
+        let mut rejected = search::FxHashSet::default();
+        for i in 0..result.len() {
+            let shape = result[i].shape;
+            let risk = harmony::cost(&conflicts, &shape, reference);
+            if risk == 0. {
+                continue;
+            }
+            let Some(variant) = harmony::together(shape, p.incoming_start_bar, n) else {
+                continue;
+            };
+            if harmony::cost(&conflicts, &variant, reference) < risk
+                && seen.insert(search::key(&variant))
+            {
+                if let Some(c) = candidate(variant, &mut rejected) {
+                    result.push(c);
+                }
+            }
+        }
+    }
     // Only extend a viable drum-only lead-in. Other seeds can still
     // fail the final routed phrase or vocal checks.
     if result.is_empty() {

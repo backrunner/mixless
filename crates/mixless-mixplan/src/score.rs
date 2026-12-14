@@ -42,7 +42,7 @@ impl ScoreComponents {
 }
 
 mod audible;
-pub(crate) use audible::{audible_tonal_clash_cost, tuning, Tuning};
+pub(crate) use audible::{audible_tonal_clash_cost, clash_cost, source_tension, tuning, Tuning};
 mod keys;
 
 pub(crate) fn window_key_match(
