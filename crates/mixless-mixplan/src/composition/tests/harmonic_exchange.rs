@@ -171,7 +171,7 @@ fn coordinated_bass_is_searched_alongside_the_original_shape() {
             &voices,
             10.,
             2.,
-            Some(&samples),
+            || Some(&samples),
             &duration_reward,
             parallel,
         )

@@ -1116,7 +1116,7 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
                         &voices,
                         0.,
                         6.,
-                        samples.as_deref(),
+                        || samples.as_deref(),
                         &duration_reward,
                         parallel,
                     )

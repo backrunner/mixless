@@ -6,6 +6,7 @@
 /// Persisted orders also fingerprint the actual analyses and all planner options.
 pub const ORDER_VERSION: u32 = 46;
 
+pub use crate::scheduling::OrderPriority;
 pub use mixless_protocol::SetArc;
 
 use crate::{score::audible_tonal_clash_cost, Planner, PlannerOptions};
@@ -126,11 +127,28 @@ pub fn best_cycle_while_cached(
     active: impl Fn() -> bool + Sync,
     cache: Option<&dyn PairCostCache>,
 ) -> Option<Vec<usize>> {
+    best_cycle_while_scheduled(
+        tracks,
+        options,
+        progress,
+        || active().then_some(OrderPriority::Inherit),
+        cache,
+    )
+}
+
+/// Check cancellation and the current host priority before each pair and
+/// each carried departure. A background search can become user-requested
+/// (or yield to playback) without restarting it or changing the search.
+pub fn best_cycle_while_scheduled(
+    tracks: &[&TrackAnalysis],
+    options: &PlannerOptions,
+    progress: impl Fn(usize, usize) + Sync,
+    active: impl Fn() -> Option<OrderPriority> + Sync,
+    cache: Option<&dyn PairCostCache>,
+) -> Option<Vec<usize>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cache = if cfg!(feature = "trace") { None } else { cache };
-    if !active() {
-        return None;
-    }
+    active()?;
     let session = crate::memo::Session::new(tracks);
     let _scope = session.enter();
     let n = tracks.len();
@@ -164,7 +182,7 @@ pub fn best_cycle_while_cached(
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            if !active() {
+            if active().is_none() {
                 return Vec::new();
             }
             let row = tracks
@@ -181,13 +199,11 @@ pub fn best_cycle_while_cached(
             row
         })
         .collect();
-    if !active() {
-        return None;
-    }
+    active()?;
     if n > PLANNED_TRACKS {
         let order = order_by_with_progress(&rough, Some(&energies), &advance);
         advance();
-        return active().then_some(order);
+        return active().map(|_| order);
     }
     let mut pairs = Vec::new();
     for (i, row) in rough.iter().enumerate() {
@@ -202,9 +218,7 @@ pub fn best_cycle_while_cached(
         ..options.clone()
     });
     let costs = parallel::map(pairs.len(), |k| {
-        if !active() {
-            return None;
-        }
+        let _priority = active()?.enter();
         let (i, j) = pairs[k];
         let cost = cache
             .and_then(|c| c.get(i, j))
@@ -228,9 +242,7 @@ pub fn best_cycle_while_cached(
         Some(cost)
     });
     let costs: Vec<_> = costs.into_iter().collect::<Option<_>>()?;
-    if !active() {
-        return None;
-    }
+    active()?;
     let mut cost: Vec<Vec<f32>> = rough
         .iter()
         .map(|row| row.iter().map(|r| 2. + r).collect())
@@ -261,7 +273,7 @@ pub fn best_cycle_while_cached(
     while done.load(Ordering::Relaxed) < total {
         advance();
     }
-    active().then_some(order)
+    active().map(|_| order)
 }
 
 fn order_starts(n: usize) -> usize {

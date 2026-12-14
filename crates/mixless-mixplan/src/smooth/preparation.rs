@@ -124,7 +124,6 @@ pub(super) fn candidate(
         return miss!();
     }
     let prep_bars = bars.round();
-    let prep = build_prep(ctx, begin, prep_bars, rate)?;
     let prepared = PlanContext {
         outgoing: ctx.outgoing,
         incoming: ctx.incoming,
@@ -166,6 +165,9 @@ pub(super) fn candidate(
     if plan.summary.as_ref()?.score <= minimum_score {
         return miss!();
     }
+    // Integrate the solo lead-in only for an overlap that survived fitting.
+    // The overlap uses its destination rates, never the approach curves.
+    let prep = build_prep(ctx, begin, prep_bars, rate)?;
     prepend_curves(ctx, &mut plan, prep, start, prep_bars)?;
     Some(plan)
 }

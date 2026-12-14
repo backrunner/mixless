@@ -5,10 +5,11 @@ use super::{Frame, Shape};
 use crate::PlanContext;
 use mixless_protocol::MixPlan;
 
-pub(super) struct Candidate {
-    pub shape: Shape,
-    pub base: f32,
-    pub lower_cost: f32,
+pub(crate) struct Candidate {
+    pub(super) shape: Shape,
+    pub(super) base: f32,
+    pub(super) lower_cost: f32,
+    pub(super) measured: std::sync::OnceLock<Measurement>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +31,28 @@ pub(crate) enum Outcome<T> {
     Best(T),
     ExceededBudget,
     Infeasible,
+}
+
+pub(super) enum Measurement {
+    Complete(f32, f32, Metrics),
+    Infeasible,
+    // A feasible candidate exceeded this bound. A looser search must
+    // finish measuring it before it can compete.
+    AtLeast(f32),
+}
+
+impl Measurement {
+    fn reuse(&self, cost_cap: f32, cutoff: f32) -> Option<Eval> {
+        match *self {
+            Self::Complete(merit, cost, metrics) if cost < cost_cap && merit < cutoff => {
+                Some(Eval::Better(merit, cost, metrics))
+            }
+            Self::Complete(..) => Some(Eval::FeasibleOverBudget),
+            Self::Infeasible => Some(Eval::Infeasible),
+            Self::AtLeast(limit) if cutoff <= limit => Some(Eval::FeasibleOverBudget),
+            Self::AtLeast(_) => None,
+        }
+    }
 }
 
 enum Eval {
@@ -123,11 +146,11 @@ pub(super) fn choose(
                 },
             )
         };
-    let evaluate_into = |scratch: &mut MixPlan,
-                         buffers: &mut super::render::Scratch,
-                         candidate: &Candidate,
-                         solo_mute_cost: f32,
-                         cutoff: f32|
+    let measure = |scratch: &mut MixPlan,
+                   buffers: &mut super::render::Scratch,
+                   candidate: &Candidate,
+                   solo_mute_cost: f32,
+                   cutoff: f32|
      -> Eval {
         if !crate::melody::preserved_for_shape(&candidate.shape, plan, ctx, n) {
             return Eval::Infeasible;
@@ -217,6 +240,35 @@ pub(super) fn choose(
                 )
             },
         )
+    };
+    let evaluate_into = |scratch: &mut MixPlan,
+                         buffers: &mut super::render::Scratch,
+                         candidate: &Candidate,
+                         solo_mute_cost: f32,
+                         cutoff: f32| {
+        if let Some(hit) = candidate
+            .measured
+            .get()
+            .and_then(|m| m.reuse(cost_cap, cutoff))
+        {
+            return hit;
+        }
+        let result = measure(scratch, buffers, candidate, solo_mute_cost, cutoff);
+        match result {
+            Eval::Better(merit, cost, metrics) => {
+                let _ = candidate
+                    .measured
+                    .set(Measurement::Complete(merit, cost, metrics));
+            }
+            Eval::Infeasible => {
+                let _ = candidate.measured.set(Measurement::Infeasible);
+            }
+            Eval::FeasibleOverBudget => {
+                let _ = candidate.measured.set(Measurement::AtLeast(cutoff));
+            }
+            Eval::BudgetSkippedPreCheck => {}
+        }
+        result
     };
     // When outer parallelism already keeps workers busy, serial evaluation
     // avoids speculative waste and Rayon contention while keeping identical order.
@@ -398,7 +450,13 @@ pub(super) fn choose(
         if !budget_skipped.is_empty() {
             let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
             for idx in budget_skipped {
-                if check_feasible(scratch, &mut final_buffers, &candidates[idx].shape) {
+                let candidate = &candidates[idx];
+                let feasible = match candidate.measured.get() {
+                    Some(Measurement::Infeasible) => false,
+                    Some(_) => true,
+                    None => check_feasible(scratch, &mut final_buffers, &candidate.shape),
+                };
+                if feasible {
                     return Outcome::ExceededBudget;
                 }
             }

@@ -15,9 +15,11 @@ pub(super) fn candidates(
     voices: &[Vec<Fade>; 2],
     protected: f32,
     handoff: f32,
-    participation: Option<&[participation::Sample]>,
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
 ) -> Vec<evaluation::Candidate> {
+    // Most proposed windows fail to produce even one legal shape.
+    // Delay the 1/8-bar power grid until the first viable seed.
+    let samples = std::sync::OnceLock::new();
     generate(
         p,
         ctx,
@@ -29,14 +31,18 @@ pub(super) fn candidates(
         voices,
         protected,
         handoff,
-        participation,
+        || {
+            samples
+                .get_or_init(|| participation::samples(p, ctx, n))
+                .as_deref()
+        },
         duration_reward,
         !cfg!(feature = "trace") && !crate::order::parallel::busy(),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn generate(
+pub(super) fn generate<'a>(
     p: &MixPlan,
     ctx: &PlanContext<'_>,
     tonality: Tonality,
@@ -47,16 +53,21 @@ pub(super) fn generate(
     voices: &[Vec<Fade>; 2],
     protected: f32,
     handoff: f32,
-    participation: Option<&[participation::Sample]>,
+    samples: impl Fn() -> Option<&'a [participation::Sample]> + Sync,
     duration_reward: &(impl Fn(f32) -> f32 + Sync),
     parallel: bool,
 ) -> Vec<evaluation::Candidate> {
     let harmonic = tonality == Tonality::Compatible;
     let costs = search::Costs::new(frames, tonality);
-    let conflicts = participation
-        .filter(|_| harmonic && !manual && !ctx.cues_in.iter().any(|c| c.user_set))
-        .map(|samples| harmony::conflicts(p, ctx, samples))
-        .unwrap_or_default();
+    let measured = std::sync::OnceLock::new();
+    let conflicts = || {
+        measured.get_or_init(|| {
+            samples()
+                .filter(|_| harmonic && !manual && !ctx.cues_in.iter().any(|c| c.user_set))
+                .map(|samples| harmony::conflicts(p, ctx, samples))
+                .unwrap_or_default()
+        })
+    };
     let evidence = crate::evidence::Prepared::new(ctx, true);
     let arrival = crate::drops::peaks(ctx.incoming)
         .iter()
@@ -66,17 +77,24 @@ pub(super) fn generate(
     let candidate = |shape: Shape, local_rejected: &mut search::FxHashSet<_>| {
         // Count the audible overlap, not a reserved playback window.
         costs.get_with_local(&shape, local_rejected).map(|c| {
-            let base = (c / 100.).min(0.1) + harmony::cost(&conflicts, &shape, reference);
-            let upper = participation.as_ref().map_or(n, |samples| {
+            let base = (c / 100.).min(0.1) + harmony::cost(conflicts(), &shape, reference);
+            let upper = samples().map_or(n, |samples| {
                 participation::upper(samples, &shape, reference)
             });
             let lower_cost = base
                 + (duration_reward(n) - duration_reward(upper)).max(0.)
                 + super::short_blend_deficit(upper, n, manual);
+            // Keep these seeds for the variant generators. Even with no
+            // attenuation a sub-bar overlap cannot pass the final gate.
+            let measured = std::sync::OnceLock::new();
+            if !manual && upper < 1. {
+                let _ = measured.set(evaluation::Measurement::Infeasible);
+            }
             evaluation::Candidate {
                 shape,
                 base,
                 lower_cost,
+                measured,
             }
         })
     };
@@ -99,7 +117,16 @@ pub(super) fn generate(
                 consider(&mut local_rejected, shape);
             }
         } else {
-            let tonal = [handoff - 4., handoff, handoff + 4., protected][index].clamp(1., n - 0.5);
+            // Short windows can clamp multiple seeds onto exactly the
+            // same anchor. Keep the first occurrence in search order.
+            let anchors =
+                [handoff - 4., handoff, handoff + 4., protected].map(|u| u.clamp(1., n - 0.5));
+            let tonal = anchors[index];
+            if anchors[..index].contains(&tonal) {
+                return candidates;
+            }
+            let pairs = voices::pairs(voices, tonal, handoff, harmonic);
+            let mut previous = None;
             for drums in [
                 handoff - 4.,
                 handoff - 2.,
@@ -108,6 +135,10 @@ pub(super) fn generate(
                 handoff + 4.,
             ] {
                 let drums = drums.clamp(0.5, n - 0.25);
+                if previous == Some(drums) {
+                    continue;
+                }
+                previous = Some(drums);
                 let mut shape = [[Fade { start: 0., end: n }; 4]; 2];
                 let bass_anchor = (handoff - 0.0625).max(0.25);
                 for (part, anchor, width) in
@@ -117,7 +148,7 @@ pub(super) fn generate(
                     shape[0][part] = Fade { start: anchor, end };
                     shape[1][part] = shape[0][part];
                 }
-                for (voice_out, voice_in) in voices::pairs(voices, tonal, handoff, harmonic) {
+                for &(voice_out, voice_in) in &pairs {
                     let mut shape = shape;
                     shape[0][0] = voice_out;
                     shape[1][0] = voice_in;
@@ -200,18 +231,22 @@ pub(super) fn generate(
         .flatten()
         .filter(|c| seen.insert(search::key(&c.shape)))
         .collect();
+    if result.is_empty() {
+        return result;
+    }
+    let conflicts = conflicts();
     if !conflicts.is_empty() {
         let mut rejected = search::FxHashSet::default();
         for i in 0..result.len() {
             let shape = result[i].shape;
-            let risk = harmony::cost(&conflicts, &shape, reference);
+            let risk = harmony::cost(conflicts, &shape, reference);
             if risk == 0. {
                 continue;
             }
             let Some(variant) = harmony::together(shape, p.incoming_start_bar, n) else {
                 continue;
             };
-            if harmony::cost(&conflicts, &variant, reference) < risk
+            if harmony::cost(conflicts, &variant, reference) < risk
                 && seen.insert(search::key(&variant))
             {
                 if let Some(c) = candidate(variant, &mut rejected) {
@@ -222,10 +257,7 @@ pub(super) fn generate(
     }
     // Only extend a viable drum-only lead-in. Other seeds can still
     // fail the final routed phrase or vocal checks.
-    if result.is_empty() {
-        return result;
-    }
-    let Some(center) = participation.and_then(|samples| {
+    let Some(center) = samples().and_then(|samples| {
         participation::early_exchange(p, ctx, samples, reference, protected, n)
     }) else {
         return result;

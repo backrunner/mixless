@@ -373,10 +373,15 @@ pub(crate) fn continuation(t: &TrackAnalysis, sec: f32) -> Continuation {
     if t.stems.is_none() || sec <= 0.001 || sec >= t.duration_sec - 0.001 {
         return Continuation::Released;
     }
-    if let Some(hit) = crate::level::evidence::with_vocal_index(t, |idx| idx.continuation(t, sec)) {
-        return hit;
+    let measure = || {
+        crate::level::evidence::with_vocal_index(t, |idx| idx.continuation(t, sec))
+            .unwrap_or_else(|| measure_continuation(t, sec))
+    };
+    if cfg!(feature = "trace") {
+        measure()
+    } else {
+        cache::continuation(t, sec, measure)
     }
-    cache::continuation(t, sec, || measure_continuation(t, sec))
 }
 
 fn measure_continuation(t: &TrackAnalysis, sec: f32) -> Continuation {

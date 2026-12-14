@@ -423,3 +423,25 @@ fn an_established_sung_phrase_can_take_over_without_four_bars_of_layered_leads()
     p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(0.);
     assert!(terminal_handoff(&p, &a, &b));
 }
+
+#[test]
+fn closed_fader_edges_match_full_overlap_scan() {
+    let (a, mut p) = fixture(120., 1., 0.);
+    let (b, _) = fixture(120., 0.5, 0.);
+    p.stem_mix.as_mut().unwrap().outgoing = std::array::from_fn(|_| Polyline::constant(1.));
+    let reference = [&a, &b].map(|t| crate::level::reference_power(t).unwrap());
+    for (left, right) in [(0., 16.), (2.03, 13.94), (7.75, 8.25), (3., 15.)] {
+        p.lanes.xfader.nodes = vec![(0., -1.), (left, -1.), (right, 1.), (16., 1.)];
+        p.lanes.xfader.nodes.dedup();
+        let mut full = 0.;
+        for i in 0..128 {
+            let [x, y] = crate::level::deck_power(&p, &a, &b, (i as f32 + 0.5) / 8.);
+            let (x, y) = (x / reference[0], y / reference[1]);
+            if x.min(y) > 0.01 && x.min(y) > (x + y) * 0.01 {
+                full += 0.125;
+            }
+        }
+        assert!(full > 0.);
+        assert_eq!(overlap_with_reference(&p, &a, &b, reference), full);
+    }
+}

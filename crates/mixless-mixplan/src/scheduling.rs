@@ -12,6 +12,30 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
 }
 
+/// Priority of one Best order forecast. Normal uses the default worker
+/// class, never the playback pool or a real-time audio thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderPriority {
+    Inherit,
+    Normal,
+}
+
+impl OrderPriority {
+    pub(crate) fn enter(self) -> Option<Guard> {
+        match self {
+            Self::Inherit => None,
+            Self::Normal => Some(
+                Scheduling {
+                    // QOS_CLASS_DEFAULT on Darwin.
+                    #[cfg(target_os = "macos")]
+                    class: 0x15,
+                }
+                .enter(),
+            ),
+        }
+    }
+}
+
 impl Scheduling {
     pub(crate) fn current() -> Self {
         Self {
@@ -81,6 +105,26 @@ mod tests {
                 assert_eq!(unsafe { qos_class_self() }, 0x15);
             }
             assert_eq!(unsafe { qos_class_self() }, 0x11);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn normal_order_priority_is_scoped_and_propagates_to_nested_workers() {
+        std::thread::spawn(|| {
+            Scheduling { class: 0x11 }.apply();
+            for (priority, expected) in [
+                (OrderPriority::Inherit, 0x11),
+                (OrderPriority::Normal, 0x15),
+                (OrderPriority::Inherit, 0x11),
+            ] {
+                let _scope = priority.enter();
+                assert_eq!(Scheduling::current().class, expected);
+                let classes = crate::order::parallel::map(8, |_| Scheduling::current().class);
+                assert!(classes.into_iter().all(|class| class == expected));
+            }
+            assert_eq!(Scheduling::current().class, 0x11);
         })
         .join()
         .unwrap();

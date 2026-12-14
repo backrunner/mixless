@@ -88,7 +88,7 @@ pub(super) fn repair(
     mut order: Vec<usize>,
     rounds: usize,
     advance: &(impl Fn() + Sync),
-    active: &impl Fn() -> bool,
+    active: &impl Fn() -> Option<OrderPriority>,
 ) -> Option<Vec<usize>> {
     let mut best: Option<(usize, f32, Vec<usize>)> = None;
     // Repair rounds often keep part of the chain. Reuse a forecast only when
@@ -106,9 +106,7 @@ pub(super) fn repair(
         // Revisit the first departure with the closing transition's actual
         // entry. A clean cold start does not prove a clean repeating set.
         for i in 0..=order.len() {
-            if !active() {
-                return None;
-            }
+            let _priority = active()?.enter();
             let (from, to) = (order[i % order.len()], order[(i + 1) % order.len()]);
             let following = order[(i + 2) % order.len()];
             let key = (
@@ -186,7 +184,7 @@ pub(super) fn repair(
             .collect();
         order = super::order_by_with_progress(costs, Some(&energies), &|| {});
     }
-    active().then(|| best.map_or(order, |b| b.2))
+    active().map(|_| best.map_or(order, |b| b.2))
 }
 
 fn cycle_cost(steps: &[f32]) -> f32 {

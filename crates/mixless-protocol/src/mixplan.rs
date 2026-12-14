@@ -117,6 +117,7 @@ impl Polyline {
         }
     }
 
+    #[inline]
     pub fn sample(&self, bar: f32) -> f32 {
         self.interpolate(bar, false)
     }
@@ -124,11 +125,12 @@ impl Polyline {
         self.interpolate(bar, true)
     }
 
+    #[inline]
     fn interpolate(&self, bar: f32, logarithmic: bool) -> f32 {
         let Some(&(first, value)) = self.nodes.first() else {
             return 0.0;
         };
-        if bar <= first {
+        if self.nodes.len() == 1 || bar <= first {
             return value;
         }
         let next = self.nodes.partition_point(|(u, _)| *u <= bar);

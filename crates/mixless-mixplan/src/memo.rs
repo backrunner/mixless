@@ -11,6 +11,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+mod blends;
+pub(crate) use blends::Blend;
 mod key;
 mod weight;
 use key::Key;
@@ -59,6 +61,7 @@ struct TrackCache {
 }
 
 struct Shared {
+    blends: blends::Cache,
     tracks: HashMap<usize, Arc<TrackCache>>,
     values: Mutex<Values>,
     sources: crate::evidence::Sources,
@@ -95,6 +98,7 @@ impl<'a> Session<'a> {
                         .or_insert_with(|| Arc::new(TrackCache::default()));
                 }
                 Arc::new(Shared {
+                    blends: Default::default(),
                     tracks: map,
                     values: Mutex::new(Values::default()),
                     sources: crate::evidence::Sources::default(),

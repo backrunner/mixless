@@ -165,6 +165,7 @@ pub(crate) fn voice_release_after(
 }
 
 pub(crate) use evaluation::{Budget, Metrics, Outcome};
+pub(crate) type Schedules = std::sync::Arc<[evaluation::Candidate]>;
 
 /// Deficit cost when a multi-bar blend (`n >= 4`) collapses below 4 audible
 /// overlap bars after part routing. Monotone non-increasing in `bars` so
@@ -188,7 +189,7 @@ pub(crate) fn arrange(
     tonality: Tonality,
     duration_reward: impl Fn(f32) -> f32 + Sync,
 ) -> Option<Metrics> {
-    match arrange_bounded(p, ctx, tonality, None, duration_reward) {
+    match arrange_bounded(p, ctx, tonality, None, None, duration_reward) {
         Outcome::Best(m) => Some(m),
         Outcome::ExceededBudget | Outcome::Infeasible => None,
     }
@@ -199,6 +200,7 @@ pub(crate) fn arrange_bounded(
     ctx: &PlanContext<'_>,
     tonality: Tonality,
     budget: Option<Budget>,
+    window: Option<crate::memo::Blend>,
     duration_reward: impl Fn(f32) -> f32 + Sync,
 ) -> Outcome<Metrics> {
     let Some(summary) = p.summary.as_ref() else {
@@ -225,51 +227,72 @@ pub(crate) fn arrange_bounded(
             return Outcome::ExceededBudget;
         }
     }
+    let empty = || {
+        if budget.is_some_and(|b| b.legacy_impossible) {
+            Outcome::ExceededBudget
+        } else {
+            Outcome::Infeasible
+        }
+    };
+    let cached = window.as_ref().and_then(crate::memo::Blend::lookup);
+    if cached.as_ref().is_some_and(|c| c.is_empty()) {
+        return empty();
+    }
     let Some(frames) = frames(p, ctx) else {
         return Outcome::Infeasible;
     };
-    let participation = participation::samples(p, ctx, n);
-    let mut voices = [
-        voice_windows(&p.outgoing_source, ctx.outgoing, n, 0.125),
-        voice_windows(&p.incoming_source, ctx.incoming, n, 0.125),
-    ];
-    // A source entrance already at a complete breath can open the voice at
-    // launch. Requiring a second rest later would hide its first whole line.
-    // Natural voice overlap is still checked against the outgoing source.
-    let launch = p.incoming_start_bar;
-    if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch)) {
-        voices[1].push(Fade {
-            start: launch,
-            end: launch,
-        });
-        voices[1].sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-    }
-    let protected = if manual {
-        0.
+    let candidates = if let Some(cached) = cached {
+        cached
     } else {
-        crate::drops::peaks(ctx.outgoing)
-            .into_iter()
-            .filter(|p0| p0.0 < p.t_out_a - 0.05 && p0.1 > p.t_in_a + 0.05)
-            .map(|p0| bar_at(&p.outgoing_source, p0.1))
-            .fold(0f32, f32::max)
+        let mut voices = [
+            voice_windows(&p.outgoing_source, ctx.outgoing, n, 0.125),
+            voice_windows(&p.incoming_source, ctx.incoming, n, 0.125),
+        ];
+        // A source entrance already at a complete breath can open the voice at
+        // launch. Requiring a second rest later would hide its first whole line.
+        // Natural voice overlap is still checked against the outgoing source.
+        let launch = p.incoming_start_bar;
+        if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch)) {
+            voices[1].push(Fade {
+                start: launch,
+                end: launch,
+            });
+            voices[1].sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+        }
+        let protected = if manual {
+            0.
+        } else {
+            crate::drops::peaks(ctx.outgoing)
+                .into_iter()
+                .filter(|p0| p0.0 < p.t_out_a - 0.05 && p0.1 > p.t_in_a + 0.05)
+                .map(|p0| bar_at(&p.outgoing_source, p0.1))
+                .fold(0f32, f32::max)
+        };
+        let Some(handoff) = p.handoff_bar.map(|h| h.clamp(0.5, n - 0.25)) else {
+            return Outcome::Infeasible;
+        };
+        let candidates = seeds::candidates(
+            p,
+            ctx,
+            tonality,
+            &frames,
+            reference,
+            n,
+            manual,
+            &voices,
+            protected,
+            handoff,
+            &duration_reward,
+        );
+        let candidates: Schedules = candidates.into();
+        if let Some(window) = window {
+            window.remember(candidates.clone());
+        }
+        if candidates.is_empty() {
+            return empty();
+        }
+        candidates
     };
-    let Some(handoff) = p.handoff_bar.map(|h| h.clamp(0.5, n - 0.25)) else {
-        return Outcome::Infeasible;
-    };
-    let candidates = seeds::candidates(
-        p,
-        ctx,
-        tonality,
-        &frames,
-        reference,
-        n,
-        manual,
-        &voices,
-        protected,
-        handoff,
-        participation.as_deref(),
-        &duration_reward,
-    );
     match evaluation::choose(
         p,
         ctx,

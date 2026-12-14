@@ -186,6 +186,14 @@ pub(super) fn direct(
     if ride && !carry {
         return None;
     }
+    // No ordinary exit can cut an owed peak short. The release of a
+    // vocal carry is verified later against its actual, earlier handoff.
+    if !explicit_out
+        && !carry
+        && !crate::drops::allows(a, end, end, options.outgoing_entry_sec, true)
+    {
+        return miss!();
+    }
     let part_candidate =
         stem_pair && n >= 4. && (blend || mode == TransitionMode::PhraseBridge && n <= 16.);
     let part_release = part_candidate && crate::phrasing::vocal_release(a, end);
@@ -1164,20 +1172,7 @@ pub(super) fn direct(
         options.outgoing_entry_sec,
         filtered || instant || fx_decision.technique.accent(),
     );
-    if !explicit_out
-        && !carry
-        && !crate::drops::allows(
-            a,
-            if composition_candidate || part_candidate {
-                end
-            } else {
-                start
-            },
-            end,
-            options.outgoing_entry_sec,
-            filtered || instant || fx_decision.technique.accent(),
-        )
-    {
+    if !explicit_out && !carry && !part_candidate && needs_peak_fit {
         return miss!();
     }
     // Releasing A's build into B's drop only works on a shared beat; across
@@ -1317,11 +1312,15 @@ pub(super) fn direct(
     // Use its attainable upper bound while searching; restore the deduction
     // if fitting fails so an ordinary blend cannot inherit this allowance.
     let rank_clash = if composition_candidate { 0. } else { clash };
-    let fitted_score = ranking::Evidence {
-        clash: rank_clash,
-        ..evidence
-    }
-    .score(ctx, options)?;
+    let fitted_score = if rank_clash == clash {
+        raw_score
+    } else {
+        ranking::Evidence {
+            clash: rank_clash,
+            ..evidence
+        }
+        .score(ctx, options)?
+    };
     let clash_allowance = (fitted_score - raw_score).max(0.);
     let score = fitted_score
         - if filtered { 0.10 } else { 0. }
@@ -1618,7 +1617,65 @@ pub(super) fn direct(
             summary.strategy = S::VocalRide;
         }
     }
+    // A budget-pruned fit only needs a second feasibility pass when
+    // the original whole-track envelope could actually be used.
+    let legacy_allowed = |plan: &MixPlan| {
+        if !fitted_bridge {
+            // A part may begin underneath the foreground on a measured downbeat.
+            // Only a successfully fitted arrangement can move its audible phrase
+            // exchange away from the nominal whole-track start/entry.
+            if needs_phrase_fit {
+                return false;
+            }
+            if needs_bass_fit || (!explicit_out && !carry && needs_peak_fit) {
+                return false;
+            }
+            if !crate::vocals::safe_entry(b, bin)
+                || ((!detailed || (!blend && !loop_roll))
+                    && !fade_out_exit
+                    && !crate::vocals::safe_exit(a, end))
+                || (!blend
+                    && !loop_roll
+                    && !explicit_out
+                    && !chop_a
+                    && !crate::continuity::voice_released(a, end))
+            {
+                return false;
+            }
+        }
+        if needs_energy_fit {
+            return false;
+        }
+        // Longer cross-key layers need a measured, strictly separated part fit;
+        // the legacy fixed envelope remains limited to its validated span.
+        if stem_layer && n > 32. && !loop_out {
+            return false;
+        }
+        if layer_entry && boundary_quality(b, bin) < 0.5 {
+            return false;
+        }
+        if !fitted_bridge
+            && !carry
+            && !explicit_out
+            && ((part_release && !crate::phrasing::exit_boundary(a, end))
+                || (part_exchange
+                    && crate::drops::inside_peak(a, plan.outgoing_source.sample(handoff))))
+        {
+            return false;
+        }
+        if !carry
+            && blend
+            && !explicit_in
+            && crate::drops::peaks(b)
+                .iter()
+                .any(|p0| p0.0 >= bin - 0.05 && p0.0 < b_end - 0.05)
+        {
+            return false;
+        }
+        true
+    };
     let mut composed_metrics = None;
+    let mut legacy = None;
     if composed {
         let tonality = crate::score::tonality(
             harmonic,
@@ -1638,10 +1695,8 @@ pub(super) fn direct(
         );
         let raw_score = plan.summary.as_ref()?.score;
         let budget = if minimum_score.is_finite() {
-            let legacy_impossible = needs_phrase_fit
-                || needs_bass_fit
-                || (!explicit_out && !carry && needs_peak_fit)
-                || raw_score - clash_allowance <= minimum_score;
+            let legacy_impossible = raw_score - clash_allowance <= minimum_score
+                || !*legacy.get_or_insert_with(|| legacy_allowed(&plan));
             Some(crate::composition::Budget {
                 limit: (raw_score - minimum_score) + 2e-4,
                 merit_deducted: !explicit_in && !explicit_out,
@@ -1650,9 +1705,22 @@ pub(super) fn direct(
         } else {
             None
         };
-        match crate::composition::arrange_bounded(&mut plan, ctx, tonality, budget, |bars| {
-            ranking::blend_duration_reward(bars, key, rank_clash) / 1.4
-        }) {
+        let window = crate::memo::Blend::new(
+            ctx,
+            &plan,
+            [start_beat, out, input, n, factor],
+            hold,
+            tonality,
+            key,
+        );
+        match crate::composition::arrange_bounded(
+            &mut plan,
+            ctx,
+            tonality,
+            budget,
+            window,
+            |bars| ranking::blend_duration_reward(bars, key, rank_clash) / 1.4,
+        ) {
             crate::composition::Outcome::Best(m) => {
                 composed_metrics = Some(m);
                 composed = true;
@@ -1664,74 +1732,21 @@ pub(super) fn direct(
                 composed = false;
             }
         }
-        if !composed {
-            // A failed fit leaves the original lanes intact. Restore their
-            // normal level checks before evaluating a legacy arrangement.
-            crate::level::compensate(&mut plan, a, b);
-            crate::level::sanitize(&mut plan);
-        }
         if composed && plan.summary.as_ref()?.score <= minimum_score {
             return miss!();
         }
     }
     if !composed {
+        // A failed part fit must still have a safe whole-track entry.
+        if !legacy.unwrap_or_else(|| legacy_allowed(&plan)) {
+            return miss!();
+        }
+        if composition_candidate {
+            // The original lanes were left intact. Restore their level checks.
+            crate::level::compensate(&mut plan, a, b);
+            crate::level::sanitize(&mut plan);
+        }
         plan.summary.as_mut()?.score -= clash_allowance;
-    }
-    // A fitted incoming vocal remains muted until a measured complete rest.
-    // If fitting failed, the original whole-track entry must still be safe.
-    if !composed && !fitted_bridge {
-        // A part may begin underneath the foreground on a measured downbeat.
-        // Only a successfully fitted arrangement can move its audible phrase
-        // exchange away from the nominal whole-track start/entry.
-        if needs_phrase_fit {
-            return miss!();
-        }
-        if needs_bass_fit || (!explicit_out && !carry && needs_peak_fit) {
-            return miss!();
-        }
-        if !crate::vocals::safe_entry(b, bin)
-            || ((!detailed || (!blend && !loop_roll))
-                && !fade_out_exit
-                && !crate::vocals::safe_exit(a, end))
-            || (!blend
-                && !loop_roll
-                && !explicit_out
-                && !chop_a
-                && !crate::continuity::voice_released(a, end))
-        {
-            return miss!();
-        }
-    }
-    if !composed && needs_energy_fit {
-        return miss!();
-    }
-    // Longer cross-key layers need a measured, strictly separated part fit;
-    // the legacy fixed envelope remains limited to its validated span.
-    if !composed && stem_layer && n > 32. && !loop_out {
-        return miss!();
-    }
-    if layer_entry && boundary_quality(b, bin) < 0.5 && !composed {
-        return miss!();
-    }
-    if !composed
-        && !fitted_bridge
-        && !carry
-        && !explicit_out
-        && ((part_release && !crate::phrasing::exit_boundary(a, end))
-            || (part_exchange
-                && crate::drops::inside_peak(a, plan.outgoing_source.sample(handoff))))
-    {
-        return miss!();
-    }
-    if !composed
-        && !carry
-        && blend
-        && !explicit_in
-        && crate::drops::peaks(b)
-            .iter()
-            .any(|p0| p0.0 >= bin - 0.05 && p0.0 < b_end - 0.05)
-    {
-        return miss!();
     }
     if !composed && filtered {
         crate::filtered::arrange(&mut plan, a, b).or_else(|| miss!())?;

@@ -257,11 +257,18 @@ pub(crate) fn preserved_for_shape(
             fader.sqrt() * s * lv / ref_denom
         };
         let count = (n * 32.) as usize;
-        let skip_prefix = if min_start > 0. && (d == 1 || 1. / ref_denom >= 0.9) {
-            ((min_start * 32.).floor() as usize).min(count)
+        // Until its own fade, the incoming melody is exactly muted and
+        // the outgoing melody is unity even if another part is moving.
+        // Leave ample headroom for routing roundoff near the 0.9 test.
+        let fade = shape[d][2];
+        let prefix = if d == 1 || ref_denom <= 1.10 {
+            fade.start.min(fade.end)
+        } else if 1. / ref_denom >= 0.9 {
+            min_start
         } else {
-            0
+            0.
         };
+        let skip_prefix = ((prefix * 32.).floor() as usize).min(count);
         let mut low = n;
         let mut low_idx = count + 1;
         for i in skip_prefix..=count {

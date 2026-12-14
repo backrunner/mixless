@@ -31,7 +31,17 @@ pub(super) fn samples(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<Vec<
 
 pub(super) fn upper(samples: &[Sample], shape: &Shape, reference: [f32; 2]) -> f32 {
     let mut overlap = 0.;
-    for f in samples {
+    let begin = shape[1]
+        .iter()
+        .map(|f| f.start.min(f.end))
+        .fold(f32::INFINITY, f32::min);
+    let end = shape[0]
+        .iter()
+        .map(|f| f.start.max(f.end))
+        .fold(0., f32::max);
+    let first = samples.partition_point(|f| f.u < begin);
+    let last = samples.partition_point(|f| f.u <= end);
+    for f in &samples[first..last.max(first)] {
         let g = gains(shape, f.u);
         let power: [f32; 2] = std::array::from_fn(|d| {
             (0..4).map(|s| f.parts[d][s] * g[d][s].powi(2)).sum::<f32>() / reference[d]

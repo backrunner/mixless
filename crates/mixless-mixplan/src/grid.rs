@@ -4,6 +4,17 @@ use mixless_protocol::TrackAnalysis;
 /// budget. Otherwise a half/double pair just outside the single-deck budget
 /// never reaches the shared-tempo preparation search.
 pub(crate) fn tempo_factor(ratio: f32) -> f32 {
+    // The log-distance ties are at 1 / sqrt(2) and sqrt(2).
+    // Keep the original comparison around both ties and for invalid inputs.
+    if (0.71..=1.41).contains(&ratio) {
+        return 1.;
+    }
+    if (0.01..=0.70).contains(&ratio) {
+        return 2.;
+    }
+    if (1.42..=100.).contains(&ratio) {
+        return 0.5;
+    }
     [1f32, 0.5, 2.]
         .into_iter()
         .min_by(|a, b| (ratio * a).ln().abs().total_cmp(&(ratio * b).ln().abs()))
@@ -26,12 +37,16 @@ impl Grid<'_> {
             120.0
         }
     }
+    #[inline]
     pub fn sec(&self, beat: f32) -> f32 {
         let beats = &self.0.tempo.beats;
         if beats.len() >= 2 {
             let i = (beat.max(0.0).floor() as usize).min(beats.len() - 2);
             return beats[i] + (beat - i as f32) * (beats[i + 1] - beats[i]);
         }
+        self.integrate(beat)
+    }
+    fn integrate(&self, beat: f32) -> f32 {
         let mut pos = 0.0;
         let mut sec = self.0.tempo.downbeats.first().copied().unwrap_or(0.0);
         // Integrate even maps with gaps rather than reading only global_bpm.

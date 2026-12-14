@@ -169,7 +169,28 @@ pub(crate) fn overlap_with_reference(
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     let [ra, rb] = reference;
     let mut audible = 0.;
-    for i in 0..(n * 8.) as usize {
+    // A deck has exactly zero power on the flat, fully closed part of
+    // the fader curve. Retain both interpolation brackets at its edges.
+    let span = &p.lanes.xfader.nodes;
+    let mut first = 0;
+    let mut last = (n * 8.) as usize;
+    if span.len() >= 2 {
+        if span[0].1 == -1. {
+            let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+            first = (edge * 8.).floor() as usize;
+        }
+        if span[span.len() - 1].1 == 1. {
+            let edge = span
+                .iter()
+                .rev()
+                .take_while(|v| v.1 == 1.)
+                .last()
+                .unwrap()
+                .0;
+            last = last.min((edge * 8.).ceil() as usize);
+        }
+    }
+    for i in first..last {
         let u = (i as f32 + 0.5) / 8.;
         let heard = crate::level::deck_power(p, a, b, u);
         let normalized = [heard[0] / ra, heard[1] / rb];

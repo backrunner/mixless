@@ -178,7 +178,7 @@ fn resolves_drum_only_landing() {
             &voices,
             12.,
             9.,
-            parts,
+            || parts,
             &duration_reward,
             parallel,
         )
@@ -225,6 +225,46 @@ fn resolves_drum_only_landing() {
     ) else {
         panic!("missing feasible arrangement")
     };
+    // A carried departure may revisit the same source window with a
+    // tighter or looser score floor. Reapply the floor even on a cache hit.
+    let repeated = run(&frames, Some(&samples), false);
+    let resolve = |candidates: &[evaluation::Candidate], budget| match evaluation::choose(
+        &p,
+        &c,
+        &frames,
+        reference,
+        16.,
+        false,
+        0.,
+        budget,
+        candidates,
+        &duration_reward,
+    ) {
+        Outcome::Best((plan, cost, m)) => Ok((
+            serde_json::to_vec(&plan).unwrap(),
+            cost.to_bits(),
+            m.uncertainty.to_bits(),
+            m.arrival_debt.to_bits(),
+            m.loss_cost.map(f32::to_bits),
+            m.overlap.to_bits(),
+        )),
+        Outcome::Infeasible => Err(false),
+        Outcome::ExceededBudget => Err(true),
+    };
+    for limit in [0.05, 0.3, 1.0, 1e-6] {
+        for legacy_impossible in [true, false] {
+            let budget = Some(evaluation::Budget {
+                limit,
+                merit_deducted: true,
+                legacy_impossible,
+            });
+            let fresh = run(&frames, Some(&samples), false);
+            let expected = resolve(&fresh, budget);
+            assert_eq!(resolve(&serial, budget), expected);
+            assert_eq!(resolve(&repeated, budget), expected);
+        }
+    }
+    assert_eq!(resolve(&repeated, None), resolve(&serial, None));
     assert_eq!(winner.handoff_bar, Some(12.));
     for u in [15.125, 15.375, 15.625] {
         assert!(heard(&winner, 1, 2, u) > 0.9);
@@ -266,7 +306,7 @@ fn resolves_drum_only_landing() {
             &mixed,
             12.,
             9.,
-            parts,
+            || parts,
             &duration_reward,
             false,
         )

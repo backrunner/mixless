@@ -41,6 +41,7 @@ pub struct TempoMap {
 }
 
 impl TempoMap {
+    #[inline]
     pub fn bpm_at_beat(&self, beat: f32) -> f32 {
         self.segments
             .iter()
