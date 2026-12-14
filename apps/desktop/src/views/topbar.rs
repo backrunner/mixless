@@ -163,6 +163,7 @@ impl UiState {
 
         let fx_btn = {
             let on = self.show_fx;
+            let active = crate::fx::activity::active(&self.snapshot);
             let el = gpui::div()
                 .id("fx-toggle")
                 .debug_selector(|| "fx-toggle".into())
@@ -187,8 +188,15 @@ impl UiState {
                 })
                 .text_size(px(9.))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(if on { theme::WARN } else { theme::MUTED })
-                .child("FX");
+                .text_color(if active {
+                    theme::LED_GREEN
+                } else if on {
+                    theme::WARN
+                } else {
+                    theme::MUTED
+                })
+                .child("FX")
+                .tooltip(crate::fx::activity::tooltip(cx.weak_entity()));
             let state = cx.entity();
             el.on_click(move |_ev, _window, cx| {
                 state.update(cx, |s, cx| {

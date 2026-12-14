@@ -71,12 +71,16 @@ fn transition_details_preserve_windows_stages_and_playback_status() {
         assert_eq!(ready.active_stage, None);
         snapshot.decks[out.index()].frame = 15 * 44_100;
         snapshot.decks[out.index()].send = 0.5;
+        snapshot.automix_fx[out.index()].send = Some(mixless_protocol::FxKind::LowCutEcho);
         snapshot.automix_progress = 0.625;
         let active = Transition::new(out, &plan(), &snapshot);
         assert_eq!(active.phase, "Transition 62%");
         assert_eq!(active.status, "Phrase blend");
         assert_eq!(active.active_stage, Some(1));
-        assert!(active.echo.is_some());
+        assert_eq!(
+            active.effects,
+            [format!("{}   Low Cut Echo 50%", label(out))]
+        );
         snapshot.automix_paused = true;
         assert_eq!(Transition::new(out, &plan(), &snapshot).phase, "Paused");
         assert_eq!(Transition::new(out, &plan(), &snapshot).status, "Paused");
@@ -601,4 +605,56 @@ fn manual_transition_chip_and_tooltip_button_restore_automix(cx: &mut TestAppCon
         tip.read_with(cx, |t, _| t.transition.status.clone()),
         "Manual"
     );
+}
+
+#[gpui::test]
+fn cached_deck_header_tracks_fx_with_the_rack_closed(cx: &mut TestAppContext) {
+    struct Header(gpui::Entity<UiState>);
+    impl gpui::Render for Header {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            self.0.update(cx, |s, cx| {
+                s.render_deck_header_cached(DeckId::B, window.viewport_size().width.into(), 1., cx)
+            })
+        }
+    }
+    let (_temp, core, _) = crate::automix::tests::fixture();
+    let state = cx.new(|cx| {
+        let mut s = UiState::new(core, cx);
+        s.show_fx = false;
+        s.automix_active = true;
+        live(&mut s.snapshot, DeckId::B);
+        let b = &mut s.snapshot.decks[1];
+        b.title = Some("First Light (Extended Club Mix)".into());
+        b.artist = Some("Shoreline".into());
+        b.sounding_bpm = 128.;
+        b.automix_cue_frame = Some(0);
+        b.send = 0.46;
+        b.filter_amount = 0.25;
+        s
+    });
+    let (view, cx) = cx.add_window_view(|_, _| Header(state.clone()));
+    for width in [328., 440., 600.] {
+        cx.simulate_resize(size(px(width), px(80.)));
+        for on in [true, false] {
+            state.update(cx, |s, cx| {
+                let fx = &mut s.snapshot.automix_fx[1];
+                fx.send = on.then_some(mixless_protocol::FxKind::LowCutEcho);
+                fx.filter = on;
+                cx.notify();
+            });
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let badge = cx.debug_bounds("auto-fx-B");
+            assert_eq!(badge.is_some(), on);
+            if let Some(badge) = badge {
+                assert!(badge.size.width > px(40.));
+                assert!(badge.right() < px(width - 115.), "{width} {badge:?}");
+                assert!(badge.bottom() <= px(39.));
+            }
+        }
+    }
 }

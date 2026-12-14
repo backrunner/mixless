@@ -25,7 +25,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+pub(crate) use start::OpeningFilter;
+
 pub enum AutomixMsg {
+    OpeningFilter(std::sync::Weak<OpeningFilter>),
     Status(String),
     Preparing(String),
     Planning(String),

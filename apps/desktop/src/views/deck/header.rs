@@ -40,6 +40,7 @@ impl UiState {
             d.artist.clone().unwrap_or_default()
         };
         let title_tip = title.clone();
+        let fx = crate::fx::activity::DeckFx::read(&self.snapshot, deck);
 
         let focus_btn = {
             let el = gpui::div()
@@ -164,18 +165,30 @@ impl UiState {
                     )
                     .child(
                         gpui::div()
-                            .id(("deck-subtitle", deck.index()))
-                            .tooltip({
-                                let subtitle = subtitle.clone();
-                                move |_, cx| cx.new(|_| TextTip(subtitle.clone())).into()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .when(fx.active() && loading.is_none(), |row| {
+                                row.child(fx.badge(deck, cx))
                             })
-                            .text_size(px(10.))
-                            .text_color(if loading.is_some() {
-                                theme::WARN
-                            } else {
-                                theme::MUTED
-                            })
-                            .child(ellipsized_text(subtitle).w_full().h(px(16.))),
+                            .child(
+                                gpui::div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .id(("deck-subtitle", deck.index()))
+                                    .tooltip({
+                                        let subtitle = subtitle.clone();
+                                        move |_, cx| cx.new(|_| TextTip(subtitle.clone())).into()
+                                    })
+                                    .text_size(px(10.))
+                                    .text_color(if loading.is_some() {
+                                        theme::WARN
+                                    } else {
+                                        theme::MUTED
+                                    })
+                                    .child(ellipsized_text(subtitle).w_full().h(px(16.))),
+                            ),
                     ),
             )
             .child(header_right)

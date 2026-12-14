@@ -1,5 +1,6 @@
 //! Effect selection and edit actions. Rendering and parameter mapping are separate.
 
+pub(crate) mod activity;
 mod bar;
 mod editor;
 mod params;

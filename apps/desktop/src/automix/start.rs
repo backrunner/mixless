@@ -3,6 +3,29 @@
 //! frames, so a delayed callback cannot skip the entrance. Engine smoothing
 //! handles the 100 Hz host control updates.
 use super::*;
+use std::sync::atomic::AtomicU32;
+
+/// The opening LPF runs on the host before the engine has a plan. The UI
+/// holds only a weak reference so every exit from fade_in retires the label.
+pub(crate) struct OpeningFilter {
+    deck: DeckId,
+    track: TrackId,
+    amount: AtomicU32,
+}
+
+impl OpeningFilter {
+    pub(crate) fn annotate(&self, snapshot: &mut mixless_protocol::EngineSnapshot) {
+        let d = snapshot.deck(self.deck);
+        let amount = f32::from_bits(self.amount.load(Ordering::Acquire));
+        if d.playing
+            && d.track_id == Some(self.track)
+            && d.filter_amount < -0.001
+            && (d.filter_amount - amount).abs() <= 0.0021
+        {
+            snapshot.automix_fx[self.deck.index()].filter = true;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FadeInPlan {
@@ -259,6 +282,15 @@ pub(super) fn fade_in(
     if plan.duration_sec <= 0. || plan.start_fader >= 0.999 {
         return Ok(seconds);
     }
+    let opening_filter = (plan.filter_amount != 0.).then(|| {
+        let filter = Arc::new(OpeningFilter {
+            deck,
+            track: id,
+            amount: AtomicU32::new(plan.filter_amount.to_bits()),
+        });
+        let _ = tx.send(AutomixMsg::OpeningFilter(Arc::downgrade(&filter)));
+        filter
+    });
     // A pending backward seek is consumed by the next callback; wait until the
     // playhead has actually moved to `frame` so a stale pre-seek position cannot
     // jump the fade straight to full volume.
@@ -285,13 +317,12 @@ pub(super) fn fade_in(
             let fader = plan.start_fader + (1. - plan.start_fader) * ease;
             guarded(core, &active, || {
                 command(core, Command::SetChannelFader { deck, value: fader })?;
-                command(
-                    core,
-                    Command::SetChannelFilter {
-                        deck,
-                        amount: plan.filter_amount * (1. - ease),
-                    },
-                )
+                let amount = plan.filter_amount * (1. - ease);
+                command(core, Command::SetChannelFilter { deck, amount })?;
+                if let Some(filter) = &opening_filter {
+                    filter.amount.store(amount.to_bits(), Ordering::Release);
+                }
+                Ok(())
             })?;
             last = t;
         }
@@ -301,4 +332,34 @@ pub(super) fn fade_in(
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_filter_only_matches_the_playing_source_and_its_own_control() {
+        let mut snapshot = mixless_protocol::EngineSnapshot::default();
+        let filter = OpeningFilter {
+            deck: DeckId::B,
+            track: TrackId(7),
+            amount: AtomicU32::new((-0.277f32).to_bits()),
+        };
+        for (id, playing, amount, expected) in [
+            (7, true, -0.278, true),
+            (7, false, -0.278, false),
+            (8, true, -0.278, false),
+            (7, true, -0.41, false),
+            (7, true, 0., false),
+        ] {
+            snapshot.automix_fx = Default::default();
+            let b = &mut snapshot.decks[1];
+            b.track_id = Some(TrackId(id));
+            b.playing = playing;
+            b.filter_amount = amount;
+            filter.annotate(&mut snapshot);
+            assert_eq!(snapshot.automix_fx[1].filter, expected);
+            assert!(!snapshot.automix_fx[0].filter);
+        }
+    }
 }

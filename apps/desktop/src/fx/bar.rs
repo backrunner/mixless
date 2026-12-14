@@ -16,6 +16,7 @@ impl UiState {
         let on = fx.on;
         let held = self.momentary_fx_active(deck, slot);
         let active = on || held;
+        let automated = self.snapshot.automix_fx[deck.index()].insert == Some(slot);
         let dc = theme::deck_color(deck);
         let kind: SharedString = fx.kind.label().into();
 
@@ -131,8 +132,12 @@ impl UiState {
                     .flex_none()
                     .text_size(px(7.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::MUTED)
-                    .child("MIX"),
+                    .text_color(if automated {
+                        theme::LED_GREEN
+                    } else {
+                        theme::MUTED
+                    })
+                    .child(if automated { "AUTO" } else { "MIX" }),
             )
             .child(gpui::div().flex_none().child(knob(
                 KnobSpec {
@@ -202,6 +207,7 @@ impl UiState {
         cx: &mut gpui::Context<Self>,
         _center_width: f32,
     ) -> gpui::AnyElement {
+        let live = crate::fx::activity::active(&self.snapshot);
         let ch_a = {
             let dc = theme::deck_color(DeckId::A);
             let mut ch_el = gpui::div()
@@ -268,8 +274,16 @@ impl UiState {
                     .justify_center()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::MUTED)
-                    .child("FX"),
+                    .flex_col()
+                    .items_center()
+                    .text_color(if live { theme::LED_GREEN } else { theme::MUTED })
+                    .when(live, |el| {
+                        el.child(gpui::div().text_size(px(8.)).child("AUTO"))
+                    })
+                    .child("FX")
+                    .when(self.snapshot.automix_fx_tail.is_some(), |el| {
+                        el.child(gpui::div().text_size(px(8.)).child("TAIL"))
+                    }),
             )
             .child(ch_b)
             .into_any_element()

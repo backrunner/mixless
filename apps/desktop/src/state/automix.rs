@@ -331,6 +331,7 @@ impl UiState {
         self.automix_status.clear();
         self.automix_plan = None;
         self.automix_rx = None;
+        self.opening_filter = Default::default();
         self.order_menu.open = false;
         self.core.mix_preparation.end_queue_session();
         self.automix_queue = self.core.mix_preparation.queue_view();
@@ -365,6 +366,9 @@ impl UiState {
                 };
                 changed = true;
                 match message {
+                    crate::automix::AutomixMsg::OpeningFilter(filter) => {
+                        self.opening_filter = filter;
+                    }
                     crate::automix::AutomixMsg::Status(status) => {
                         self.automix_loading = false;
                         self.automix_preparation_progress = None;

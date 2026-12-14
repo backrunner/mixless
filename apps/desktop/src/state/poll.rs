@@ -93,7 +93,12 @@ impl UiState {
         for action in super::midi::coalesce(midi_commands) {
             self.apply_midi(action);
         }
-        let snapshot = self.core.engine.snapshot();
+        let mut snapshot = self.core.engine.snapshot();
+        if self.automix_active
+            && let Some(filter) = self.opening_filter.upgrade()
+        {
+            filter.annotate(&mut snapshot);
+        }
         if let Some(DragCtl::Knob {
             ctl: KnobCtl::Stem(deck, stem),
             ..

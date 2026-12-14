@@ -75,6 +75,8 @@ impl<K: PartialEq> CachedSlot<K> {
 struct FxBarKey {
     slots: [[(FxKind, bool, u32); FxSlot::INSERTS.len()]; 2],
     momentary: Option<(DeckId, usize)>,
+    automix_fx: [mixless_protocol::AutomixFx; 2],
+    tail: Option<FxKind>,
     width: u32,
     scale: u32,
 }
@@ -89,6 +91,7 @@ struct TopbarMainKey {
     quantize: bool,
     wave_layout: WaveLayout,
     show_fx: bool,
+    fx_active: bool,
     automix_active: bool,
     automix_loading: bool,
     automix_on: bool,
@@ -121,6 +124,7 @@ struct DeckHeaderKey {
     pitch_bits: u32,
     rate_bits_if_unlocked: u32,
     automix_badge: Option<bool>,
+    effects: crate::fx::activity::DeckFx,
     width: u32,
     scale: u32,
 }
@@ -360,6 +364,8 @@ impl UiState {
                 })
             }),
             momentary: self.momentary_fx_slot(),
+            automix_fx: self.snapshot.automix_fx,
+            tail: self.snapshot.automix_fx_tail,
             width: viewport_width.to_bits(),
             scale: scale.to_bits(),
         };
@@ -382,6 +388,7 @@ impl UiState {
             quantize: self.snapshot.quantize,
             wave_layout: self.wave_layout,
             show_fx: self.show_fx,
+            fx_active: crate::fx::activity::active(&self.snapshot),
             automix_active: self.automix_active,
             automix_loading: self.automix_loading,
             automix_on: self.snapshot.automix_on,
@@ -435,6 +442,7 @@ impl UiState {
             keylock: d.keylock,
             pitch_bits: d.pitch_semitones.to_bits(),
             rate_bits_if_unlocked,
+            effects: crate::fx::activity::DeckFx::read(&self.snapshot, deck),
             automix_badge: (self.automix_active && d.automix_cue_frame.is_some())
                 .then_some(d.playing),
             width: viewport_width.to_bits(),

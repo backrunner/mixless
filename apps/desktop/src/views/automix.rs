@@ -53,7 +53,7 @@ pub(crate) struct Transition {
     parameters: [String; 3],
     stages: Vec<String>,
     active_stage: Option<usize>,
-    echo: Option<String>,
+    effects: Vec<String>,
 }
 
 impl Transition {
@@ -137,18 +137,6 @@ impl Transition {
             .filter(|_| !snapshot.automix_modified)
             .map(|s| s.label.replace(" · ", ", "))
             .collect();
-        let echo = (a.send > 0.001 || b.send > 0.001).then(|| {
-            format!(
-                "{}  {} {:.0}%  /  {} {:.0}%",
-                plan.send_fx
-                    .filter(|_| !snapshot.automix_modified)
-                    .map_or("Send", |fx| fx.kind.label()),
-                label(out),
-                a.send * 100.,
-                label(incoming),
-                b.send * 100.
-            )
-        });
         Self {
             out,
             incoming,
@@ -161,7 +149,7 @@ impl Transition {
             parameters,
             stages,
             active_stage,
-            echo,
+            effects: crate::fx::activity::details(snapshot),
         }
     }
 }

@@ -494,6 +494,7 @@ pub struct UiState {
     pub automix_plan: Option<(DeckId, Arc<mixless_protocol::MixPlan>)>,
     automix_epoch: Arc<AtomicU64>,
     automix_rx: Option<Receiver<crate::automix::AutomixMsg>>,
+    opening_filter: std::sync::Weak<crate::automix::OpeningFilter>,
     automix_retry: Option<std::time::Instant>,
     /// AUTO's start is waiting for analysis or its initial order cache lookup.
     automix_waiting: bool,
@@ -618,6 +619,7 @@ impl UiState {
             automix_plan: None,
             automix_epoch: core.controller_automix_epoch.clone(),
             automix_rx: None,
+            opening_filter: Default::default(),
             automix_retry: None,
             automix_waiting: false,
         }

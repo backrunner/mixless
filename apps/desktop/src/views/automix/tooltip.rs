@@ -204,6 +204,18 @@ impl gpui::Render for AutomixTip {
                         ),
                     ),
                 )
+                .when(!t.effects.is_empty(), |tip| {
+                    tip.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .text_size(px(10.))
+                            .text_color(theme::LED_GREEN)
+                            .child("AutoMix FX")
+                            .children(t.effects.iter().cloned().map(|line| div().child(line))),
+                    )
+                })
                 .when(!t.stages.is_empty(), |tip| {
                     tip.child(
                         div()
@@ -244,15 +256,6 @@ impl gpui::Render for AutomixTip {
                                     )
                                     .child(div().flex_1().min_w_0().child(stage.clone()))
                             })),
-                    )
-                })
-                .when_some(t.echo.as_ref(), |tip, echo| {
-                    tip.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(theme::ACCENT)
-                            .child(echo.clone()),
                     )
                 }),
         )
