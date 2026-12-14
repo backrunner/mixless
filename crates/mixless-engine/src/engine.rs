@@ -170,6 +170,8 @@ pub(crate) struct AudioRt {
 }
 
 struct AtomicFx {
+    /// Cleared even on a same-kind manual edit.
+    automated: AtomicBool,
     /// Host edits invalidate an AutoMix restore, even if the kind is unchanged.
     revision: AtomicU64,
     kind: AtomicU32,

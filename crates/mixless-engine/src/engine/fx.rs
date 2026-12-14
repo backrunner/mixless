@@ -37,6 +37,7 @@ impl AtomicFx {
 
     pub(super) fn restore(&self, saved: &SavedFx) {
         // Callers serialize with host edits through automation.control.
+        self.automated.store(false, Ordering::Release);
         if self.revision.load(Ordering::Acquire) != saved.revision {
             return;
         }
@@ -64,10 +65,12 @@ impl AtomicFx {
         self.mix.store(1.0f32.to_bits(), Ordering::Relaxed);
         self.kind.store(kind as u32, Ordering::Release);
         self.bypass.store(false, Ordering::Release);
+        self.automated.store(true, Ordering::Release);
     }
 
     pub(super) fn new() -> Self {
         Self {
+            automated: AtomicBool::new(false),
             revision: AtomicU64::new(0),
             kind: AtomicU32::new(0),
             mix: AtomicU32::new(0.5f32.to_bits()),
@@ -84,6 +87,7 @@ impl AtomicFx {
     }
 
     pub(super) fn set(&self, params: &FxParams, kind: EffectKind) {
+        self.automated.store(false, Ordering::Release);
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.mix
             .store(params.mix.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);

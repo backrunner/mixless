@@ -165,6 +165,10 @@ impl AutomationRt {
                 out[deck] = build.pcm.get(offset..).unwrap_or_default();
             }
         }
+        auto.drum_decks.store(
+            if out[deck].is_empty() { 0 } else { 1 << deck },
+            Ordering::Release,
+        );
         out
     }
 }

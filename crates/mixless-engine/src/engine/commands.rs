@@ -414,6 +414,7 @@ impl Shared {
                 } else {
                     &self.sends[if slot == FxSlot::SendReverb { 1 } else { 0 }]
                 };
+                effect.automated.store(false, Ordering::Release);
                 effect.bypass.store(on, Ordering::Relaxed);
                 effect.revision.fetch_add(1, Ordering::Release);
             }

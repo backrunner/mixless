@@ -2,6 +2,8 @@
 //! samples and atomics; replaced buffers are reclaimed by the host.
 use super::*;
 use mixless_protocol::{LaneId, MixPlan, MixPlanSummary, Polyline};
+#[path = "automation/activity.rs"]
+mod activity;
 #[path = "automation/drum_build.rs"]
 mod drum_build;
 #[path = "automation/gain.rs"]
@@ -44,6 +46,10 @@ pub(super) struct AutomationShared {
     gain_revision: AtomicU64,
     skip: AtomicBool,
     perf: performance::PerfShared,
+    /// Read-only FX telemetry. No callback locks or plan lookup in snapshots.
+    drum_decks: AtomicU32,
+    send_preset: AtomicBool,
+    send_tail_frames: AtomicU32,
 }
 impl AutomationShared {
     pub(super) fn invalidate_compensation(&self) {
@@ -992,6 +998,10 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|s| s.matches([a, b]))
         });
+        shared.drum_decks.store(0, Ordering::Release);
+        shared
+            .send_preset
+            .store(dense.plan.send_fx.is_some(), Ordering::Release);
         if let Some(old) = published.replace(dense) {
             retired.push(old);
         }
@@ -1448,6 +1458,7 @@ impl Shared {
             }
             if let Some(fx) = &plan.plan.send_fx {
                 let saved = [self.sends[0].save(), self.sends[1].save()];
+                auto.send_tail_frames.store(0, Ordering::Release);
                 self.sends[0].apply_send(fx);
                 // Only the planned tail may colour the transition.
                 self.sends[1].bypass.store(true, Ordering::Release);
@@ -1568,6 +1579,18 @@ impl Shared {
             &rt.rejoin,
             rejoin_alpha,
         );
+        // Follow the actual send controls, including a rejoin ramp. The
+        // return can outlive a send, but never the configured tail window.
+        if let Some(restore) = &rt.send_restore {
+            if self.decks.iter().enumerate().any(|(i, deck)| {
+                cancelled & bit(i, 3) == 0
+                    && deck.playing.load(Ordering::Relaxed)
+                    && deck.send_milli.load(Ordering::Relaxed) > 0
+            }) {
+                auto.send_tail_frames
+                    .store(restore.tail_frames as u32, Ordering::Release);
+            }
+        }
         if rt.rejoin.mask != 0 {
             if rt.elapsed >= plan.total_frames {
                 rt.rejoin = RejoinRt::default();
@@ -1969,6 +1992,11 @@ impl Shared {
         let Some(restore) = rt.send_restore.as_mut() else {
             return;
         };
+        let tail = &self.automation.send_tail_frames;
+        let left = tail.load(Ordering::Relaxed);
+        if left > 0 {
+            tail.store(left.saturating_sub(frames as u32), Ordering::Release);
+        }
         if restore.remaining.is_none() && !self.automation.enabled.load(Ordering::Acquire) {
             restore.remaining = Some(restore.tail_frames);
         }
@@ -2219,6 +2247,77 @@ mod tests {
     }
 
     #[test]
+    fn fx_activity_follows_the_physical_deck_and_manual_ownership_per_lane() {
+        use mixless_protocol::{FxKind, InsertFx, SendFx};
+        for out in [DeckId::A, DeckId::B] {
+            let (engine, mut plan) = setup(out);
+            plan.lanes.fx_send_a = Polyline::constant(0.4);
+            plan.lanes.fx_send_b = Polyline::constant(0.);
+            plan.send_fx = Some(SendFx {
+                kind: FxKind::Echo,
+                beats: 1.,
+                feedback: 0.4,
+                decay_seconds: 2.,
+                tail_seconds: 0.1,
+            });
+            plan.insert_a = Some(InsertFx {
+                kind: FxKind::LoopRoll,
+                beats: 1.,
+                on_bar: 0.,
+            });
+            engine.load_plan_on(plan, out).unwrap();
+            assert_eq!(
+                engine.snapshot().automix_fx,
+                [mixless_protocol::AutomixFx::default(); 2]
+            );
+            for _ in 0..2000 {
+                engine.render_offline(480);
+                if engine.snapshot().automix_progress > 0. {
+                    break;
+                }
+            }
+            let i = out.index();
+            let active = engine.snapshot();
+            assert_eq!(active.automix_fx[i].send, Some(FxKind::Echo));
+            assert_eq!(active.automix_fx[i].insert, Some(INSERT));
+            assert_eq!(active.automix_fx[1 - i].send, None);
+            assert_eq!(active.automix_fx[1 - i].insert, None);
+            assert_eq!(active.automix_fx_tail, None);
+            engine.dispatch(Command::PauseAutomix).unwrap();
+            engine.render_offline(480);
+            assert_eq!(
+                engine.snapshot().automix_fx,
+                [mixless_protocol::AutomixFx::default(); 2]
+            );
+            assert_eq!(engine.snapshot().automix_fx_tail, None);
+            engine.dispatch(Command::ResumeAutomix).unwrap();
+            engine.render_offline(480);
+            assert_eq!(engine.snapshot().automix_fx[i].send, Some(FxKind::Echo));
+            engine
+                .dispatch(Command::SetFxSend {
+                    deck: out,
+                    value: 0.65,
+                })
+                .unwrap();
+            let manual = engine.snapshot();
+            assert_eq!(manual.automix_fx[i].send, None);
+            assert_eq!(manual.automix_fx[i].insert, Some(INSERT));
+            assert_eq!(manual.automix_fx_tail, Some(FxKind::Echo));
+            engine
+                .dispatch(Command::SetFxBypass {
+                    deck: out,
+                    slot: FxSlot::INSERTS[INSERT],
+                    on: false,
+                })
+                .unwrap();
+            assert!(engine.snapshot().decks[i].fx[INSERT].on);
+            assert_eq!(engine.snapshot().automix_fx[i].insert, None);
+            engine.render_offline(6000);
+            assert_eq!(engine.snapshot().automix_fx_tail, None);
+        }
+    }
+
+    #[test]
     fn a_planned_send_tail_is_applied_then_returns_the_user_sends() {
         let (engine, mut plan) = setup(DeckId::A);
         let send = &engine.shared.sends[0];
@@ -2243,6 +2342,7 @@ mod tests {
             decay_seconds: 3.,
             tail_seconds: 1.,
         });
+        plan.lanes.fx_send_a = Polyline::constant(0.4);
         engine.load_plan(plan).unwrap();
         let mut applied = false;
         for _ in 0..2000 {
@@ -2255,12 +2355,17 @@ mod tests {
         }
         assert!(applied, "the planned tail never reached the send");
         assert!(!engine.snapshot().automix_on);
+        assert_eq!(
+            engine.snapshot().automix_fx_tail,
+            Some(mixless_protocol::FxKind::Space)
+        );
         // Still ringing just after the plan, then handed back.
         assert_eq!(
             send.kind.load(Ordering::Relaxed),
             mixless_protocol::FxKind::Space as u32
         );
         engine.render_offline(48000 + 960);
+        assert_eq!(engine.snapshot().automix_fx_tail, None);
         assert_eq!(send.kind.load(Ordering::Relaxed), user);
         assert_eq!(f32::from_bits(send.beats.load(Ordering::Relaxed)), 0.25);
         assert!(!engine.shared.sends[1].bypass.load(Ordering::Relaxed));
@@ -3323,7 +3428,12 @@ mod tests {
             engine.render_offline(512);
             let on = insert.kind.load(Ordering::Acquire) == roll
                 && !insert.bypass.load(Ordering::Acquire);
-            let progress = engine.snapshot().automix_progress;
+            let snap = engine.snapshot();
+            let progress = snap.automix_progress;
+            assert_eq!(
+                snap.automix_fx[0].insert.is_some(),
+                on && snap.automix_on && snap.decks[0].playing
+            );
             // Bar 3 of a 4.25-bar clock is 1.5 s of 2.25 s.
             if progress > 0. && progress < 0.6 {
                 before |= on;

@@ -72,6 +72,10 @@ pub(super) struct PerfShared {
 }
 
 impl PerfShared {
+    pub(super) fn filter_active(&self, index: usize) -> bool {
+        self.active[index].load(Ordering::Acquire) & EnginePerformanceLane::Filter.bit() != 0
+    }
+
     pub(super) fn initialize_callback_lock(&self) {
         for slot in &self.published {
             drop(slot.lock().expect("perf schedule init"));
@@ -313,6 +317,7 @@ mod tests {
         }
         let snap = engine.snapshot();
         let a = snap.deck(DeckId::A);
+        assert!(snap.automix_fx[0].filter);
         assert!(
             a.filter_amount > 0.30,
             "filter riser should track playhead inside engine: {}",
@@ -331,6 +336,7 @@ mod tests {
                 amount: -0.5,
             })
             .unwrap();
+        assert!(!engine.snapshot().automix_fx[0].filter);
         // Render past 1.5s so both windows end.
         for _ in 0..120 {
             engine.render_offline(256);

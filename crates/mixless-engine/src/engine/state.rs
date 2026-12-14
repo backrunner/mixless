@@ -335,7 +335,10 @@ impl Shared {
                 snap.decks[fi].sounding_bpm = snap.decks[mi].sounding_bpm * factor;
             }
         }
+        self.snapshot_automix_fx(&mut snap);
         if self.automation.plan_id.load(Ordering::Acquire) != plan_id {
+            snap.automix_fx = Default::default();
+            snap.automix_fx_tail = None;
             // Publication crossed this read. Keep transport telemetry, but
             // do not let a UI bind its progress to either plan this frame.
             snap.automix_plan_id = 0;
