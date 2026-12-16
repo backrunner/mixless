@@ -1,16 +1,26 @@
 //! Refine a coarse clock against measured attacks in overlapping phrases.
 //! Small tempo changes matter: one percent drift is a whole beat in 100 beats.
-use super::{Frame, tempo};
+use super::{tempo, Frame};
 
 fn score(frames: &[Frame], bpm: f32, phase: f32) -> f32 {
     let period = 60. / bpm;
-    frames
-        .iter()
-        .map(|f| {
-            let distance = (f.time - phase + period * 0.5).rem_euclid(period) - period * 0.5;
-            f.onset * (1. - distance.abs() / 0.035).max(0.)
-        })
-        .sum()
+    let period_f64 = period as f64;
+    let inv_period = 1.0f64 / period_f64;
+    let half = period * 0.5;
+    let offset = half - phase;
+    let inv_win = 1. / 0.035;
+    let mut sum = 0f32;
+    for f in frames {
+        let x = (f.time + offset) as f64;
+        let q = (x * inv_period).floor();
+        let rem = (x - q * period_f64) as f32;
+        let distance = rem - half;
+        let w = 1. - distance.abs() * inv_win;
+        if w > 0. {
+            sum += f.onset * w;
+        }
+    }
+    sum
 }
 
 /// Keep supported anchors only. Interpolated spans must prove their own
@@ -140,6 +150,199 @@ pub(super) fn refine(frames: &[Frame], beats: &mut [f32], bpms: &mut [f32]) {
             *bpm = 60. * (hi - lo) as f32 / (beats[hi] - beats[lo]);
         }
     }
+}
+
+/// Viterbi dynamic-programming elastic beat tracker for live drummers (rock,
+/// country, funk, acoustic pop) and multi-tempo tracks whose local tempo
+/// breathes beyond the 0.3% quantized lock. Never touches already-locked
+/// constant electronic clocks, diffuse noise, or sparse non-percussive tracks.
+pub(super) fn refine_elastic(frames: &[Frame], beats: &mut [f32], bpms: &mut [f32]) -> bool {
+    let n = beats.len();
+    if n < 24 || frames.len() < 128 {
+        return false;
+    }
+    let mut onsets_sorted: Vec<f32> = frames.iter().map(|f| f.onset).collect();
+    let idx90 = onsets_sorted.len() * 9 / 10;
+    let q90 = *onsets_sorted
+        .select_nth_unstable_by(idx90, f32::total_cmp)
+        .1;
+    let idx50 = onsets_sorted.len() / 2;
+    let med = *onsets_sorted[..idx90]
+        .select_nth_unstable_by(idx50, f32::total_cmp)
+        .1;
+    // Diffuse flat flux or near-silence carries no transient attacks to track.
+    if q90 - med < 0.05 {
+        return false;
+    }
+    let scale = (q90 - med).max(1e-4);
+    let inv_scale = 1. / scale;
+    let inv_low_scale = 1. / scale.max(0.1);
+    let mut hint = 0usize;
+    let mut attack_at = |t: f32| -> f32 {
+        let lo_t = t - 0.024;
+        let hi_t = t + 0.024;
+        while hint > 0 && frames[hint - 1].time >= lo_t {
+            hint -= 1;
+        }
+        while hint < frames.len() && frames[hint].time < lo_t {
+            hint += 1;
+        }
+        let mut best = 0f32;
+        for f in &frames[hint..] {
+            if f.time > hi_t {
+                break;
+            }
+            let d = (f.time - t).abs();
+            let w = (1. - d / 0.024).max(0.);
+            let prom = ((f.onset - med) * inv_scale).clamp(0., 3.);
+            let low_d = (f.time - super::tempo::LOW_ONSET_LAG - t).abs();
+            let low_w = (1. - low_d / 0.028).max(0.);
+            let low_prom = (f.low_onset * inv_low_scale).clamp(0., 2.);
+            best = best.max(w * prom + 0.45 * low_w * low_prom);
+        }
+        best
+    };
+
+    const K: usize = 17; // -8..=8 steps covering ±18% of beat period
+    let mut cands = vec![[0f32; K]; n];
+    let mut raw_attacks = vec![[0f32; K]; n];
+    let mut obs = vec![[0f32; K]; n];
+    let mut rigid_score = 0f32;
+    let mut active_beats = 0usize;
+    for k in 0..n {
+        let base_bpm = bpms[(k / 16).min(bpms.len() - 1)].clamp(40., 260.);
+        let period = 60. / base_bpm;
+        let max_off = (0.18 * period).min(0.09);
+        let base_t = beats[k];
+        let mut row_max = 0f32;
+        for s in 0..K {
+            let frac = (s as f32 - (K / 2) as f32) / (K / 2) as f32;
+            let cand_t = (base_t + frac * max_off).max(0.);
+            cands[k][s] = cand_t;
+            let raw = attack_at(cand_t);
+            raw_attacks[k][s] = raw;
+            // Small prior toward the coarse trajectory prevents drift in rests.
+            let val = raw - 0.12 * frac * frac;
+            obs[k][s] = val;
+            row_max = row_max.max(val);
+        }
+        rigid_score += if base_t >= 0. {
+            raw_attacks[k][K / 2]
+        } else {
+            attack_at(base_t)
+        };
+        if row_max > 0.35 {
+            active_beats += 1;
+        }
+    }
+    if active_beats * 2 < n {
+        return false;
+    }
+
+    let mut dp = vec![[f32::NEG_INFINITY; K]; n];
+    let mut back = vec![[0u8; K]; n];
+    dp[0] = obs[0];
+    for k in 1..n {
+        let base_bpm = bpms[(k / 16).min(bpms.len() - 1)].clamp(40., 260.);
+        let expected = 60. / base_bpm;
+        for s in 0..K {
+            let t_cur = cands[k][s];
+            let mut best_val = f32::NEG_INFINITY;
+            let mut best_prev = (K / 2) as u8;
+            for p in 0..K {
+                let dt = t_cur - cands[k - 1][p];
+                if dt <= expected * 0.88 || dt >= expected * 1.12 {
+                    continue;
+                }
+                let rel = (dt - expected) / expected;
+                let penalty = 95.0 * rel * rel;
+                let score = dp[k - 1][p] + obs[k][s] - penalty;
+                if score > best_val {
+                    best_val = score;
+                    best_prev = p as u8;
+                }
+            }
+            dp[k][s] = best_val;
+            back[k][s] = best_prev;
+        }
+    }
+
+    let (best_end, &best_dp) = dp[n - 1]
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    if !best_dp.is_finite() {
+        return false;
+    }
+    let mut path = vec![0usize; n];
+    path[n - 1] = best_end;
+    for k in (1..n).rev() {
+        path[k - 1] = back[k][path[k]] as usize;
+    }
+    let mut elastic_raw = 0f32;
+    let mut proposed = Vec::with_capacity(n);
+    for k in 0..n {
+        let chosen = path[k];
+        let t = cands[k][chosen];
+        elastic_raw += raw_attacks[k][chosen];
+        proposed.push(t);
+    }
+    if proposed.first().is_some_and(|t| *t < 0.)
+        || proposed.windows(2).any(|w| w[1] <= w[0] + 0.08)
+        || elastic_raw < rigid_score * 1.10
+    {
+        return false;
+    }
+    // Light 3-tap binomial smoothing on local beat intervals keeps live-drummer
+    // groove organic without single-beat transient jitter.
+    let mut smoothed = proposed.clone();
+    for k in 1..n - 1 {
+        smoothed[k] = 0.2 * proposed[k - 1] + 0.6 * proposed[k] + 0.2 * proposed[k + 1];
+    }
+    if smoothed.windows(2).any(|w| w[1] <= w[0] + 0.08) {
+        return false;
+    }
+    beats.copy_from_slice(&smoothed);
+    for (i, bpm) in bpms.iter_mut().enumerate() {
+        let lo = i * 16;
+        let hi = (lo + 16).min(beats.len() - 1);
+        if hi > lo {
+            *bpm = 60. * (hi - lo) as f32 / (beats[hi] - beats[lo]);
+        }
+    }
+    true
+}
+
+/// Alignment confidence of an explicit (potentially elastic) beat slice against
+/// local transient attacks, comparing on-beat energy to mid-beat off-phase energy.
+pub(super) fn elastic_pulse_confidence(frames: &[Frame], segment_beats: &[f32]) -> f32 {
+    if segment_beats.len() < 4 || frames.len() < 16 {
+        return 0.;
+    }
+    let sample_at = |t: f32| -> f32 {
+        let lo = frames.partition_point(|f| f.time < t - 0.025);
+        let hi = frames.partition_point(|f| f.time <= t + 0.025);
+        frames[lo..hi]
+            .iter()
+            .map(|f| f.onset * (1. - (f.time - t).abs() / 0.025).max(0.))
+            .fold(0f32, f32::max)
+    };
+    let mut on_sum = 0f32;
+    let mut ctrl_sum = 0f32;
+    for w in segment_beats.windows(2) {
+        let span = (w[1] - w[0]).max(0.1);
+        on_sum += sample_at(w[0]);
+        // Compare against 1/3-beat and 32nd-note off-grid controls so both
+        // quarter-note and straight 8th/16th grooves score cleanly when aligned.
+        let c1 = sample_at(w[0] + 0.375 * span);
+        let c2 = sample_at(w[0] + 0.625 * span);
+        ctrl_sum += 0.5 * (c1 + c2);
+    }
+    if on_sum <= 1e-5 {
+        return 0.;
+    }
+    ((on_sum - ctrl_sum) / on_sum).clamp(0., 1.)
 }
 
 #[cfg(test)]

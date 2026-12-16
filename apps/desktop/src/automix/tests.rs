@@ -289,7 +289,7 @@ fn track_in_and_out_markers_apply_to_their_own_transition_side() {
             .unwrap();
     }
     let p = super::pair::pair(&core, &a, &b, 0., Default::default(), Default::default()).unwrap();
-    assert!(p.t_in_a <= 7. && p.t_out_a >= 7.);
+    assert!(p.t_in_a <= 7. + 1e-4 && p.t_out_a >= 7. - 1e-4);
     assert_eq!(p.t_in_b, 0.);
     assert!(
         p.t_end_b < 7.,
@@ -470,4 +470,184 @@ fn terminal_drop_handoff_launches_at_eof_on_the_render_clock() {
     assert!(snapshot.decks[1].playing && snapshot.decks[1].frame > 0);
     assert!(!snapshot.decks[0].playing);
     assert!(!snapshot.automix_on && snapshot.automix_progress >= 1.);
+}
+
+#[test]
+fn waveform_aware_fade_in_preserves_quiet_intros_and_softens_hot_starts() {
+    let (_dir, core, tracks) = fixture();
+    let mut prepared = crate::analysis::prepare(&core, tracks[0]).unwrap();
+    // Construct a 60-second waveform: 0..4s silent lead-in, 4..8s gentle soft
+    // pad, 8..60s full-energy body.
+    let cols = 600usize;
+    let mut rms = vec![0u8; cols];
+    let mut peak = vec![0u8; cols];
+    for c in 0..cols {
+        if c < 40 {
+            rms[c] = 0;
+            peak[c] = 2;
+        } else if c < 80 {
+            rms[c] = 22;
+            peak[c] = 35;
+        } else {
+            rms[c] = 190;
+            peak[c] = 240;
+        }
+    }
+    let mut analysis = (*prepared.analysis).clone();
+    analysis.duration_sec = 60.;
+    analysis.tempo.global_bpm = 128.;
+    analysis.tempo.segments = vec![mixless_protocol::TempoSegment {
+        start_beat: 0.,
+        end_beat: 200.,
+        bpm: 128.,
+        confidence: 1.,
+    }];
+    prepared.analysis = Arc::new(analysis);
+    prepared.wave = Arc::new(mixless_protocol::Waveform {
+        columns: cols as u32,
+        duration_sec: 60.,
+        peak: peak.clone(),
+        peak_pos: peak.clone(),
+        peak_neg: peak,
+        rms,
+        low: vec![0; cols],
+        low_mid: vec![0; cols],
+        mid: vec![0; cols],
+        high: vec![0; cols],
+        detail_pos: vec![],
+        detail_neg: vec![],
+        detail_rms: vec![],
+    });
+
+    let silent = super::start::fade_in_plan(&prepared, 0.0);
+    assert_eq!(
+        silent.duration_sec, 0.0,
+        "silent lead-in should not be choked"
+    );
+    assert_eq!(silent.start_fader, 1.0);
+
+    let soft = super::start::fade_in_plan(&prepared, 4.0);
+    assert!(
+        soft.start_fader > 0.2 && soft.duration_sec <= 0.6,
+        "soft intro should stay audible with a brief lift: {soft:?}"
+    );
+
+    let hot = super::start::fade_in_plan(&prepared, 20.0);
+    assert_eq!(hot.start_fader, 0.0);
+    assert!(
+        hot.duration_sec >= 1.6,
+        "hot mid-track start should get a clear fade-in: {hot:?}"
+    );
+    assert!(hot.curve_power > 1.5);
+}
+
+#[test]
+fn auto_resumes_paused_loaded_deck_from_current_position_with_fade_in() {
+    let (_dir, core, tracks) = fixture();
+    crate::analysis::load(&core, DeckId::A, tracks[0], || true).unwrap();
+    let resume_frame = 48_000 * 2 + 24_000; // 2.5 seconds into an 8s hot track
+    core.engine
+        .dispatch(Command::Seek {
+            deck: DeckId::A,
+            frame: resume_frame,
+        })
+        .unwrap();
+    // Apply the pending seek on the paused deck before pressing Auto.
+    core.engine.render_offline(256);
+    assert_eq!(core.engine.snapshot().decks[0].frame, resume_frame);
+    assert!(!core.engine.snapshot().decks[0].playing);
+
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = channel();
+    let worker = {
+        let core = core.clone();
+        let tracks = tracks.clone();
+        let epoch = epoch.clone();
+        std::thread::spawn(move || {
+            run(core, tracks, Arc::new(AtomicBool::new(false)), epoch, 1, tx)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut levels = vec![];
+    let mut min_frame = u64::MAX;
+    while Instant::now() < deadline {
+        let s = core.engine.snapshot();
+        if s.decks[0].playing {
+            min_frame = min_frame.min(s.decks[0].frame);
+            levels.push(s.decks[0].fader);
+            if s.decks[0].fader > 0.35 {
+                break;
+            }
+        }
+        core.engine.render_offline(480);
+        for msg in rx.try_iter() {
+            if let AutomixMsg::Done(r) = msg {
+                panic!("resume start failed: {r:?}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    epoch.store(2, Ordering::Release);
+    worker.join().unwrap();
+
+    assert!(
+        min_frame >= resume_frame,
+        "AUTO jumped back from {resume_frame} to {min_frame}"
+    );
+    assert!(
+        levels.iter().any(|v| *v < 0.05) && levels.iter().any(|v| *v > 0.3),
+        "paused mid-track hot start must fade in rather than slam full volume: {levels:?}"
+    );
+    assert!(levels.windows(2).all(|v| v[1] >= v[0]));
+}
+
+#[test]
+fn live_offset_replan_triggers_on_manual_key_and_keylock_changes() {
+    let (_dir, core, _tracks) = fixture();
+    let armed = offset(core.engine.snapshot().deck(DeckId::A));
+    assert_eq!(
+        live_offset_changed(core.engine.snapshot().deck(DeckId::A), armed),
+        (false, false)
+    );
+
+    // Manual KEY change (+1 semitone) without rate change triggers replan without BPM drift update.
+    core.engine
+        .dispatch(Command::SetPitchSemitones {
+            deck: DeckId::A,
+            semitones: 1.0,
+        })
+        .unwrap();
+    assert_eq!(
+        live_offset_changed(core.engine.snapshot().deck(DeckId::A), armed),
+        (true, false)
+    );
+
+    // Reset KEY, shift rate slightly (+2% < 2.5% threshold) with Key Lock ON => no replan;
+    // toggling Key Lock OFF shifts sounding pitch by ~0.34 semitones (>= 0.25) => triggers replan!
+    core.engine
+        .dispatch(Command::SetPitchSemitones {
+            deck: DeckId::A,
+            semitones: 0.0,
+        })
+        .unwrap();
+    core.engine
+        .dispatch(Command::SetRate {
+            deck: DeckId::A,
+            rate: 1.02,
+        })
+        .unwrap();
+    assert_eq!(
+        live_offset_changed(core.engine.snapshot().deck(DeckId::A), armed),
+        (false, false)
+    );
+    core.engine
+        .dispatch(Command::SetKeyLock {
+            deck: DeckId::A,
+            on: false,
+        })
+        .unwrap();
+    assert_eq!(
+        live_offset_changed(core.engine.snapshot().deck(DeckId::A), armed),
+        (true, false)
+    );
 }

@@ -16,6 +16,7 @@ impl UiState {
         let on = fx.on;
         let held = self.momentary_fx_active(deck, slot);
         let active = on || held;
+        let automated = self.snapshot.automix_fx[deck.index()].insert == Some(slot);
         let dc = theme::deck_color(deck);
         let kind: SharedString = fx.kind.label().into();
 
@@ -26,8 +27,9 @@ impl UiState {
                 (DeckId::A, true) | (DeckId::B, false) => "▶",
                 (DeckId::A, false) | (DeckId::B, true) => "◀",
             };
+            let dir_idx = if dir > 0 { 1usize } else { 0usize };
             let el = gpui::div()
-                .id(SharedString::from(format!("fx-{dir}-{:?}-{slot}", deck)))
+                .id(("fx-arrow", (deck.index() * 8 + slot) * 2 + dir_idx))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -49,7 +51,7 @@ impl UiState {
         let kind_btn = {
             let state = cx.entity();
             let el = gpui::div()
-                .id(SharedString::from(format!("fx-kind-{:?}-{slot}", deck)))
+                .id(("fx-kind", deck.index() * 8 + slot))
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -73,8 +75,9 @@ impl UiState {
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(if active { dc } else { theme::MUTED })
                 .overflow_hidden()
+                .whitespace_nowrap()
                 .hover(|s| s.bg(theme::PANEL_RAISED))
-                .child(kind.clone());
+                .child(gpui::div().min_w_0().truncate().child(kind.clone()));
             el.on_click(move |_ev, _window, cx| {
                 state.update(cx, |s, cx| {
                     s.toggle_fx(deck, slot);
@@ -90,7 +93,7 @@ impl UiState {
                 cx.notify();
             });
             gpui::div()
-                .id(SharedString::from(format!("fx-hold-{:?}-{slot}", deck)))
+                .id(("fx-hold", deck.index() * 8 + slot))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -129,8 +132,12 @@ impl UiState {
                     .flex_none()
                     .text_size(px(7.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::MUTED)
-                    .child("MIX"),
+                    .text_color(if automated {
+                        theme::LED_GREEN
+                    } else {
+                        theme::MUTED
+                    })
+                    .child(if automated { "AUTO" } else { "MIX" }),
             )
             .child(gpui::div().flex_none().child(knob(
                 KnobSpec {
@@ -200,6 +207,7 @@ impl UiState {
         cx: &mut gpui::Context<Self>,
         _center_width: f32,
     ) -> gpui::AnyElement {
+        let live = crate::fx::activity::active(&self.snapshot);
         let ch_a = {
             let dc = theme::deck_color(DeckId::A);
             let mut ch_el = gpui::div()
@@ -248,6 +256,7 @@ impl UiState {
             .id("fxbar")
             .flex()
             .flex_none()
+            .w_full()
             .items_center()
             .h(px(68.))
             .gap_2()
@@ -265,8 +274,16 @@ impl UiState {
                     .justify_center()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::MUTED)
-                    .child("FX"),
+                    .flex_col()
+                    .items_center()
+                    .text_color(if live { theme::LED_GREEN } else { theme::MUTED })
+                    .when(live, |el| {
+                        el.child(gpui::div().text_size(px(8.)).child("AUTO"))
+                    })
+                    .child("FX")
+                    .when(self.snapshot.automix_fx_tail.is_some(), |el| {
+                        el.child(gpui::div().text_size(px(8.)).child("TAIL"))
+                    }),
             )
             .child(ch_b)
             .into_any_element()
@@ -275,7 +292,7 @@ impl UiState {
 
 fn div_fx_edit(deck: DeckId, slot: usize, cx: &mut gpui::Context<UiState>) -> gpui::AnyElement {
     gpui::div()
-        .id(SharedString::from(format!("fx-edit-{deck:?}-{slot}")))
+        .id(("fx-edit", deck.index() * 8 + slot))
         .text_size(px(9.))
         .text_color(theme::MUTED)
         .cursor_pointer()

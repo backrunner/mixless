@@ -212,7 +212,7 @@ fn bundled_models() -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaveLayout {
     Top,
@@ -295,6 +295,58 @@ pub enum FaderCtl {
 }
 
 impl KnobCtl {
+    pub fn element_key(self) -> usize {
+        use crate::fx::FxParam;
+        use crate::master::MasterParam;
+        match self {
+            KnobCtl::Stem(d, s) => 1 + d.index() * 4 + s.index(),
+            KnobCtl::Master => 16,
+            KnobCtl::MasterGain => 17,
+            KnobCtl::Key(d) => 18 + d.index(),
+            KnobCtl::Trim(d) => 20 + d.index(),
+            KnobCtl::Gain(d) => 22 + d.index(),
+            KnobCtl::Balance(d) => 24 + d.index(),
+            KnobCtl::Filter(d) => 26 + d.index(),
+            KnobCtl::Resonance(d) => 28 + d.index(),
+            KnobCtl::Eq(d, b) => 30 + d.index() * 3 + b.index(),
+            KnobCtl::FxMix(d, s) => 40 + d.index() * 8 + s,
+            KnobCtl::FxParam(d, s, p) => {
+                let p_idx = match p {
+                    FxParam::Rate => 0,
+                    FxParam::Feedback => 1,
+                    FxParam::Depth => 2,
+                    FxParam::Drive => 3,
+                    FxParam::Decay => 4,
+                    FxParam::Size => 5,
+                    FxParam::Damping => 6,
+                };
+                60 + (d.index() * 8 + s) * 8 + p_idx
+            }
+            KnobCtl::MasterProcessor(p) => {
+                let p_idx = match p {
+                    MasterParam::Frequency(b) => b,
+                    MasterParam::EqGain(b) => 16 + b,
+                    MasterParam::Q(b) => 32 + b,
+                    MasterParam::Threshold => 48,
+                    MasterParam::Ratio => 49,
+                    MasterParam::Knee => 50,
+                    MasterParam::Attack => 51,
+                    MasterParam::Release => 52,
+                    MasterParam::Makeup => 53,
+                    MasterParam::GateThreshold => 54,
+                    MasterParam::GateRatio => 55,
+                    MasterParam::Range => 56,
+                    MasterParam::GateAttack => 57,
+                    MasterParam::Hold => 58,
+                    MasterParam::GateRelease => 59,
+                    MasterParam::Ceiling => 60,
+                    MasterParam::LimiterRelease => 61,
+                };
+                256 + p_idx
+            }
+        }
+    }
+
     pub fn range(self) -> (f32, f32, f32) {
         match self {
             KnobCtl::Stem(_, _) => (0., 1., 0.01),
@@ -313,6 +365,13 @@ impl KnobCtl {
 }
 
 impl FaderCtl {
+    pub fn element_key(self) -> usize {
+        match self {
+            Self::Tempo(d) => d.index(),
+            Self::Channel(d) => 2 + d.index(),
+        }
+    }
+
     pub fn reset_value(self) -> f32 {
         match self {
             Self::Tempo(_) => 1.0,
@@ -332,6 +391,9 @@ pub struct UiState {
     pub library_view: gpui::Entity<crate::views::library::LibraryView>,
     pub library_previews: crate::wave::preview::PreviewStore,
     pub library_key: Option<crate::views::library::LibraryKey>,
+    pub(crate) panels: crate::views::cached::PanelViews,
+    pub(crate) deck_tracks: [Option<Track>; 2],
+    deck_tracks_key: ([Option<TrackId>; 2], usize, u64),
     library_refresh: library_refresh::LibraryRefresh,
     library_order: library_order::LibraryOrder,
     pub track_scroll: gpui::UniformListScrollHandle,
@@ -421,7 +483,7 @@ pub struct UiState {
     pub(crate) automix_tracks: Vec<TrackId>,
     automix_order_selection: automix::OrderSelection,
     pub(crate) automix_queue: crate::automix::QueueView,
-    /// The list as AUTO plays it in BEST order: (source list, order, rows).
+    /// Reordered library rows for the Best preview or active playback queue.
     best_rows: std::cell::RefCell<Option<(Arc<Vec<Track>>, Vec<TrackId>, Arc<Vec<Track>>)>>,
     pub automix_shuffle: Arc<std::sync::atomic::AtomicBool>,
     pub automix_status: String,
@@ -432,6 +494,7 @@ pub struct UiState {
     pub automix_plan: Option<(DeckId, Arc<mixless_protocol::MixPlan>)>,
     automix_epoch: Arc<AtomicU64>,
     automix_rx: Option<Receiver<crate::automix::AutomixMsg>>,
+    opening_filter: std::sync::Weak<crate::automix::OpeningFilter>,
     automix_retry: Option<std::time::Instant>,
     /// AUTO's start is waiting for analysis or its initial order cache lookup.
     automix_waiting: bool,
@@ -451,10 +514,14 @@ impl UiState {
         let artwork_fetch = artwork_fetch::ArtworkFetch::start(core.clone());
         let album_fetch = album_fetch::AlbumFetch::start(core.clone());
         let owner = cx.entity().downgrade();
+        let panels = crate::views::cached::PanelViews::new(owner.clone(), cx);
         let library_view = cx.new(|_| crate::views::library::LibraryView { owner });
         Self {
             library_view,
             library_key: None,
+            panels,
+            deck_tracks: [None, None],
+            deck_tracks_key: ([None, None], 0, 0),
             library_order: library_order::LibraryOrder::default(),
             track_scroll: gpui::UniformListScrollHandle::new(),
             playlist_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(48.)),
@@ -552,9 +619,38 @@ impl UiState {
             automix_plan: None,
             automix_epoch: core.controller_automix_epoch.clone(),
             automix_rx: None,
+            opening_filter: Default::default(),
             automix_retry: None,
             automix_waiting: false,
         }
+    }
+
+    pub(crate) fn refresh_deck_tracks(&mut self) {
+        let ids = [
+            self.snapshot.decks[0].track_id,
+            self.snapshot.decks[1].track_id,
+        ];
+        let ptr = Arc::as_ptr(&self.tracks) as usize;
+        let key = (ids, ptr, self.analysis_revision);
+        if self.deck_tracks_key == key {
+            return;
+        }
+        self.deck_tracks_key = key;
+        for i in 0..2 {
+            self.deck_tracks[i] = ids[i]
+                .and_then(|id| self.tracks.iter().find(|t| t.id == id))
+                .cloned();
+        }
+    }
+
+    pub(crate) fn deck_track(&self, deck: DeckId) -> Option<&Track> {
+        let id = self.snapshot.decks[deck.index()].track_id?;
+        if let Some(cached) = self.deck_tracks[deck.index()].as_ref()
+            && cached.id == id
+        {
+            return Some(cached);
+        }
+        self.tracks.iter().find(|t| t.id == id)
     }
 
     /// State that must track the display's VSync rather than a wall-clock

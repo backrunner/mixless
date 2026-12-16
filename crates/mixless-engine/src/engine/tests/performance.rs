@@ -201,11 +201,9 @@ fn audio_callback_budget() {
             let start = std::time::Instant::now();
             engine.shared.process_block(&mut rt, &mut output, 2);
             timings.push(start.elapsed().as_secs_f64());
-            assert!(
-                output
-                    .iter()
-                    .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
-            );
+            assert!(output
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= 1.0));
         }
         if brake {
             assert!(engine.snapshot().decks.iter().all(|d| d.playing && d.brake));

@@ -9,7 +9,9 @@ fn line(p: &Polyline) -> usize {
     p.nodes.capacity() * std::mem::size_of::<(f32, f32)>()
 }
 
-fn plan(p: &MixPlan) -> usize {
+/// Heap capacity of this plan's curves, stages and text in bytes.
+/// Excludes the inline MixPlan and allocator metadata.
+pub fn plan(p: &MixPlan) -> usize {
     // Exhaustive destructuring makes future heap-owning fields an audit point.
     let MixPlan {
         stem_mix,
@@ -36,6 +38,7 @@ fn plan(p: &MixPlan) -> usize {
         requires_stems: _,
         send_fx: _,
         insert_a: _,
+        drum_build: _,
         incoming_varispeed: _,
     } = p;
     let AutomationLanes {

@@ -55,7 +55,7 @@ pub fn run() -> bool {
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(820.)
         .max(540.);
-    gpui::Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         let core = crate::state::app_core();
         let preview_device = if scene.starts_with("controller-connected") {
             let name = std::env::var("MIXLESS_PREVIEW_MIDI_INPUT")
@@ -104,145 +104,153 @@ pub fn run() -> bool {
             async {}
         })
         .detach();
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(width), px(height)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("mixless Preferences".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(gpui::point(
-                            px(16.),
-                            px((TITLEBAR_HEIGHT - 14.) / 2.),
-                        )),
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(720.), px(540.))),
+        let window_scene = scene.clone();
+        let window_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(width), px(height)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("mixless Preferences".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(gpui::point(
+                        px(16.),
+                        px((TITLEBAR_HEIGHT - 14.) / 2.),
+                    )),
                     ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let mut state = Preferences::new(core, cx);
-                        // Freeze scan states for reproducible native rendering.
-                        state.job = None;
-                        state.devices = devices;
-                        state.storage = storage;
-                        if scene == "storage-loading" {
-                            state.storage_scan = storage_page::ScanState::Running;
+                }),
+                window_min_size: Some(size(px(720.), px(540.))),
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|cx| {
+                    let mut state = Preferences::new(core, cx);
+                    // Freeze scan states for reproducible native rendering.
+                    state.job = None;
+                    state.devices = devices;
+                    state.storage = storage;
+                    if window_scene == "storage-loading" {
+                        state.storage_scan = storage_page::ScanState::Running;
+                    }
+                    state.tab = match window_scene.as_str() {
+                        "general" => Tab::General,
+                        "audio" | "audio-options" | "audio-details" => Tab::Audio,
+                        "storage" | "storage-loading" => Tab::Storage,
+                        _ => Tab::Midi,
+                    };
+                    if state.tab == Tab::Midi {
+                        state.selected_preset = state
+                            .hub()
+                            .ok()
+                            .and_then(|h| h.presets().first().map(|p| p.id.clone()));
+                        if let Some(device) = preview_device {
+                            state.controller_device = Some(device.id.clone());
+                            state.controller_devices = vec![device];
+                            state.bindings = state.hub().expect("controllers").bindings();
                         }
-                        state.tab = match scene.as_str() {
-                            "general" => Tab::General,
-                            "audio" | "audio-options" | "audio-details" => Tab::Audio,
-                            "storage" | "storage-loading" => Tab::Storage,
-                            _ => Tab::Midi,
-                        };
-                        if state.tab == Tab::Midi {
-                            state.selected_preset = state
-                                .hub()
-                                .ok()
-                                .and_then(|h| h.presets().first().map(|p| p.id.clone()));
-                            if let Some(device) = preview_device {
-                                state.controller_device = Some(device.id.clone());
-                                state.controller_devices = vec![device];
-                                state.bindings = state.hub().expect("controllers").bindings();
-                            }
+                        state.select_midi_target(MidiTarget::Play { deck: DeckId::A });
+                    }
+                    state.controller_advanced =
+                        window_scene.ends_with("details") && state.tab == Tab::Midi;
+                    if window_scene.starts_with("adapter-") {
+                        let path = std::env::var_os("MIXLESS_PREVIEW_PRESET")
+                            .map(PathBuf::from)
+                            .expect("Set MIXLESS_PREVIEW_PRESET for an adapter scene");
+                        let hub = state.hub().expect("preview controllers");
+                        let report = hub.preview_import(&path).expect("valid preview package");
+                        if window_scene == "adapter-import" {
+                            state.import_preview = Some(Arc::new(report));
+                        } else {
+                            state.selected_preset =
+                                Some(hub.accept_import(report).expect("import preview package"));
                             state.select_midi_target(MidiTarget::Play { deck: DeckId::A });
                         }
-                        state.controller_advanced =
-                            scene.ends_with("details") && state.tab == Tab::Midi;
-                        if scene.starts_with("adapter-") {
-                            let path = std::env::var_os("MIXLESS_PREVIEW_PRESET")
-                                .map(PathBuf::from)
-                                .expect("Set MIXLESS_PREVIEW_PRESET for an adapter scene");
-                            let hub = state.hub().expect("preview controllers");
-                            let report = hub.preview_import(&path).expect("valid preview package");
-                            if scene == "adapter-import" {
-                                state.import_preview = Some(Arc::new(report));
-                            } else {
-                                state.selected_preset = Some(
-                                    hub.accept_import(report).expect("import preview package"),
-                                );
-                                state.select_midi_target(MidiTarget::Play { deck: DeckId::A });
-                            }
-                        }
-                        if scene == "preset-import-batch" {
-                            let paths: Vec<PathBuf> = serde_json::from_str(
-                                &std::env::var("MIXLESS_PREVIEW_PRESETS")
-                                    .expect("Set MIXLESS_PREVIEW_PRESETS for batch import review"),
-                            )
-                            .expect("JSON array of preset paths");
-                            state.import_batch = Some(
-                                state
-                                    .hub()
-                                    .expect("preview controllers")
-                                    .preview_imports(&paths)
-                                    .expect("preview batch")
-                                    .into(),
-                            );
-                        }
-                        if scene == "controller-calibration" {
-                            let hub = state.hub().expect("offline preview controllers");
-                            hub.upsert(MidiBinding {
-                                device_id: None,
-                                address: Some(mixless_controllers::MidiAddress::Cc14 {
-                                    channel: 0,
-                                    msb: 1,
-                                    lsb: 33,
-                                }),
-                                inverted: false,
-                                sensitivity: 1.,
-                                ticks_per_revolution: None,
-                                pickup: false,
-                                kind: MidiSourceKind::Cc,
+                    }
+                    if window_scene == "preset-import-batch" {
+                        let paths: Vec<PathBuf> = serde_json::from_str(
+                            &std::env::var("MIXLESS_PREVIEW_PRESETS")
+                                .expect("Set MIXLESS_PREVIEW_PRESETS for batch import review"),
+                        )
+                        .expect("JSON array of preset paths");
+                        state.import_batch = Some(
+                            state
+                                .hub()
+                                .expect("preview controllers")
+                                .preview_imports(&paths)
+                                .expect("preview batch")
+                                .into(),
+                        );
+                    }
+                    if window_scene == "controller-calibration" {
+                        let hub = state.hub().expect("offline preview controllers");
+                        hub.upsert(MidiBinding {
+                            device_id: None,
+                            address: Some(mixless_controllers::MidiAddress::Cc14 {
                                 channel: 0,
-                                number: 1,
-                                target: MidiTarget::CueMix,
-                                mode: MidiControlMode::Absolute,
-                            })
-                            .expect("save synthetic preview source");
-                            state.controller_device = Some("offline-calibration-fixture".into());
-                            state.midi.enabled = true;
-                            state.midi.input_ids = Some(vec!["offline-calibration-fixture".into()]);
-                            state.selected_preset = None;
-                            state.bindings = hub.bindings();
-                            state.select_midi_target(MidiTarget::CueMix);
-                            state.mapping_calibration_open = true;
+                                msb: 1,
+                                lsb: 33,
+                            }),
+                            inverted: false,
+                            sensitivity: 1.,
+                            ticks_per_revolution: None,
+                            pickup: false,
+                            kind: MidiSourceKind::Cc,
+                            channel: 0,
+                            number: 1,
+                            target: MidiTarget::CueMix,
+                            mode: MidiControlMode::Absolute,
+                        })
+                        .expect("save synthetic preview source");
+                        state.controller_device = Some("offline-calibration-fixture".into());
+                        state.midi.enabled = true;
+                        state.midi.input_ids = Some(vec!["offline-calibration-fixture".into()]);
+                        state.selected_preset = None;
+                        state.bindings = hub.bindings();
+                        state.select_midi_target(MidiTarget::CueMix);
+                        state.mapping_calibration_open = true;
+                    }
+                    state.audio_details_open = window_scene == "audio-details";
+                    state
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let window = window_task.await.expect("open settings preview");
+            cx.update(|cx| {
+                // Measure the production controls before seeding an open menu. The
+                // locked desktop may suspend display-link frames, so the complete scene
+                // must be ready for the window's first native presentation.
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .expect("measure preview");
+                window
+                    .update(cx, |state, window, cx| {
+                        match scene.as_str() {
+                            "audio-options" => state.toggle_selector(Selector::Buffer, window, cx),
+                            "preset-options" => {
+                                state.toggle_selector(Selector::MidiPreset, window, cx)
+                            }
+                            "preset-actions" => {
+                                state.toggle_selector(Selector::PresetActions, window, cx)
+                            }
+                            _ => {}
                         }
-                        state.audio_details_open = scene == "audio-details";
-                        state
+                        cx.notify();
                     })
-                },
-            )
-            .expect("open settings preview");
-        // Measure the production controls before seeding an open menu. The
-        // locked desktop may suspend display-link frames, so the complete scene
-        // must be ready for the window's first native presentation.
-        cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear();
+                    .expect("prepare preview scene");
+                cx.activate(true);
+            });
         })
-        .expect("measure preview");
-        window
-            .update(cx, |state, window, cx| {
-                match scene.as_str() {
-                    "audio-options" => state.toggle_selector(Selector::Buffer, window),
-                    "preset-options" => state.toggle_selector(Selector::MidiPreset, window),
-                    "preset-actions" => state.toggle_selector(Selector::PresetActions, window),
-                    _ => {}
-                }
-                cx.notify();
-            })
-            .expect("prepare preview scene");
-        cx.activate(true);
+        .detach();
     });
     true
 }

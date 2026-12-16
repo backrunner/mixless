@@ -153,8 +153,15 @@ fn sequence_carries_entries_and_offsets_and_reuses_the_published_decisions() {
             assert!(Arc::ptr_eq(&a.plan, &b.plan));
         }
     }
+    assert!(core.mix_preparation.recent_strategies().is_empty());
     let anchor = pairs[0].as_ref().unwrap().plan.clone();
-    core.mix_preparation.sequence.lock().unwrap().anchor = Some(anchor.clone());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    core.mix_preparation.sender.set(tx).unwrap();
+    committed(&core, anchor.clone());
+    assert_eq!(
+        core.mix_preparation.recent_strategies(),
+        vec![anchor.summary.as_ref().unwrap().strategy]
+    );
     let anchored = plan_sequence(&core, &tracks, &|| true).unwrap();
     assert!(Arc::ptr_eq(&anchored[0].as_ref().unwrap().plan, &anchor));
     assert!(Arc::ptr_eq(
@@ -365,11 +372,14 @@ fn audit_real_set_sequence() {
             (entry, entry, PerformanceOffset::identity())
         } else {
             (
-                plans[i - 1].t_in_b,
+                mixless_mixplan::established_entry(plans[i - 1], &a.analysis),
                 plans[i - 1].t_end_b,
                 plans[i - 1].incoming_offset_end,
             )
         };
+        let start = std::time::Instant::now();
+        let stems = stem_playback_ready(&core, &a) && stem_playback_ready(&core, &b);
+        let lookup = std::time::Instant::now();
         let staged = super::super::pair::scheduled_pair(
             &core,
             &a,
@@ -379,12 +389,21 @@ fn audit_real_set_sequence() {
             offset,
             PerformanceOffset::identity(),
             Some(ids[(i + 2) % ids.len()]),
-            stem_playback_ready(&core, &a) && stem_playback_ready(&core, &b),
+            stems,
         )
         .unwrap();
         assert!(
             Arc::ptr_eq(&staged.plan, &pairs[i].as_ref().unwrap().plan),
             "runtime replaced forecast for pair {i}"
+        );
+        println!(
+            "Reused pair {i} in {:.3} ms (plan lookup {:.3} ms)",
+            start.elapsed().as_secs_f64() * 1000.,
+            lookup.elapsed().as_secs_f64() * 1000.
+        );
+        advance_history(
+            &mut core.mix_preparation.recent_strategies.lock().unwrap(),
+            &staged.plan,
         );
     }
     println!(

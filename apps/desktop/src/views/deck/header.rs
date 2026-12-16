@@ -1,6 +1,6 @@
 //! Track identity, remaining time, sounding BPM and key.
 
-use gpui::{IntoElement, SharedString, prelude::*, px};
+use gpui::{IntoElement, prelude::*, px};
 use mixless_protocol::{DeckId, DeckSnapshot};
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 use super::deck_label;
 
 impl UiState {
-    pub(super) fn render_deck_header(
+    pub(crate) fn render_deck_header(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
@@ -20,9 +20,7 @@ impl UiState {
     ) -> gpui::AnyElement {
         let dc = theme::deck_color(deck);
         let loading = self.deck_loading[deck.index()].as_ref();
-        let track = d
-            .track_id
-            .and_then(|id| self.tracks.iter().find(|t| t.id == id));
+        let track = self.deck_track(deck);
         let key = track
             .and_then(|t| t.camelot.as_deref().or(t.key.as_deref()))
             .map(|key| sounding_key(key, d));
@@ -42,10 +40,11 @@ impl UiState {
             d.artist.clone().unwrap_or_default()
         };
         let title_tip = title.clone();
+        let fx = crate::fx::activity::DeckFx::read(&self.snapshot, deck);
 
         let focus_btn = {
             let el = gpui::div()
-                .id(SharedString::from(format!("deck-tag-{:?}", deck)))
+                .id(("deck-tag", deck.index()))
                 .flex_none()
                 .size(px(26.))
                 .rounded(px(6.))
@@ -132,6 +131,7 @@ impl UiState {
         }
 
         gpui::div()
+            .size_full()
             .flex()
             .items_center()
             .gap_2()
@@ -165,18 +165,30 @@ impl UiState {
                     )
                     .child(
                         gpui::div()
-                            .id(("deck-subtitle", deck.index()))
-                            .tooltip({
-                                let subtitle = subtitle.clone();
-                                move |_, cx| cx.new(|_| TextTip(subtitle.clone())).into()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .when(fx.active() && loading.is_none(), |row| {
+                                row.child(fx.badge(deck, cx))
                             })
-                            .text_size(px(10.))
-                            .text_color(if loading.is_some() {
-                                theme::WARN
-                            } else {
-                                theme::MUTED
-                            })
-                            .child(ellipsized_text(subtitle).w_full().h(px(16.))),
+                            .child(
+                                gpui::div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .id(("deck-subtitle", deck.index()))
+                                    .tooltip({
+                                        let subtitle = subtitle.clone();
+                                        move |_, cx| cx.new(|_| TextTip(subtitle.clone())).into()
+                                    })
+                                    .text_size(px(10.))
+                                    .text_color(if loading.is_some() {
+                                        theme::WARN
+                                    } else {
+                                        theme::MUTED
+                                    })
+                                    .child(ellipsized_text(subtitle).w_full().h(px(16.))),
+                            ),
                     ),
             )
             .child(header_right)

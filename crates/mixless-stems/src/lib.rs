@@ -47,37 +47,7 @@ pub fn verify_bundled_models(dir: &std::path::Path) -> Result<()> {
     {
         let mut inference =
             Inference::load_with_cache(dir, Some(dir), false, None, &mut |_| {}, &|| true)?;
-        inference.separator.run_inputs(
-            vec![
-                (
-                    "spec_real".into(),
-                    ort::value::Tensor::from_array((
-                        [1usize, 2, spectral::BINS, spectral::STEPS],
-                        vec![0.; spectral::SPECTRUM],
-                    ))?,
-                ),
-                (
-                    "spec_imag".into(),
-                    ort::value::Tensor::from_array((
-                        [1usize, 2, spectral::BINS, spectral::STEPS],
-                        vec![0.; spectral::SPECTRUM],
-                    ))?,
-                ),
-            ],
-            &["out_spec_real", "out_spec_imag"],
-            &|| true,
-        )?;
-        inference.notes.run(
-            "serving_default_input_2:0",
-            ort::value::Tensor::from_array(([1usize, 43844, 1], vec![0f32; 43844]))?,
-            &["StatefulPartitionedCall:1", "StatefulPartitionedCall:2"],
-            &|| true,
-        )?;
-        eprintln!(
-            "Verified native model execution: {:?}",
-            inference.backends()
-        );
-        Ok(())
+        run_verification_smoke(&mut inference)
     }
     #[cfg(not(stems_ort))]
     {
@@ -86,6 +56,73 @@ pub fn verify_bundled_models(dir: &std::path::Path) -> Result<()> {
             "Stem separation requires Apple Silicon".into(),
         ))
     }
+}
+
+/// Download pinned models into `model_dir`, verify their checksums, and load
+/// and execute both native inference sessions. Used to verify the standard
+/// (non-bundled) distribution end-to-end.
+pub fn verify_downloaded_models(
+    model_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+) -> Result<()> {
+    #[cfg(stems_ort)]
+    {
+        let mut inference = Inference::load_with_cache(
+            model_dir,
+            None,
+            true,
+            Some(cache_dir),
+            &mut |_| {},
+            &|| true,
+        )?;
+        run_verification_smoke(&mut inference)
+    }
+    #[cfg(not(stems_ort))]
+    {
+        let _ = (model_dir, cache_dir);
+        Err(Error::Model(
+            "Stem separation requires Apple Silicon".into(),
+        ))
+    }
+}
+
+#[cfg(stems_ort)]
+fn run_verification_smoke(inference: &mut Inference) -> Result<()> {
+    inference.separator.run_inputs(
+        vec![
+            (
+                "spec_real".into(),
+                ort::value::Tensor::from_array((
+                    [1usize, 2, spectral::BINS, spectral::STEPS],
+                    vec![0.; spectral::SPECTRUM],
+                ))?,
+            ),
+            (
+                "spec_imag".into(),
+                ort::value::Tensor::from_array((
+                    [1usize, 2, spectral::BINS, spectral::STEPS],
+                    vec![0.; spectral::SPECTRUM],
+                ))?,
+            ),
+        ],
+        &["out_spec_real", "out_spec_imag"],
+        &|| true,
+    )?;
+    inference.notes.run(
+        "serving_default_input_2:0",
+        ort::value::Tensor::from_array(([1usize, 43844, 1], vec![0f32; 43844]))?,
+        &[
+            "StatefulPartitionedCall:0",
+            "StatefulPartitionedCall:1",
+            "StatefulPartitionedCall:2",
+        ],
+        &|| true,
+    )?;
+    eprintln!(
+        "Verified native model execution: {:?}",
+        inference.backends()
+    );
+    Ok(())
 }
 
 pub fn is_current(analysis: &mixless_protocol::StemAnalysis) -> bool {
@@ -114,7 +151,7 @@ pub enum Error {
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
-    Network(#[from] reqwest::Error),
+    Network(String),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]

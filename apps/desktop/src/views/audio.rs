@@ -7,6 +7,7 @@ impl UiState {
         let levels = self.snapshot.master_level;
         div()
             .id("master-output-meter")
+            .debug_selector(|| "master-output-meter".into())
             .flex_none()
             .w(px(108.))
             .h(px(32.))
@@ -87,6 +88,7 @@ impl UiState {
         };
         div()
             .id("record-master")
+            .debug_selector(|| "record-master".into())
             .flex_none()
             .h(px(26.))
             .px_2()

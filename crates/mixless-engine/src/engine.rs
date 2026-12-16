@@ -59,6 +59,8 @@ pub enum EngineError {
 pub struct EngineConfig {
     pub sample_rate: u32,
     pub block_frames: u32,
+    /// Offline rendering has no device clock. Complete all gain probes even
+    /// when host contention would exhaust the live preparation budget.
     pub offline: bool,
 }
 
@@ -98,6 +100,8 @@ struct DeckRt {
     stems: Option<Arc<stems::PreparedStems>>,
     stem_gain: [SmoothValue; 4],
     stem_values: [f32; 4],
+    stem_stretch_gain: [SmoothValue; 4],
+    stem_stretch_values: [f32; 4],
     touching: bool,
     /// Retained through the release/insert tail so paused audition never reaches master.
     monitor_scrub: bool,
@@ -105,6 +109,7 @@ struct DeckRt {
     slip_position: f64,
     amplitude: SmoothValue,
     fader: SmoothValue,
+    post_gain: SmoothValue,
     balance_l: SmoothValue,
     balance_r: SmoothValue,
     eq: [SmoothValue; 3],
@@ -165,6 +170,8 @@ pub(crate) struct AudioRt {
 }
 
 struct AtomicFx {
+    /// Cleared even on a same-kind manual edit.
+    automated: AtomicBool,
     /// Host edits invalidate an AutoMix restore, even if the kind is unchanged.
     revision: AtomicU64,
     kind: AtomicU32,
@@ -183,6 +190,8 @@ struct AtomicFx {
 struct DeckSlot {
     stems: Mutex<Option<Arc<stems::PreparedStems>>>,
     stem_gain: [AtomicU32; 4],
+    stem_stretch_gain: [AtomicU32; 4],
+    stem_stretch_active: AtomicBool,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
     title: Mutex<Option<String>>,
@@ -190,11 +199,15 @@ struct DeckSlot {
     track_id: AtomicU64,
     load_revision: AtomicU64,
     playing: AtomicBool,
-    playhead: AtomicU64,    // frames * 65536
-    rate_micro: AtomicU32,  // rate * 1000000
+    playhead: AtomicU64,   // frames * 65536
+    rate_micro: AtomicU32, // rate * 1000000
+    // Nominal AutoMix rate/BPM for jitter-free UI readouts (0 = inactive).
+    automix_display_rate_micro: AtomicU32,
+    automix_display_bpm_milli: AtomicU32,
     pitch_centi: AtomicU32, // (semitones + 24) * 100
     keylock: AtomicBool,
     fader: AtomicU32,                   // 0..1000
+    automix_post_milli: AtomicU32,      // post-limiter crossfader loss cancellation, 1000 = unity
     gain_milli: AtomicU32,              // (db + 96) * 100
     limiter_gain_centi: AtomicU32,      // (db + 12) * 100
     automix_gain_centi: AtomicI32,      // temporary signed compensation, db * 100
@@ -241,6 +254,7 @@ struct DeckSlot {
 }
 
 pub struct Shared {
+    offline: bool,
     presentation: presentation::PresentationClock,
     pub(crate) audio_failed: AtomicBool,
     pub(crate) cue_failed: AtomicBool,
@@ -295,4 +309,4 @@ impl EventRx {
     }
 }
 
-pub use automation::PreparedMix;
+pub use automation::{EnginePerformanceLane, EnginePerformanceMove, PreparedMix};

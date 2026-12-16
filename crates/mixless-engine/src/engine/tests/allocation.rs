@@ -39,7 +39,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         unsafe { System.realloc(p, l, n) }
     }
 }
-pub(super) fn measure(f: impl FnOnce()) -> [usize; 3] {
+pub(crate) fn measure(f: impl FnOnce()) -> [usize; 3] {
     COUNTS.with(|c| c.set([0; 3]));
     ACTIVE.with(|a| a.set(true));
     struct Reset;

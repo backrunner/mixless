@@ -3,48 +3,106 @@
 use super::super::Shape;
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-#[inline]
-pub(in crate::composition) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
-    super::super::gains(shape, u)
+pub(in crate::composition) struct Envelopes(Shape);
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+impl Envelopes {
+    pub fn new(shape: &Shape) -> Self {
+        Self(*shape)
+    }
+    #[inline]
+    pub fn at(&self, u: f32) -> [[f32; 4]; 2] {
+        super::super::gains(&self.0, u)
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline]
-pub(in crate::composition) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
-    use std::arch::aarch64::*;
-    let mut result = [[0.; 4]; 2];
-    // SAFETY: NEON is enabled for this target. Loads/stores each address four
-    // initialized f32 values in local arrays; no layout cast or alias is used.
-    unsafe {
-        let zero = vdupq_n_f32(0.);
-        let one = vdupq_n_f32(1.);
-        let position = vdupq_n_f32(u);
-        for d in 0..2 {
-            let starts = shape[d].map(|f| f.start);
-            let ends = shape[d].map(|f| f.end);
-            let start = vld1q_f32(starts.as_ptr());
-            let end = vld1q_f32(ends.as_ptr());
-            let x = vdivq_f32(vsubq_f32(position, start), vsubq_f32(end, start));
-            // Comparisons/selects preserve signed zero and NaN behavior of
-            // f32::clamp; floating min/max instructions would change -0 to +0.
-            let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-            let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-            let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-            let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-            let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-            let step = vbslq_f32(vcgeq_f32(position, end), one, zero);
-            let value = vbslq_f32(vcleq_f32(end, start), step, smooth);
-            let value = if d == 0 { vsubq_f32(one, value) } else { value };
-            vst1q_f32(result[d].as_mut_ptr(), value);
+use std::arch::aarch64::*;
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+struct Deck {
+    start: float32x4_t,
+    end: float32x4_t,
+    width: float32x4_t,
+    step: uint32x4_t,
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(in crate::composition) struct Envelopes([Deck; 2]);
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl Envelopes {
+    #[inline]
+    pub fn new(shape: &Shape) -> Self {
+        // SAFETY: NEON is enabled. Each load reads four initialized f32s.
+        Self(shape.map(|lane| unsafe {
+            let start = vld1q_f32(lane.map(|f| f.start).as_ptr());
+            let end = vld1q_f32(lane.map(|f| f.end).as_ptr());
+            // Compare endpoints exactly as Fade::at does. In particular a
+            // held vocal (+inf, +inf) has no finite width, and remains muted.
+            let step = vcleq_f32(end, start);
+            let width = vbslq_f32(step, vdupq_n_f32(1.), vsubq_f32(end, start));
+            Deck {
+                start,
+                end,
+                width,
+                step,
+            }
+        }))
+    }
+
+    #[inline(always)]
+    pub fn at(&self, u: f32) -> [[f32; 4]; 2] {
+        // SAFETY: the target enables NEON and each store writes four f32s.
+        unsafe {
+            let zero = vdupq_n_f32(0.);
+            let one = vdupq_n_f32(1.);
+            let position = vdupq_n_f32(u);
+            std::array::from_fn(|d| {
+                let lane = &self.0[d];
+                let x = vdivq_f32(vsubq_f32(position, lane.start), lane.width);
+                // Comparisons/selects preserve signed zero and NaN behavior of
+                // f32::clamp; floating min/max instructions would change -0 to +0.
+                let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
+                let x = vbslq_f32(vcgtq_f32(x, one), one, x);
+                let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
+                let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
+                let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
+                let step = vbslq_f32(vcgeq_f32(position, lane.end), one, zero);
+                let value = vbslq_f32(lane.step, step, smooth);
+                let value = if d == 0 { vsubq_f32(one, value) } else { value };
+
+                let mut result = [0.; 4];
+                vst1q_f32(result.as_mut_ptr(), value);
+                result
+            })
         }
     }
-    result
+}
+
+#[inline]
+pub(in crate::composition) fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
+    Envelopes::new(shape).at(u)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::composition::Fade;
+
+    #[test]
+    fn a_held_singer_remains_closed_at_every_finite_sample() {
+        let mut shape = [[Fade { start: 1., end: 4. }; 4]; 2];
+        shape[1][0] = Fade {
+            start: f32::INFINITY,
+            end: f32::INFINITY,
+        };
+        let envelopes = Envelopes::new(&shape);
+        for u in [0., 1., 2., 3., 4., 32.] {
+            assert_eq!(envelopes.at(u), super::super::super::gains(&shape, u));
+            assert_eq!(envelopes.at(u)[1][0], 0.);
+        }
+    }
 
     #[test]
     fn lanes_match_scalar_division_clamping_steps_and_rounding() {

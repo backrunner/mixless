@@ -47,7 +47,7 @@ pub fn init(core: Arc<AppCore>, main_window: WindowHandle<UiState>, cx: &mut App
                 state.end_momentary_fx();
                 state.show_import_modal = false;
                 state.show_shortcuts = true;
-                state.keyboard_focus.focus(window);
+                state.keyboard_focus.focus(window, cx);
                 window.activate_window();
                 cx.notify();
             });
@@ -66,6 +66,7 @@ pub fn init(core: Arc<AppCore>, main_window: WindowHandle<UiState>, cx: &mut App
     cx.set_menus(vec![
         Menu {
             name: "mixless".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action("About mixless", About),
                 MenuItem::separator(),
@@ -83,6 +84,7 @@ pub fn init(core: Arc<AppCore>, main_window: WindowHandle<UiState>, cx: &mut App
         },
         Menu {
             name: "Help".into(),
+            disabled: false,
             items: vec![MenuItem::action("Keyboard Shortcuts", KeyboardShortcuts)],
         },
     ]);

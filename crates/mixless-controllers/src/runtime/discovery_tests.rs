@@ -114,14 +114,13 @@ fn filtered_hid_is_closed_and_does_not_reappear_as_a_stale_device() {
     w.hid.insert(d.id.clone(), connection);
     w.scan();
     assert!(!w.hid.contains_key(&d.id));
-    assert!(
-        !w.shared
-            .devices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|v| v.id == d.id)
-    );
+    assert!(!w
+        .shared
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|v| v.id == d.id));
 }
 
 #[test]
@@ -134,15 +133,14 @@ fn native_hid_inventory_only_publishes_recognized_controllers_without_opening_de
     };
     w.hid_inventory = crate::hid_backend::devices().unwrap();
     w.scan();
-    assert!(
-        w.shared
-            .devices
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|d| d.hid)
-            .all(|d| w.recognized_hid(d))
-    );
+    assert!(w
+        .shared
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|d| d.hid)
+        .all(|d| w.recognized_hid(d)));
     assert!(w.hid.is_empty());
     assert!(w.hid_open.is_empty());
 }

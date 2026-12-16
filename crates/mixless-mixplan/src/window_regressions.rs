@@ -41,6 +41,42 @@ fn harmonic_correction_is_prepared_and_held_without_an_audible_pitch_ramp() {
 }
 
 #[test]
+fn all_camelot_pairs_prefer_the_same_key_before_compatible_shifts() {
+    // Moving one semitone advances seven slots around the wheel.
+    for i in 1..=12i32 {
+        for j in 1..=12i32 {
+            for ma in ["A", "B"] {
+                for mb in ["A", "B"] {
+                    let a = format!("{i}{ma}");
+                    let b = format!("{j}{mb}");
+                    let fits = |shift: i32| {
+                        let distance = (j + 7 * shift - i).rem_euclid(12);
+                        distance == 0 || (ma == mb && matches!(distance, 1 | 11))
+                    };
+                    let exact =
+                        (-2i32..=2).find(|n| ma == mb && (j + 7 * n - i).rem_euclid(12) == 0);
+                    let expected = exact
+                        .map(i32::abs)
+                        .or_else(|| (-2i32..=2).filter(|n| fits(*n)).map(i32::abs).min());
+                    let (score, shift) = score::match_keys(&a, &b, 0., 0.).unwrap();
+                    assert_eq!(
+                        (score > 0.).then_some(shift.abs()),
+                        expected.map(|n| n as f32),
+                        "{a} → {b}"
+                    );
+                    if let Some(n) = exact {
+                        assert_eq!((score, shift), (1., n as f32));
+                    } else if score > 0. {
+                        assert_eq!(score, 0.85);
+                        assert!(fits(shift as i32));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
     let (mut matched_pairs, mut conflicts, mut second) = (0, 0, 0);
     for ma in ["A", "B"] {
@@ -49,7 +85,7 @@ fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
                 for kb in 1..=12 {
                     let a = track(1, 120., &format!("{ka}{ma}"), S::Outro, 64, 0.9, 0.2);
                     let b = track(2, 120., &format!("{kb}{mb}"), S::Intro, 64, 0.9, 0.2);
-                    for pa in [-1., 0., 1., 0.35] {
+                    for pa in [-1., 0., 1., 0.35, -0.4, 0.4] {
                         for pb in [-1., 0., 1., -0.2] {
                             let (score, shift, reliable) =
                                 score::window_key_match(&a, &b, 128., 0., pa, pb);
@@ -64,7 +100,7 @@ fn key_pairs_match_within_the_limit_or_stay_a_reliable_conflict() {
                             matched_pairs += 1;
                             // Pitch never accumulates beyond the limit.
                             let target = pb + shift;
-                            assert!(target.abs() <= score::MAX_KEY_SHIFT + 0.5);
+                            assert!(target.abs() <= score::MAX_KEY_SHIFT);
                             let fits = |pitch: f32| {
                                 let (matched, extra, _) =
                                     score::window_key_match(&a, &b, 128., 0., pa, pitch);
@@ -136,6 +172,88 @@ fn harmonic_matching_covers_blends_loops_and_tempo_gap_tails() {
 }
 
 #[test]
+fn a_dry_boundary_keeps_the_requested_tuning_after_the_tail_is_rejected() {
+    let a = track(1, 120., "8A", S::Outro, 64, 0.9, 0.2);
+    let b = track(2, 120., "3A", S::Intro, 64, 0.9, 0.2);
+    let ctx = PlanContext {
+        outgoing: &a,
+        incoming: &b,
+        cues_out: &[],
+        cues_in: &[],
+        offset_a: Default::default(),
+        offset_b: PerformanceOffset {
+            rate: 1.,
+            pitch_semitones: 0.25,
+        },
+    };
+    let planner = Planner::with_options(PlannerOptions {
+        harmonic_key_shift: true,
+        ..Default::default()
+    });
+    let mut p = planner.plan_next(&ctx);
+    assert_eq!(p.incoming_offset_end.pitch_semitones, -1.);
+    p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+    p.summary.as_mut().unwrap().length_bars = 0;
+    p.incoming_start_bar = 0.;
+    p.lanes.fx_send_a = mixless_protocol::Polyline::constant(0.3);
+    p.send_fx = Some(crate::send_fx::reverb(2.5));
+    // While a real effect tail is present the pitch match must survive.
+    let wet = planner.finish_plan(&ctx, p.clone());
+    assert!(wet.send_fx.is_some());
+    assert_eq!(wet.incoming_offset_end.pitch_semitones, -1.);
+    let mut incompatible = b.clone();
+    incompatible.camelot = Some("7B".into());
+    let dry = planner.finish_plan(
+        &PlanContext {
+            incoming: &incompatible,
+            ..ctx
+        },
+        p,
+    );
+    assert!(dry.send_fx.is_none());
+    assert_eq!(dry.incoming_offset_end.pitch_semitones, 0.25);
+    assert_eq!(dry.lanes.pitch_b.nodes, vec![(0., 0.25)]);
+}
+
+#[test]
+fn a_short_unsynced_handoff_only_matches_the_last_playing_beat() {
+    let mut a = track(1, 120., "8B", S::Outro, 64, 0.9, 0.2);
+    let mut b = track(2, 94., "3B", S::Intro, 64, 0.9, 0.2);
+    let major = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    let frame = |start_sec, end_sec, root: usize| mixless_protocol::TonalFrame {
+        start_sec,
+        end_sec,
+        chroma: std::array::from_fn(|i| major[(i + 12 - root) % 12]),
+    };
+    a.tonal_frames = vec![frame(0., 127.5, 1), frame(127.5, 128., 0)];
+    b.tonal_frames = vec![frame(0., b.duration_sec, 1)];
+    let out = [Cue {
+        index: 0,
+        frame: 128 * 48000,
+        kind: CueKind::Out,
+        user_set: true,
+    }];
+    let ctx = PlanContext {
+        outgoing: &a,
+        incoming: &b,
+        cues_out: &out,
+        cues_in: &[],
+        offset_a: Default::default(),
+        offset_b: Default::default(),
+    };
+    let p = short_handoff(&ctx, 124.);
+    assert!(p.failure_reason.is_none(), "{:?}", p.failure_reason);
+    assert_eq!(p.incoming_start_bar, 0.875);
+    assert_eq!(p.incoming_offset_end.pitch_semitones, -1.);
+    let disabled = crate::handoff::short_with_pitch(&ctx, 124., false);
+    assert!(disabled.failure_reason.is_none());
+    assert_eq!(disabled.incoming_start_bar, 1.);
+    assert_eq!(disabled.incoming_offset_end.pitch_semitones, 0.);
+}
+
+#[test]
 fn uncertain_emergency_handoff_never_crossfades_conflicting_keys() {
     let a = track(1, 120., "10A", S::Outro, 64, 0.9, 0.2);
     let mut b = track(2, 120., "7B", S::Intro, 64, 0.9, 0.2);
@@ -166,7 +284,7 @@ fn local_window_key_overrides_the_global_key_and_low_confidence_cannot_authorize
     b.mix_regions = vec![region(K::In, 0., 32., "3A"), region(K::In, 32., 64., "8A")];
     assert_eq!(
         score::window_key_match(&a, &b, 128., 0., 0., 0.),
-        (0.5, -1., true)
+        (1., -1., true)
     );
     assert_eq!(
         score::window_key_match(&a, &b, 128., 32., 0., 0.),

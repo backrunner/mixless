@@ -2,6 +2,44 @@
 use mixless_protocol::{MixPlan, TrackAnalysis};
 mod cuts;
 
+/// Shape-independent arrival component of `loss_cost`, shared across every
+/// candidate arrangement of one `(plan, a, b)` window.
+pub(crate) fn arrival_loss_cost(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    reference: [f32; 2],
+) -> f32 {
+    let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
+    if n < 2. || p.lanes.loop_a.is_some() || p.lanes.loop_b.is_some() {
+        return 0.;
+    }
+    let [ra, rb] = reference;
+    let following = |t: &TrackAnalysis, sec: f32, reference: f32| {
+        let g = crate::grid::Grid(t);
+        let span = g.meter() * 60. / g.bpm(g.beat(sec));
+        (0..8)
+            .map(|i| {
+                let at = sec + (i as f32 + 0.5) * span / 8.;
+                if at >= t.duration_sec {
+                    0.
+                } else {
+                    10f32.powf(crate::level::unmixed(t, at) / 10.) / reference
+                }
+            })
+            .sum::<f32>()
+            / 8.
+    };
+    let expected = following(a, p.outgoing_source.sample(n), ra);
+    let actual = following(b, p.incoming_source.sample(n), rb);
+    let arrival = if expected >= 0.01 {
+        (10. * (expected / actual.max(1e-12)).log10() - 3.).max(0.)
+    } else {
+        0.
+    };
+    0.12 * (arrival / 9.).min(1.)
+}
+
 /// A quiet destination must not earn a long-blend reward while removing an
 /// ongoing foreground. Compare complete local bars against A's natural
 /// continuation, allowing its own breaks and fades. This is a soft preference:
@@ -20,6 +58,41 @@ pub(crate) fn loss_cost(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> f3
     ) else {
         return 0.;
     };
+    let arrival_term = arrival_loss_cost(p, a, b, [ra, rb]);
+    loss_cost_inner(p, a, b, [ra, rb], arrival_term, None).unwrap_or(0.)
+}
+
+/// Same exact value as `loss_cost`, reusing a precomputed `arrival_term` and
+/// skipping `experience::continuity` when `base_total + body + arrival_term >= cutoff`.
+pub(crate) fn loss_cost_bounded(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    reference: [f32; 2],
+    arrival_term: f32,
+    base_total: f32,
+    cutoff: f32,
+) -> Option<f32> {
+    let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
+    if n < 2. {
+        return Some(cuts::cost(p, a, b));
+    }
+    if p.lanes.loop_a.is_some() || p.lanes.loop_b.is_some() {
+        return Some(0.);
+    }
+    loss_cost_inner(p, a, b, reference, arrival_term, Some((base_total, cutoff)))
+}
+
+fn loss_cost_inner(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    reference: [f32; 2],
+    arrival_term: f32,
+    bound: Option<(f32, f32)>,
+) -> Option<f32> {
+    let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
+    let [ra, rb] = reference;
     // Average a complete local bar so one kick is not a gap. Longer power
     // windows let occasional build impacts conceal several quiet bars.
     let width = 8;
@@ -34,9 +107,16 @@ pub(crate) fn loss_cost(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> f3
     let mut clk_hi = crate::cursor::PolylineCursor::new(&p.clock);
     for i in 0..(n * 8.) as usize {
         let u = (i as f32 + 0.5) / 8.;
-        let raw = 10f32.powf(crate::level::unmixed(a, src_a.sample(u)) / 10.) / ra;
+        let (raw_p, in_p) = match crate::level::routed::source_unmixed_pair_rt(p, a, b, u) {
+            Some([pa, pb]) => (pa, pb),
+            None => (
+                10f32.powf(crate::level::unmixed(a, src_a.sample(u)) / 10.),
+                10f32.powf(crate::level::unmixed(b, src_b.sample(u)) / 10.),
+            ),
+        };
+        let raw = raw_p / ra;
         let heard = crate::level::deck_power(p, a, b, u);
-        let incoming = 10f32.powf(crate::level::unmixed(b, src_b.sample(u)) / 10.) / rb;
+        let incoming = in_p / rb;
         window[i % width] = [raw, heard[0] / ra + heard[1] / rb, incoming];
         foreground[i % width] = crate::level::foreground_power(p, a, b, u)
             .map_or([0.; 2], |(raw, heard)| {
@@ -78,37 +158,22 @@ pub(crate) fn loss_cost(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> f3
             seconds += dt;
         }
     }
-    // Inspect what actually follows the exchange, not B's launch sample.
-    // An opening attack can hide a much weaker following phrase. Compare it
-    // with A's natural next bar, so an authored breakdown remains available.
-    let following = |t: &TrackAnalysis, sec: f32, reference: f32| {
-        let g = crate::grid::Grid(t);
-        let span = g.meter() * 60. / g.bpm(g.beat(sec));
-        (0..8)
-            .map(|i| {
-                let at = sec + (i as f32 + 0.5) * span / 8.;
-                if at >= t.duration_sec {
-                    0.
-                } else {
-                    10f32.powf(crate::level::unmixed(t, at) / 10.) / reference
-                }
-            })
-            .sum::<f32>()
-            / 8.
-    };
-    let expected = following(a, p.outgoing_source.sample(n), ra);
-    let actual = following(b, p.incoming_source.sample(n), rb);
-    let arrival = if expected >= 0.01 {
-        (10. * (expected / actual.max(1e-12)).log10() - 3.).max(0.)
-    } else {
-        0.
-    };
-    let gap = crate::experience::continuity(p, a, b).map_or(0., |c| c.gap_cost());
-    (0.18
+    let body = 0.18
         * ((sum / seconds.max(0.001)).max(foreground_loss / foreground_seconds.max(0.001)) / 6.)
-            .min(1.))
-    .max(gap)
-        + 0.12 * (arrival / 9.).min(1.)
+            .min(1.);
+    if let Some((base_total, cutoff)) = bound {
+        if base_total + (body + arrival_term) >= cutoff {
+            return None;
+        }
+    }
+    // `gap_cost = 0.18 * fg / (1 + fg)` is strictly `< 0.18`, so once `body`
+    // saturates at `0.18`, `body.max(gap) == body` without running continuity.
+    let gap = if body >= 0.18 {
+        0.
+    } else {
+        crate::experience::continuity(p, a, b).map_or(0., |c| c.gap_cost())
+    };
+    Some(body.max(gap) + arrival_term)
 }
 
 #[cfg(test)]

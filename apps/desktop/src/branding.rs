@@ -46,21 +46,3 @@ pub fn set_dock_icon() {
         unsafe { mixless_set_app_icon(bytes.as_ptr(), bytes.len()) };
     }
 }
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn mixless_configure_main_window();
-    fn mixless_drag_main_window();
-}
-pub fn configure_main_window() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        mixless_configure_main_window();
-    }
-}
-pub fn drag_main_window() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        mixless_drag_main_window();
-    }
-}

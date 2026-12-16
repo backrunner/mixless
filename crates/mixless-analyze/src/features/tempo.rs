@@ -122,12 +122,12 @@ pub(super) fn tempo(frames: &[Frame], duration: f32) -> (f32, f32, f32) {
             }
             let weight = strength / best_comb.max(1e-6);
             let (score, j) = fold(frames, candidate);
-            let phase_support =
-                alignment_confidence(frames, candidate, (j as f32 + 0.5) / 64. * period);
             let score = score
                 * if index < original_count {
                     1.
                 } else {
+                    let phase_support =
+                        alignment_confidence(frames, candidate, (j as f32 + 0.5) / 64. * period);
                     0.15 + 0.85 * phase_support.powi(2)
                 };
             // Keep the original metrical interpretation for near-ties.
@@ -149,6 +149,9 @@ pub(super) fn tempo(frames: &[Frame], duration: f32) -> (f32, f32, f32) {
     if duration >= 60. {
         (bpm, phase) = refine(frames, bpm, phase);
     }
+    if duration >= 16. {
+        phase = snap_phase(frames, bpm, phase);
+    }
     // Autocorrelation magnitude depends on arrangement and transient density;
     // it is not a probability. Use prominence above other lags, then verify
     // that the measured phase beats displaced control grids locally.
@@ -164,26 +167,47 @@ pub(super) fn tempo(frames: &[Frame], duration: f32) -> (f32, f32, f32) {
     (bpm, phase, confidence)
 }
 
+#[inline]
+fn rem_euclid_fast(x: f32, period: f32, inv_period: f64) -> f32 {
+    let q = (x as f64 * inv_period).floor();
+    let r = (x as f64 - q * period as f64) as f32;
+    if r < 0. {
+        r + period
+    } else if r >= period {
+        r - period
+    } else {
+        r
+    }
+}
+
 /// Onset weight above a uniform phase background, and its best phase bin.
 pub(super) fn fold(frames: &[Frame], bpm: f32) -> (f32, usize) {
     let period = 60. / bpm;
+    let inv_period = 1. / period;
     let mut histogram = [0.; 64];
     for f in frames {
-        let p = ((f.time / period).fract() * 64.) as usize;
+        let p = ((f.time * inv_period).fract() * 64.) as usize;
         histogram[p.min(63)] += f.onset;
     }
     // A fixed time window treats 87 and 174 BPM equally. A fixed number of
     // phase bins made the fast grid's tolerance half as wide and rejected
     // real DnB kick/snare onsets as "off grid".
     let radius = (0.022 / period * 64.).max(1.);
+    let r_ceil = radius.ceil() as i32;
+    let inv_r1 = 1. / (radius + 1.);
+    let mut weights = Vec::with_capacity((2 * r_ceil + 1) as usize);
+    let mut kernel = 0f32;
+    for offset in -r_ceil..=r_ceil {
+        let w = (1. - (offset as f32).abs() * inv_r1).max(0.);
+        weights.push((offset, w));
+        kernel += w;
+    }
     let mut best = (0f32, 0);
     for j in 0..64 {
-        let score = (-(radius.ceil() as i32)..=radius.ceil() as i32)
-            .map(|offset| {
-                histogram[(j as i32 + offset).rem_euclid(64) as usize]
-                    * (1. - (offset as f32).abs() / (radius + 1.)).max(0.)
-            })
-            .sum::<f32>();
+        let mut score = 0f32;
+        for &(offset, w) in &weights {
+            score += histogram[((j as i32 + offset) & 63) as usize] * w;
+        }
         if score > best.0 {
             best = (score, j);
         }
@@ -192,9 +216,6 @@ pub(super) fn fold(frames: &[Frame], bpm: f32) -> (f32, usize) {
     // more unrelated flux. Subtract the uniform-phase expectation before
     // comparing different periods; otherwise extending the BPM range rewards
     // dense hats and dotted-note aliases simply for being faster.
-    let kernel: f32 = (-(radius.ceil() as i32)..=radius.ceil() as i32)
-        .map(|offset| (1. - (offset as f32).abs() / (radius + 1.)).max(0.))
-        .sum();
     best.0 = (best.0 - histogram.iter().sum::<f32>() * kernel / 64.).max(0.);
     best
 }
@@ -215,6 +236,93 @@ fn refine(frames: &[Frame], bpm: f32, phase: f32) -> (f32, f32) {
     (best.0, best.2)
 }
 
+/// Sub-hop transient attack alignment (±24 ms in 2 ms steps). Reduces the
+/// 10–13 ms 64-bin quantization bias so beat ticks lock directly onto crisp
+/// kick/snare attacks instead of the broad window centroid.
+fn snap_phase(frames: &[Frame], bpm: f32, phase: f32) -> f32 {
+    let period = 60. / bpm;
+    if period <= 0.14 {
+        return phase;
+    }
+    let inv_period = 1.0f64 / period as f64;
+    let half = 0.5 * period;
+    // All 25 candidates shift `phase` by at most ±24 ms; fold each frame's
+    // signed phase offset once and retain only frames that can ever fall
+    // within ±16 ms (onset) or ±18 ms (low_onset) of any candidate.
+    let mut onset_near: Vec<(f32, f32)> = Vec::with_capacity(frames.len() / 4);
+    let mut low_near: Vec<(f32, f32)> = Vec::with_capacity(frames.len() / 4);
+    for f in frames {
+        let base_p = rem_euclid_fast(f.time - phase, period, inv_period);
+        let sp = if base_p > half {
+            base_p - period
+        } else {
+            base_p
+        };
+        if sp.abs() <= 0.041 {
+            onset_near.push((sp, f.onset));
+        }
+        let mut base_pl = base_p - LOW_ONSET_LAG;
+        if base_pl < 0. {
+            base_pl += period;
+        }
+        let spl = if base_pl > half {
+            base_pl - period
+        } else {
+            base_pl
+        };
+        if spl.abs() <= 0.043 {
+            low_near.push((spl, f.low_onset));
+        }
+    }
+    let score_delta = |delta: f32| -> f32 {
+        let mut onset_num = 0f32;
+        let mut onset_den = 0f32;
+        for &(sp, onset) in &onset_near {
+            let d = (sp - delta).abs();
+            if d <= 0.016 {
+                let w = 1. - d / 0.016;
+                onset_num += onset * w;
+                onset_den += w;
+            }
+        }
+        let mut low_num = 0f32;
+        let mut low_den = 0f32;
+        for &(spl, low_onset) in &low_near {
+            let dl = (spl - delta).abs();
+            if dl <= 0.018 {
+                let w = 1. - dl / 0.018;
+                low_num += low_onset * w;
+                low_den += w;
+            }
+        }
+        let onset_avg = if onset_den > 1e-6 {
+            onset_num / onset_den
+        } else {
+            0.0
+        };
+        let low_avg = if low_den > 1e-6 {
+            low_num / low_den
+        } else {
+            0.0
+        };
+        onset_avg + 0.5 * low_avg
+    };
+    let base = score_delta(0.);
+    let mut best = (phase, base);
+    for step in -12..=12 {
+        if step == 0 {
+            continue;
+        }
+        let delta = step as f32 * 0.002;
+        let s = score_delta(delta);
+        if s > best.1 * 1.01 {
+            let cand = (phase + delta).rem_euclid(period);
+            best = (cand, s);
+        }
+    }
+    best.0
+}
+
 /// Sub-150 Hz energy needs most of the 93 ms analysis window to build up, so
 /// its rise peaks about 30 ms after the broad-band flux of the same kick,
 /// measured consistently from 100 to 180 BPM.
@@ -226,15 +334,47 @@ pub(super) const LOW_ONSET_LAG: f32 = 0.03;
 pub(super) fn alignment_confidence(frames: &[Frame], bpm: f32, phase: f32) -> f32 {
     let period = 60. / bpm;
     let mut energy = [[0f32; 3]; 2];
-    for f in frames {
-        for (i, shift) in [0., -0.25, 0.25].into_iter().enumerate() {
-            let p = (f.time - phase - shift * period).rem_euclid(period);
-            if p.min(period - p) <= 0.035 {
-                energy[0][i] += f.onset;
+    if period >= 0.15 {
+        let inv_period = 1.0f64 / period as f64;
+        let q1 = 0.25 * period;
+        let q3 = 0.75 * period;
+        let hi_edge = period - 0.035;
+        for f in frames {
+            let p = rem_euclid_fast(f.time - phase, period, inv_period);
+            if p <= 0.035 || p >= hi_edge {
+                energy[0][0] += f.onset;
             }
-            let p = (p - LOW_ONSET_LAG).rem_euclid(period);
-            if p.min(period - p) <= 0.035 {
-                energy[1][i] += f.low_onset;
+            if (p - q3).abs() <= 0.035 {
+                energy[0][1] += f.onset;
+            }
+            if (p - q1).abs() <= 0.035 {
+                energy[0][2] += f.onset;
+            }
+            let mut pl = p - LOW_ONSET_LAG;
+            if pl < 0. {
+                pl += period;
+            }
+            if pl <= 0.035 || pl >= hi_edge {
+                energy[1][0] += f.low_onset;
+            }
+            if (pl - q3).abs() <= 0.035 {
+                energy[1][1] += f.low_onset;
+            }
+            if (pl - q1).abs() <= 0.035 {
+                energy[1][2] += f.low_onset;
+            }
+        }
+    } else {
+        for f in frames {
+            for (i, shift) in [0., -0.25, 0.25].into_iter().enumerate() {
+                let p = (f.time - phase - shift * period).rem_euclid(period);
+                if p.min(period - p) <= 0.035 {
+                    energy[0][i] += f.onset;
+                }
+                let p = (p - LOW_ONSET_LAG).rem_euclid(period);
+                if p.min(period - p) <= 0.035 {
+                    energy[1][i] += f.low_onset;
+                }
             }
         }
     }
@@ -332,4 +472,48 @@ fn a_broad_fundamental_peak_does_not_hide_the_measured_beat() {
         .collect();
     let (bpm, _, _) = tempo(&frames, frames.last().unwrap().time);
     assert!((bpm - 128.).abs() < 0.15, "{bpm}");
+}
+
+#[cfg(test)]
+#[test]
+fn snap_phase_locks_onto_transient_attacks_and_leaves_uniform_flux_unchanged() {
+    let period = 0.5f32; // 120 BPM
+    let true_phase = 0.137f32;
+    let frames: Vec<Frame> = (0..2000)
+        .map(|i| {
+            let time = (i * HOP + FFT / 2) as f32 / SR;
+            let dist = (time - true_phase).rem_euclid(period);
+            let d = dist.min(period - dist);
+            let onset = if d < 0.008 { 1.0 } else { 0.02 };
+            let low_dist = (time - LOW_ONSET_LAG - true_phase).rem_euclid(period);
+            let dl = low_dist.min(period - low_dist);
+            let low_onset = if dl < 0.009 { 0.9 } else { 0.01 };
+            Frame {
+                time,
+                onset,
+                low_onset,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let biased = (true_phase + 0.014).rem_euclid(period);
+    let snapped = snap_phase(&frames, 120.0, biased);
+    let err = (snapped - true_phase).rem_euclid(period);
+    let err = err.min(period - err);
+    assert!(
+        err < 0.004,
+        "expected phase within 4ms, got {:.1}ms",
+        err * 1000.0
+    );
+
+    // Counterexample: flat/diffuse envelope must not shift phase.
+    let flat: Vec<Frame> = (0..1000)
+        .map(|i| Frame {
+            time: (i * HOP + FFT / 2) as f32 / SR,
+            onset: 0.25,
+            low_onset: 0.25,
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(snap_phase(&flat, 120.0, biased), biased);
 }

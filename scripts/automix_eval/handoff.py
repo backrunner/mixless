@@ -43,6 +43,7 @@ def runs(rows):
 def summarize(plan, rows, threshold):
     duration = plan.mix_end
     timeline = []
+    per_side = ([], [])
     last = None
     first_b = None
     last_tonal = None
@@ -51,7 +52,9 @@ def summarize(plan, rows, threshold):
         wall, dt, decks = row['wall'], row['dt'], row['decks']
         for side, d in enumerate(decks):
             value = power(d['heard'])
-            if value is not None and value > threshold and d['playing']:
+            sounding = value is not None and value > threshold and d['playing']
+            per_side[side].append((wall - dt / 2, wall + dt / 2, sounding))
+            if sounding:
                 if not side and wall < duration:
                     last = {'wall_seconds': wall, 'source_seconds': d['source']}
                 elif side and first_b is None:
@@ -119,6 +122,7 @@ def summarize(plan, rows, threshold):
         'nominal_remaining_file_seconds': plan.a.duration - plan.data['t_out_a'],
         'outgoing_last_heard': last, 'outgoing_last_tonal': last_tonal,
         'incoming_first_heard': first_b,
+        'heard_runs_wall_seconds': [runs(side) for side in per_side] if observed else None,
         'heard_endpoint_status': 'observed_in_window' if last else 'unknown',
         'source_tail': {k: v for k, v in source.items() if k != 'intervals'},
         'remaining_active_source_seconds': sum(max(0., hi - max(lo, heard))

@@ -20,6 +20,7 @@ use candidate::pair;
 mod coverage;
 mod expansion;
 mod lanes;
+mod loop_extend;
 mod preparation;
 mod ranking;
 mod search;
@@ -28,7 +29,11 @@ mod timing;
 use lanes::{ease, neutral};
 
 pub(crate) const MAX_LOG_TEMPO_PER_SEC: f32 = 0.0035;
+/// When both audible sides are beatless and vocal-free, a moderate faster pitch
+/// glide resolves tempo offsets without a kick pulse or sung line betraying it.
+pub(crate) const MAX_LOG_TEMPO_BEATLESS: f32 = 0.006;
 const KILL: f32 = -96.;
+
 fn fits_region(
     t: &TrackAnalysis,
     kind: mixless_protocol::MixRegionKind,
@@ -52,6 +57,51 @@ pub(crate) struct GridCache {
     beat_errors: Vec<f32>,
 }
 
+fn globally_steady_clock(t: &TrackAnalysis) -> bool {
+    let segments = &t.tempo.segments;
+    if segments.len() < 4
+        || t.tempo.pulse_confidence.is_empty()
+        || !segments
+            .last()
+            .is_some_and(|s| s.end_beat >= t.tempo.beats.len().saturating_sub(2) as f32)
+    {
+        return false;
+    }
+    let mut lo = f32::INFINITY;
+    let mut hi = 0f32;
+    for s in segments {
+        if !s.bpm.is_finite() || s.bpm <= 0. {
+            return false;
+        }
+        lo = lo.min(s.bpm);
+        hi = hi.max(s.bpm);
+    }
+    if lo <= 0. || (hi / lo - 1.).abs() > 0.002 {
+        return false;
+    }
+    let grid = Grid(t);
+    let confidence = |index: usize| {
+        t.tempo
+            .pulse_confidence
+            .get(index)
+            .copied()
+            .unwrap_or(segments[index].confidence)
+    };
+    (0..segments.len()).any(|j| confidence(j) >= 0.65)
+        || (0..segments.len())
+            .filter(|&j| {
+                confidence(j) >= 0.50
+                    && crate::rhythm::supports_grid(
+                        t,
+                        grid.sec(segments[j].start_beat),
+                        grid.sec(segments[j].end_beat),
+                    )
+            })
+            .count()
+            * 3
+            >= segments.len()
+}
+
 impl GridCache {
     fn new(t: &TrackAnalysis) -> Self {
         if t.tempo.beats.len() < 8 || t.tempo.downbeats.len() < 2 {
@@ -70,6 +120,7 @@ impl GridCache {
                 .copied()
                 .unwrap_or(segments[index].confidence)
         };
+        let globally_steady = globally_steady_clock(t);
         let mut seg_ok = vec![true; segments.len()];
         for index in 0..segments.len() {
             if confidence(index) < 0.65
@@ -94,6 +145,14 @@ impl GridCache {
                                 .filter(|b| b.start_sec < hi && b.end_sec > lo)
                                 .any(|b| b.kick_salience >= 0.45))
                     }
+                    _ if globally_steady && confidence(index) >= 0.40 => {
+                        let lo = grid.sec(segments[index].start_beat);
+                        let hi = grid.sec(segments[index].end_beat);
+                        !t.bars
+                            .iter()
+                            .filter(|b| b.start_sec < hi && b.end_sec > lo)
+                            .any(|b| b.kick_salience >= 0.45)
+                    }
                     _ => false,
                 };
                 seg_ok[index] = ok;
@@ -109,8 +168,18 @@ impl GridCache {
                 .iter()
                 .position(|s| i as f32 >= s.start_beat && (i as f32) < s.end_beat);
             if seg.is_some_and(|idx| seg_ok[idx]) {
-                let expected = 60. / grid.bpm(i as f32);
-                beat_errors.push(((t.tempo.beats[i + 1] - t.tempo.beats[i]) / expected - 1.).abs());
+                let seg_exp = 60. / grid.bpm(i as f32);
+                let dt = t.tempo.beats[i + 1] - t.tempo.beats[i];
+                let mut err = (dt / seg_exp - 1.).abs();
+                if i > 0 && i + 1 < n {
+                    let neighbor = 0.5
+                        * ((t.tempo.beats[i] - t.tempo.beats[i - 1])
+                            + (t.tempo.beats[i + 2] - t.tempo.beats[i + 1]));
+                    if neighbor > 0.05 && (neighbor / seg_exp - 1.).abs() <= 0.06 {
+                        err = err.min((dt / neighbor - 1.).abs());
+                    }
+                }
+                beat_errors.push(err);
             } else {
                 bad += 1;
                 beat_errors.push(0.);
@@ -186,25 +255,48 @@ pub(super) fn grid_reliable(t: &TrackAnalysis, start: f32, end: f32) -> bool {
             // confidence, and a quiet tail with no right anchor remains uncertain.
             let left = (0..index).rev().find(|j| confidence(*j) >= 0.65);
             let right = (index + 1..segments.len()).find(|j| confidence(*j) >= 0.65);
-            let (Some(left), Some(right)) = (left, right) else {
-                return false;
-            };
-            let lo = grid.sec(segments[left].end_beat);
-            let hi = grid.sec(segments[right].start_beat);
-            let drift = (segments[left].bpm / segments[right].bpm - 1.).abs();
-            if drift > 0.005
-                || drift * (hi - lo) > 0.02
-                || t.bars
-                    .iter()
-                    .filter(|b| b.start_sec < hi && b.end_sec > lo)
-                    .any(|b| b.kick_salience >= 0.45)
-            {
-                return false;
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    let lo = grid.sec(segments[left].end_beat);
+                    let hi = grid.sec(segments[right].start_beat);
+                    let drift = (segments[left].bpm / segments[right].bpm - 1.).abs();
+                    if drift > 0.005
+                        || drift * (hi - lo) > 0.02
+                        || t.bars
+                            .iter()
+                            .filter(|b| b.start_sec < hi && b.end_sec > lo)
+                            .any(|b| b.kick_salience >= 0.45)
+                    {
+                        return false;
+                    }
+                }
+                _ if confidence(index) >= 0.40 && globally_steady_clock(t) => {
+                    let lo = grid.sec(segments[index].start_beat);
+                    let hi = grid.sec(segments[index].end_beat);
+                    if t.bars
+                        .iter()
+                        .filter(|b| b.start_sec < hi && b.end_sec > lo)
+                        .any(|b| b.kick_salience >= 0.45)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
         }
         checked_segment = Some(index);
-        let expected = 60. / grid.bpm(i as f32);
-        errors.push(((t.tempo.beats[i + 1] - t.tempo.beats[i]) / expected - 1.).abs());
+        let seg_exp = 60. / grid.bpm(i as f32);
+        let dt = t.tempo.beats[i + 1] - t.tempo.beats[i];
+        let mut err = (dt / seg_exp - 1.).abs();
+        if i > 0 && i + 2 < t.tempo.beats.len() {
+            let neighbor = 0.5
+                * ((t.tempo.beats[i] - t.tempo.beats[i - 1])
+                    + (t.tempo.beats[i + 2] - t.tempo.beats[i + 1]));
+            if neighbor > 0.05 && (neighbor / seg_exp - 1.).abs() <= 0.06 {
+                err = err.min((dt / neighbor - 1.).abs());
+            }
+        }
+        errors.push(err);
     }
     errors.sort_by(f32::total_cmp);
     // Real onset grids contain local jitter. A single 3% interval must not
@@ -220,7 +312,20 @@ pub(crate) fn plan(
 ) -> MixPlan {
     let a = ctx.outgoing;
     let b = ctx.incoming;
-    let outs = points(a, ctx.cues_out, true, options.earliest_outgoing_sec);
+    let mut outs = points(a, ctx.cues_out, true, options.earliest_outgoing_sec);
+    // An ordinary exit cannot cut a protected peak short at any length.
+    // Keep manual ranges and possible vocal carries for the full evaluation.
+    if !cfg!(feature = "trace") && user_range(ctx.cues_out, a.sample_rate).is_none() {
+        let ride = options.strategy.is_none()
+            && options.stem_playback
+            && a.stems.is_some()
+            && b.stems.is_some();
+        outs.retain(|&out| {
+            let end = Grid(a).sec(out);
+            crate::drops::allows(a, end, end, options.outgoing_entry_sec, true)
+                || ride && crate::phrasing::vocal_release(a, end)
+        });
+    }
     let ins = points(b, ctx.cues_in, false, 0.);
     let mut best: Option<(f32, MixPlan)> = None;
     let mut entrances: Vec<Option<(f32, MixPlan)>> = vec![None; ins.len()];
@@ -280,6 +385,14 @@ pub(crate) fn plan(
         .as_ref()
         .is_none_or(|(_, p)| crate::handoff::terminal_cut(p, a))
     {
+        if let Some(looped) = loop_extend::rescue(ctx, options) {
+            if best
+                .as_ref()
+                .is_none_or(|old| crate::experience::merit(&looped, a, b) > old.0)
+            {
+                return looped;
+            }
+        }
         if let Some(internal) = crate::handoff::phrase_handoff(ctx, options) {
             if best
                 .as_ref()

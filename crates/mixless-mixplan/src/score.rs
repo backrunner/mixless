@@ -41,16 +41,14 @@ impl ScoreComponents {
     }
 }
 
-// Zero-based Camelot wheel position and mode, after transposition.
-fn shifted_camelot(cam: &str, pitch: f32) -> Option<(i32, bool)> {
-    let cam = mixless_protocol::transpose_camelot(cam, pitch)?;
-    let minor = cam.ends_with('A');
-    let number: usize = cam.get(..cam.len().checked_sub(1)?)?.parse().ok()?;
-    if !(1..=12).contains(&number) || (pitch - pitch.round()).abs() > 0.05 {
-        return None;
-    }
-    Some((number as i32 - 1, minor))
-}
+mod audible;
+#[cfg(test)]
+pub(crate) use audible::alignment;
+pub(crate) use audible::{
+    audible_tonal_clash_cost, clash_cost, entrance_priority, source_tension, tuning, Alignment,
+    Tuning,
+};
+mod keys;
 
 pub(crate) fn window_key_match(
     a: &TrackAnalysis,
@@ -95,18 +93,22 @@ pub(crate) fn window_key_match(
     };
     (score, shift, reliable)
 }
-fn compatibility(a: (i32, bool), b: (i32, bool)) -> f32 {
-    if a == b {
-        1.0
-    } else if a.0 == b.0 || (a.1 == b.1 && matches!((a.0 - b.0).rem_euclid(12), 1 | 11)) {
-        0.85
+
+/// A hypothetical correction earns no compatibility credit on a route
+/// that keeps B at its original pitch.
+pub(crate) fn applied_key_score(score: f32, proposed: f32, applied: f32) -> f32 {
+    if proposed != 0. && applied == 0. {
+        0.
     } else {
-        0.0
+        score
     }
 }
 
 mod tonal;
-pub(crate) use tonal::{measured_shift, overlap_dissonance, overlap_key_match, tonality, Tonality};
+pub(crate) use tonal::{
+    local_keys, measured_shift, overlap_dissonance, overlap_key_match, tonal_tail_supported,
+    tonality, Tonality, DISSONANT,
+};
 
 #[cfg(test)]
 pub(crate) fn key_match(a: &TrackAnalysis, b: &TrackAnalysis, pa: f32, pb: f32) -> (f32, f32) {
@@ -118,20 +120,14 @@ pub(crate) fn key_match(a: &TrackAnalysis, b: &TrackAnalysis, pa: f32, pb: f32) 
 }
 
 /// Largest automatic transposition, in semitones from the recording's own
-/// key. DJs rarely transpose, and then almost always by one semitone; a
-/// larger shift changes how the record sounds for its whole pass. The second
-/// semitone is priced as a last resort (`shift_cost`), for pairs that would
-/// otherwise only play the outgoing record out. Keys beyond reach stay a
-/// conflict, which the planner answers by keeping the pitched parts apart
-/// or by a phrase handoff.
+/// key. Larger shifts can colour the entire remaining vocal. If no common
+/// target fits, separate the pitched parts or use a phrase handoff.
 pub(crate) const MAX_KEY_SHIFT: f32 = 2.;
 
-/// Ranking cost of transposing the incoming record by `semitones`. The first
-/// semitone is a small preference for the recorded key; every further one
-/// has to beat a mix that leaves the record alone by a clear margin.
+/// Cost of a pitch change, independent of the resulting musical interval.
 pub(crate) fn shift_cost(semitones: f32) -> f32 {
     let s = semitones.abs();
-    0.025 * s + 0.06 * (s - 1.).max(0.)
+    0.025 * s + 0.08 * (s - 1.).max(0.)
 }
 
 // Match the sounding keys, including fine tuning carried from an unlocked
@@ -142,23 +138,13 @@ pub(super) fn match_keys(a: &str, b: &str, pa: f32, pb: f32) -> Option<(f32, f32
     if !pa.is_finite() || !pb.is_finite() {
         return None;
     }
-    let ka = shifted_camelot(a, pa.round())?;
-    let kb = shifted_camelot(b, pb.round())?;
-    let detune = pa - pa.round();
-    let native = compatibility(ka, kb);
-    if native > 0. && (detune - (pb - pb.round())).abs() <= 0.005 {
-        return Some((native, 0.));
-    }
-    let shift = (-6..=6)
-        .filter_map(|semitones| {
-            let pitch = semitones as f32 + detune;
-            (pitch.abs() <= MAX_KEY_SHIFT + 0.5
-                && shifted_camelot(b, semitones as f32)
-                    .is_some_and(|k| compatibility(ka, k) >= 0.85))
-            .then_some(pitch - pb)
-        })
-        .min_by(|a, b| a.abs().total_cmp(&b.abs()));
-    Some(shift.map_or((0., 0.), |shift| (0.5 / shift.abs().max(1.), shift)))
+    let interval = keys::KeyInterval::new(a, b)?;
+    Some(keys::correction(
+        pa,
+        pb,
+        |delta| interval.compatibility(delta),
+        |_| None,
+    ))
 }
 
 pub(crate) fn section(track: &TrackAnalysis, sec: f32) -> S {

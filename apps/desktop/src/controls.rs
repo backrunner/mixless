@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, ElementId, IntoElement, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    Rgba, SharedString, Window, canvas, div, point, px, quad,
+    Bounds, Context, IntoElement, MouseButton, MouseDownEvent, PathBuilder, Pixels, Rgba, Window,
+    canvas, div, point, px, quad,
 };
 
 use crate::fader::{CAP_HEIGHT, FaderLane};
@@ -135,10 +135,10 @@ fn arc(cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32, width: f32) -> Pa
 
 // Reuse tessellated knob arcs while the decks animate. Only moving a knob
 // or resizing its bounds needs new geometry; paint color remains independent.
-fn knob_arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<gpui::Path<Pixels>> {
+fn knob_arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<gpui::Path> {
     type Key = [u32; 5];
     thread_local! {
-        static PATHS: std::cell::RefCell<(std::collections::HashMap<Key, gpui::Path<Pixels>>, std::collections::VecDeque<Key>)> = Default::default();
+        static PATHS: std::cell::RefCell<(std::collections::HashMap<Key, gpui::Path>, std::collections::VecDeque<Key>)> = Default::default();
     }
     let key = [cx, cy, r, from, to].map(f32::to_bits);
     PATHS.with(|paths| {
@@ -147,6 +147,44 @@ fn knob_arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Option<gpui::Path<P
             return Some(path.clone());
         }
         let path = arc(cx, cy, r, from, to, 2.).build().ok()?;
+        if paths.0.len() >= 1024 {
+            if let Some(old) = paths.1.pop_front() {
+                paths.0.remove(&old);
+            }
+        }
+        paths.1.push_back(key);
+        paths.0.insert(key, path.clone());
+        Some(path)
+    })
+}
+
+fn knob_pointer(cx: f32, cy: f32, cap_r: f32, body_r: f32, end: f32) -> Option<gpui::Path> {
+    type Key = [u32; 5];
+    thread_local! {
+        static POINTERS: std::cell::RefCell<(
+            std::collections::HashMap<Key, gpui::Path>,
+            std::collections::VecDeque<Key>,
+        )> = Default::default();
+    }
+    let key = [cx, cy, cap_r, body_r, end].map(f32::to_bits);
+    POINTERS.with(|paths| {
+        let mut paths = paths.borrow_mut();
+        if let Some(path) = paths.0.get(&key) {
+            return Some(path.clone());
+        }
+        let angle = end.to_radians();
+        let (x0, y0) = (
+            cx + (cap_r * 0.2) * angle.sin(),
+            cy - (cap_r * 0.2) * angle.cos(),
+        );
+        let (x1, y1) = (
+            cx + (body_r - 2.0) * angle.sin(),
+            cy - (body_r - 2.0) * angle.cos(),
+        );
+        let mut b = PathBuilder::stroke(px(2.5));
+        b.move_to(point(px(x0), px(y0)));
+        b.line_to(point(px(x1), px(y1)));
+        let path = b.build().ok()?;
         if paths.0.len() >= 1024 {
             if let Some(old) = paths.1.pop_front() {
                 paths.0.remove(&old);
@@ -209,11 +247,13 @@ pub fn knob_with_enabled(
         cx.notify();
     });
 
-    let id = SharedString::from(format!("knob-{ctl:?}-{label}"));
     div()
         // Include the label so separately placed controls can share a parameter.
-        .id(ElementId::Name(id.clone()))
-        .debug_selector(move || id.to_string())
+        .id((
+            if label.is_empty() { "knob" } else { label },
+            ctl.element_key(),
+        ))
+        .debug_selector(move || format!("knob-{ctl:?}-{label}"))
         .flex()
         .flex_col()
         .items_center()
@@ -285,19 +325,7 @@ fn paint_knob(window: &mut Window, bounds: Bounds<Pixels>, t: f32, bipolar: bool
     }
 
     // Pointer: bold white line from the recessed disc to the body rim.
-    let angle = end.to_radians();
-    let (x0, y0) = (
-        cx + (cap_r * 0.2) * angle.sin(),
-        cy - (cap_r * 0.2) * angle.cos(),
-    );
-    let (x1, y1) = (
-        cx + (body_r - 2.0) * angle.sin(),
-        cy - (body_r - 2.0) * angle.cos(),
-    );
-    let mut b = PathBuilder::stroke(px(2.5));
-    b.move_to(point(px(x0), px(y0)));
-    b.line_to(point(px(x1), px(y1)));
-    if let Ok(p) = b.build() {
+    if let Some(p) = knob_pointer(cx, cy, cap_r, body_r, end) {
         window.paint_path(p, theme::POINTER);
     }
 }
@@ -349,9 +377,7 @@ pub fn fader_v(spec: FaderSpec, cx: &mut Context<UiState>) -> gpui::Stateful<gpu
     });
 
     div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "fader-{ctl:?}"
-        ))))
+        .id(("fader", ctl.element_key()))
         .flex()
         .flex_none()
         .w(px(width + 22.0))
@@ -677,30 +703,20 @@ fn paint_xfader(window: &mut Window, bounds: Bounds<Pixels>, value: f32) {
 /// Dual vertical LED meters. `levels` are linear peaks (0..1+), mapped onto a
 /// -50..0 dB scale. Fills the height of its parent.
 pub fn meter(levels: [f32; 2], width: f32) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .gap(px(2.))
-        .w(px(width * 2.0 + 2.0))
-        .h_full()
-        .child(
-            canvas(
-                move |_, _, _| {},
-                move |bounds, _, window, _| {
-                    paint_meter(window, bounds, levels[0], width);
-                },
-            )
-            .flex_1(),
-        )
-        .child(
-            canvas(
-                move |_, _, _| {},
-                move |bounds, _, window, _| {
-                    paint_meter(window, bounds, levels[1], width);
-                },
-            )
-            .flex_1(),
-        )
+    let gap = 2.0f32;
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x = pf(bounds.origin.x);
+            let top = pf(bounds.origin.y);
+            let h = pf(bounds.size.height);
+            paint_meter_bar(window, x, top, width, h, levels[0]);
+            paint_meter_bar(window, x + width + gap, top, width, h, levels[1]);
+        },
+    )
+    .flex_none()
+    .w(px(width * 2.0 + gap))
+    .h_full()
 }
 
 fn meter_fill(v: f32) -> f32 {
@@ -712,10 +728,7 @@ fn meter_fill(v: f32) -> f32 {
     }
 }
 
-fn paint_meter(window: &mut Window, bounds: Bounds<Pixels>, level: f32, width: f32) {
-    let x = pf(bounds.origin.x) + (pf(bounds.size.width) - width) / 2.0;
-    let top = pf(bounds.origin.y);
-    let h = pf(bounds.size.height);
+fn paint_meter_bar(window: &mut Window, x: f32, top: f32, width: f32, h: f32, level: f32) {
     quad_round(window, x, top, width, h, 2.0, theme::PANEL_INSET);
 
     let fill = meter_fill(level);

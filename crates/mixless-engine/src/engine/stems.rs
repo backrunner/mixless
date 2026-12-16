@@ -88,6 +88,10 @@ impl Engine {
         for gain in &slot.stem_gain {
             gain.store(1000, Ordering::Relaxed);
         }
+        for gain in &slot.stem_stretch_gain {
+            gain.store(1000, Ordering::Relaxed);
+        }
+        slot.stem_stretch_active.store(false, Ordering::Release);
     }
 }
 impl DeckSlot {

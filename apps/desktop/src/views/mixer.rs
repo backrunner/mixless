@@ -3,7 +3,7 @@
 //! dual LED meters, crossfader at the bottom.
 
 use gpui::prelude::*;
-use gpui::{IntoElement, SharedString, Styled, px};
+use gpui::{IntoElement, Styled, px};
 use mixless_protocol::{DeckId, EqBand};
 
 use crate::controls::{FaderSpec, KnobSpec, fader_v, knob, meter, xfader};
@@ -12,21 +12,61 @@ use crate::theme;
 use crate::views::deck::deck_label;
 
 impl UiState {
-    pub fn render_mixer(
-        &self,
+    pub(crate) fn render_mixer_cached(
+        &mut self,
         cx: &mut gpui::Context<Self>,
         width: f32,
         compact_height: bool,
+        viewport_width: f32,
+        viewport_height: f32,
+        scale: f32,
     ) -> gpui::AnyElement {
+        let ch_a = self.render_channel_cached(
+            cx,
+            DeckId::A,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+        );
+        let ch_b = self.render_channel_cached(
+            cx,
+            DeckId::B,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+        );
         let channels = gpui::div()
             .flex()
             .flex_1()
             .min_h_0()
             .gap_1()
-            .child(self.render_channel(cx, DeckId::A, compact_height))
-            .child(self.render_channel(cx, DeckId::B, compact_height));
+            .child(ch_a)
+            .child(ch_b);
+        let xf_section = self.render_mixer_xfader_cached(viewport_width, scale, cx);
 
-        let xf_section = gpui::div()
+        gpui::div()
+            .id("mixer")
+            .flex()
+            .flex_none()
+            .w(px(width))
+            .min_w(px(width))
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(8.))
+            .bg(theme::PANEL)
+            .border_1()
+            .border_color(theme::LINE)
+            .child(channels)
+            .child(xf_section)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_mixer_xfader(&self, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
+        gpui::div()
+            .size_full()
             .flex()
             .flex_none()
             .items_center()
@@ -48,42 +88,20 @@ impl UiState {
                     .text_color(theme::DECK_B)
                     .child("B"),
             )
-            .child(gpui::div().flex_1().h(px(1.)).bg(theme::LINE));
-
-        gpui::div()
-            .id("mixer")
-            .flex()
-            .flex_none()
-            .w(px(width))
-            .min_w(px(width))
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded(px(8.))
-            .bg(theme::PANEL)
-            .border_1()
-            .border_color(theme::LINE)
-            .child(channels)
-            .child(xf_section)
+            .child(gpui::div().flex_1().h(px(1.)).bg(theme::LINE))
             .into_any_element()
     }
 
-    fn render_channel(
+    pub(crate) fn render_mixer_top_knobs(
         &self,
         cx: &mut gpui::Context<Self>,
         deck: DeckId,
         compact_height: bool,
     ) -> gpui::AnyElement {
         let d = self.deck(deck);
-        let dc = theme::deck_color(deck);
-        let flip = deck == DeckId::B;
-        let pfl_available = self.snapshot.pfl_available;
         let top_diameter = 22.0;
-        let eq_diameter = if compact_height { 26.0 } else { 30.0 };
-        let eq_row_width = 56.0;
-
-        /* top row: TRIM + FILTER side by side */
-        let top_knobs = gpui::div()
+        gpui::div()
+            .size_full()
             .flex()
             .flex_none()
             .items_start()
@@ -128,10 +146,23 @@ impl UiState {
                     bipolar: false,
                 },
                 cx,
-            ));
+            ))
+            .into_any_element()
+    }
 
-        /* EQ column: kill dot on the outer side of each knob */
+    pub(crate) fn render_mixer_eq_col(
+        &self,
+        cx: &mut gpui::Context<Self>,
+        deck: DeckId,
+        compact_height: bool,
+    ) -> gpui::AnyElement {
+        let d = self.deck(deck);
+        let flip = deck == DeckId::B;
+        let eq_diameter = if compact_height { 26.0 } else { 30.0 };
+        let eq_row_width = 56.0;
+
         let mut eq_col = gpui::div()
+            .size_full()
             .flex()
             .flex_none()
             .w(px(eq_row_width))
@@ -147,7 +178,7 @@ impl UiState {
             let killed = d.eq_kill[band.index()];
             let kill_btn = {
                 let el = gpui::div()
-                    .id(SharedString::from(format!("kill-{:?}-{:?}", deck, band)))
+                    .id(("kill", deck.index() * 3 + band.index()))
                     .flex_none()
                     .size(px(8.))
                     .rounded(px(2.))
@@ -199,11 +230,63 @@ impl UiState {
                 )));
             eq_col = eq_col.child(eq_row);
         }
+        eq_col.into_any_element()
+    }
+
+    pub(crate) fn render_mixer_fader(
+        &self,
+        cx: &mut gpui::Context<Self>,
+        deck: DeckId,
+    ) -> gpui::AnyElement {
+        let d = self.deck(deck);
+        let dc = theme::deck_color(deck);
+        fader_v(
+            FaderSpec {
+                ctl: FaderCtl::Channel(deck),
+                value: d.fader,
+                min: 0.0,
+                max: 1.0,
+                width: 12.0,
+                color: dc,
+                ticks: true,
+            },
+            cx,
+        )
+        .h_full()
+        .into_any_element()
+    }
+
+    fn render_channel_cached(
+        &mut self,
+        cx: &mut gpui::Context<Self>,
+        deck: DeckId,
+        compact_height: bool,
+        viewport_width: f32,
+        viewport_height: f32,
+        scale: f32,
+    ) -> gpui::AnyElement {
+        let dc = theme::deck_color(deck);
+        let flip = deck == DeckId::B;
+        let pfl_available = self.snapshot.pfl_available;
+        let on = self.deck(deck).pfl;
+        let level = self.deck(deck).level;
+
+        let top_knobs =
+            self.render_mixer_top_cached(deck, compact_height, viewport_width, scale, cx);
+        let eq_col = self.render_mixer_eq_cached(
+            deck,
+            compact_height,
+            viewport_width,
+            viewport_height,
+            scale,
+            cx,
+        );
+        let fader =
+            self.render_mixer_fader_cached(deck, viewport_width, viewport_height, scale, cx);
 
         let pfl_btn = {
-            let on = d.pfl;
             let el = gpui::div()
-                .id(SharedString::from(format!("pfl-{:?}", deck)))
+                .id(("pfl", deck.index()))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -247,22 +330,11 @@ impl UiState {
             .justify_center()
             .gap(px(4.))
             .pb_1()
-            .child(meter(d.level, 5.0))
-            .child(fader_v(
-                FaderSpec {
-                    ctl: FaderCtl::Channel(deck),
-                    value: d.fader,
-                    min: 0.0,
-                    max: 1.0,
-                    width: 12.0,
-                    color: dc,
-                    ticks: true,
-                },
-                cx,
-            ));
+            .child(meter(level, 5.0))
+            .child(fader);
 
         gpui::div()
-            .id(SharedString::from(format!("ch-{:?}", deck)))
+            .id(("ch", deck.index()))
             .flex()
             .flex_1()
             .min_w_0()

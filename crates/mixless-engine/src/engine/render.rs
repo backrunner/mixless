@@ -109,8 +109,10 @@ impl Shared {
                 deck.fx_clock = None;
                 deck.source = bufs[index].clone();
                 deck.stems = None;
-                deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15));
+                deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025));
                 deck.stem_values = [1.; 4];
+                deck.stem_stretch_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020));
+                deck.stem_stretch_values = [1.; 4];
                 deck.position = if buffer_id == 0 {
                     0.
                 } else {
@@ -139,6 +141,11 @@ impl Shared {
                 deck.automix_eq = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15));
                 deck.fader =
                     SmoothValue::new(slot.fader.load(Ordering::Relaxed) as f32 / 1000., sr, 0.003);
+                deck.post_gain = SmoothValue::new(
+                    slot.automix_post_milli.load(Ordering::Relaxed) as f32 / 1000.,
+                    sr,
+                    0.003,
+                );
                 let balance = slot.balance_milli.load(Ordering::Relaxed) as f32 / 500. - 1.;
                 deck.balance_l = SmoothValue::new(1. - balance.max(0.), sr, 0.003);
                 deck.balance_r = SmoothValue::new(1. + balance.min(0.), sr, 0.003);
@@ -162,9 +169,18 @@ impl Shared {
                     })
                     .cloned();
             }
+            let auto_active = self.automation.enabled.load(Ordering::Acquire);
+            let stem_smooth = if auto_active { 0.020 } else { 0.025 };
             for i in 0..4 {
+                deck.stem_gain[i].set_duration(sr, stem_smooth);
+                deck.stem_stretch_gain[i].set_duration(sr, stem_smooth);
                 deck.stem_gain[i].set(if deck.stems.is_some() {
                     slot.effective_stem(i, self.compensation_active())
+                } else {
+                    1.
+                });
+                deck.stem_stretch_gain[i].set(if deck.stems.is_some() {
+                    slot.effective_stem_stretched(i, self.compensation_active())
                 } else {
                     1.
                 });
@@ -313,6 +329,8 @@ impl Shared {
             deck.automix_gain.set(db_to_lin(auto_db));
             deck.fader
                 .set(slot.fader.load(Ordering::Relaxed) as f32 / 1000.0);
+            deck.post_gain
+                .set(slot.automix_post_milli.load(Ordering::Relaxed) as f32 / 1000.0);
             // Linear balance: center passes both channels at unity, each
             // extreme silences the opposite side.
             let balance = slot.balance_milli.load(Ordering::Relaxed) as f32 / 500.0 - 1.0;
@@ -409,9 +427,22 @@ impl Shared {
         });
         let cue_mix = self.cue_mix.load(Ordering::Relaxed) as f32 / 1000.0;
         let cue_gain = self.cue_gain.load(Ordering::Relaxed) as f32 / 1000.0;
+        let builds = rt.automation.drum_block(&self.automation);
         for i in 0..frames {
-            let (mut al, mut ar) = self.render_deck(0, &mut rt.decks[0], sr, bufs[0].as_deref());
-            let (mut bl, mut br) = self.render_deck(1, &mut rt.decks[1], sr, bufs[1].as_deref());
+            let (mut al, mut ar) = self.render_deck(
+                0,
+                &mut rt.decks[0],
+                sr,
+                bufs[0].as_deref(),
+                builds[0].get(i),
+            );
+            let (mut bl, mut br) = self.render_deck(
+                1,
+                &mut rt.decks[1],
+                sr,
+                bufs[1].as_deref(),
+                builds[1].get(i),
+            );
             if preview[0] {
                 (al, ar) = (0., 0.);
             }
@@ -431,8 +462,8 @@ impl Shared {
             peak[0][1] = peak[0][1].max(ar.abs());
             peak[1][0] = peak[1][0].max(bl.abs());
             peak[1][1] = peak[1][1].max(br.abs());
-            let cross_a = rt.cross[0].next();
-            let cross_b = rt.cross[1].next();
+            let cross_a = (rt.cross[0].next() * rt.decks[0].post_gain.next()).min(1.0);
+            let cross_b = (rt.cross[1].next() * rt.decks[1].post_gain.next()).min(1.0);
             let mut l = al * cross_a + bl * cross_b;
             let mut r = ar * cross_a + br * cross_b;
             let send_a = rt.send_levels[0].next() * cross_a;

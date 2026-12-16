@@ -1,5 +1,5 @@
 //! Loading/resampling only, off the UI and audio callback; never starts inference.
-use crate::{Error, Processor, Result, cache};
+use crate::{cache, Error, Processor, Result};
 use std::sync::Arc;
 
 impl Processor {

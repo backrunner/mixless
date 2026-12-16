@@ -242,6 +242,8 @@ pub enum Command {
     },
     PauseAutomix,
     ResumeAutomix,
+    /// Return taken-over transition lanes smoothly back to the active plan.
+    RestoreAutomix,
     SkipAutomix,
     StopAutomix,
     CreatePlaylist {

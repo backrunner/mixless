@@ -288,10 +288,15 @@ pub(super) fn loop_out(plan: &mut MixPlan) {
     mix.incoming[StemKind::Vocals.index()] =
         line(&[(0., 0.), (n / 2., 0.), (n / 2. + 1., 1.), (n, 1.)]);
     mix.incoming[StemKind::Instruments.index()] = mix.incoming[StemKind::Vocals.index()].clone();
+    let bass_start = (n / 2. - 0.125).max(0.);
     mix.outgoing[StemKind::Bass.index()] =
-        line(&[(0., 1.), (n / 2., 1.), (n / 2. + 0.25, 0.), (n, 0.)]);
+        line(&[(0., 1.), (bass_start, 1.), (n / 2., 0.), (n, 0.)]);
     mix.incoming[StemKind::Bass.index()] =
-        line(&[(0., 0.), (n / 2., 0.), (n / 2. + 0.25, 1.), (n, 1.)]);
+        line(&[(0., 0.), (bass_start, 0.), (n / 2., 1.), (n, 1.)]);
+    // Duck the looped outgoing kit at the bass exchange so two dense breakbeats
+    // never flam across the second half of the handoff.
+    mix.outgoing[StemKind::Drums.index()] =
+        line(&[(0., 1.), (n / 2., 1.), (n / 2. + 0.5, 0.2), (n, 0.)]);
     plan.requires_stems = true;
     plan.stem_mix = Some(mix);
 }
@@ -515,12 +520,14 @@ pub(super) fn swap(plan: &mut MixPlan, handoff: f32, drum_bar: f32, voice: (f32,
         v * v * (3. - 2. * v)
     };
     let (voice_out, voice_in) = voice;
+    let drum_cut = (drum_bar - 0.125).max(0.);
+    let bass_cut = (handoff - 0.125).max(0.);
     let gain = |u: f32, stem: usize, incoming: bool| -> f32 {
         match (stem, incoming) {
             (1, true) => ease((u - (drum_bar - 1.)) / 1.),
-            (1, false) => 1. - ease((u - drum_bar) / 0.25),
-            (3, true) => ease((u - handoff) / 0.25),
-            (3, false) => 1. - ease((u - handoff) / 0.25),
+            (1, false) => 1. - ease((u - drum_cut) / 0.125),
+            (3, true) => ease((u - bass_cut) / 0.125),
+            (3, false) => 1. - ease((u - bass_cut) / 0.125),
             (2, true) => ease((u - (handoff - 0.5)) / 2.),
             (2, false) => 1. - ease((u - handoff) / 2.),
             (0, false) => 1. - ease((u - voice_out) / 0.25),
@@ -582,16 +589,12 @@ pub(super) fn swap(plan: &mut MixPlan, handoff: f32, drum_bar: f32, voice: (f32,
         eq.high = Polyline::constant(0.);
     }
     if ride {
-        // Throw the last word into a short echo as the voice closes.
+        // Throw the last word into a short echo while the vocal is still open,
+        // closing the send alongside the dry vocal release.
         let end = voice_out;
-        let word = (end - 0.25).max(handoff);
+        let word = (end - 0.25).max(handoff * 0.5);
         lanes.fx_send_a = Polyline {
-            nodes: vec![
-                (0., 0.),
-                (word, 0.),
-                (end + 0.25, 0.25),
-                ((end + 0.75).min(n), 0.),
-            ],
+            nodes: vec![(0., 0.), (word, 0.), (end, 0.28), ((end + 0.25).min(n), 0.)],
         };
         lanes.fx_send_a.nodes.dedup_by(|x, y| x.0 <= y.0);
     }
@@ -676,9 +679,10 @@ pub(super) fn carry(plan: &mut MixPlan, shape: &crate::ride::Shape, bpm: f32) {
             // bars before the swap, and the outgoing kit steps out on it.
             (1, false) => 1. - ease((u - (swap - 0.5)) / 0.5),
             (1, true) => ease((u - swap / 2.) / (swap / 2.)),
-            // Bass changes hands on the bar line, never doubled.
+            // Bass changes hands in the final offbeat pocket before the bar
+            // line so Beat 1 lands at full level without a gap or doubling.
             (3, false) => 1. - ease((u - (swap - 0.125)) / 0.125),
-            (3, true) => ease((u - swap) / 0.125),
+            (3, true) => ease((u - (swap - 0.125)) / 0.125),
             // Tonal layers cross over the phrase at equal power.
             (_, false) => (phrase * quarter).cos(),
             (_, true) => (phrase * quarter).sin(),
@@ -745,34 +749,29 @@ pub(super) fn carry(plan: &mut MixPlan, shape: &crate::ride::Shape, bpm: f32) {
     let mut send = vec![(0., 0.)];
     let fx = match shape.exit {
         Exit::Tail => {
-            send.extend([(fade_from, 0.), (voice_end.min(gone), 0.18), (fade_to, 0.)]);
+            let lead = (fade_from - 0.5).max(leave * 0.5);
+            send.extend([(lead, 0.), (fade_from, 0.22), (fade_to, 0.)]);
             crate::send_fx::reverb(2.)
         }
         Exit::Throw => {
             // The dry voice stops with the word; the echo carries it on.
-            hp.extend([(voice_end, body), (fade_to, 600.)]);
-            send.extend([
-                (voice_end - 0.25, 0.),
-                (voice_end - 0.0625, 0.35),
-                (voice_end + 0.0625, 0.),
-            ]);
+            let lead = (fade_from - 0.25).max(0.125);
+            hp.extend([(fade_from, body), (fade_to, 600.)]);
+            send.extend([(lead, 0.), (fade_from, 0.35), (fade_to, 0.)]);
             crate::send_fx::echo(mixless_protocol::FxKind::LowCutEcho, 0.75, 0.5, bpm)
         }
         Exit::Sweep => {
             // Filter the released tail as the incoming drop arrives.
-            let from = voice_end.max(leave);
-            hp.extend([(from, body), (fade_to, 2500.)]);
-            send.extend([(from, 0.), (voice_end, 0.3), (fade_to, 0.)]);
+            let lead = (fade_from - 0.375).max(leave * 0.5);
+            hp.extend([(fade_from, body), (fade_to, 2500.)]);
+            send.extend([(lead, 0.), (fade_from, 0.30), (fade_to, 0.)]);
             crate::send_fx::echo(mixless_protocol::FxKind::LowCutEcho, 0.5, 0.3, bpm)
         }
         Exit::Wash => {
             // Push the voice back into a long room while it fades.
-            lp.extend([(fade_from.max(leave), 20000.), (fade_to, 3000.)]);
-            send.extend([
-                (fade_from.max(leave), 0.),
-                (voice_end.min(gone), 0.4),
-                (n, 0.),
-            ]);
+            let lead = (fade_from - 0.75).max(leave * 0.5);
+            lp.extend([(lead, 20000.), (fade_to, 3000.)]);
+            send.extend([(lead, 0.), (fade_from, 0.38), (fade_to, 0.)]);
             crate::send_fx::reverb(3.5)
         }
     };
@@ -816,4 +815,82 @@ pub(super) fn carry(plan: &mut MixPlan, shape: &crate::ride::Shape, bpm: f32) {
         },
     ];
     plan.stages.retain(|s| s.end_bar > s.start_bar);
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+    use crate::ride::{Exit, Shape};
+    use mixless_protocol::{MixPlanSummary, StrategyId, TrackId};
+
+    fn blank_plan(bars: u16) -> MixPlan {
+        MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (TrackId(1), TrackId(2)),
+                strategy: StrategyId::StemSwap,
+                score: 0.9,
+                used_fallback: false,
+                length_bars: bars,
+            }),
+            clock: Polyline {
+                nodes: vec![(0., 0.), (bars as f32, bars as f32 * 2.)],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn carry_and_swap_send_envelopes_open_while_dry_vocal_is_audible_and_bass_lands_on_downbeat() {
+        for exit in [Exit::Tail, Exit::Throw, Exit::Sweep, Exit::Wash] {
+            let mut plan = blank_plan(8);
+            let shape = Shape {
+                leave: 4.0,
+                voice_end: 6.5,
+                sit_db: -1.5,
+                entry_db: 0.0,
+                exit,
+            };
+            carry(&mut plan, &shape, 124.0);
+            let stems = plan.stem_mix.as_ref().expect("carry stem mix");
+            let peak = plan
+                .lanes
+                .fx_send_a
+                .nodes
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("send nodes");
+            assert!(
+                peak.1 >= 0.20,
+                "carry {exit:?} send peak must not collapse under dedup: {:?}",
+                plan.lanes.fx_send_a.nodes
+            );
+            assert!(
+                stems.outgoing[StemKind::Vocals.index()].sample(peak.0) > 0.5,
+                "carry {exit:?} send must peak while vocal stem is still open"
+            );
+            // Bass swap completes onto the bar line (`swap = 2.0`), landing Beat 1 at unity.
+            assert!(stems.incoming[StemKind::Bass.index()].sample(2.0) >= 0.99);
+            assert!(stems.outgoing[StemKind::Bass.index()].sample(2.0) <= 0.01);
+        }
+
+        let mut swapped = blank_plan(8);
+        swap(&mut swapped, 4.0, 2.0, (5.5, 6.25), true);
+        let stems = swapped.stem_mix.as_ref().expect("swap stem mix");
+        let peak = swapped
+            .lanes
+            .fx_send_a
+            .nodes
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("swap send nodes");
+        assert!(peak.1 >= 0.25);
+        assert!(
+            stems.outgoing[StemKind::Vocals.index()].sample(peak.0) >= 0.95,
+            "swap ride send must peak before outgoing vocal closes"
+        );
+        assert!(stems.incoming[StemKind::Bass.index()].sample(4.0) >= 0.99);
+        assert!(stems.outgoing[StemKind::Bass.index()].sample(4.0) <= 0.01);
+    }
 }

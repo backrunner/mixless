@@ -1,5 +1,6 @@
 use super::{Fade, PlanContext};
-use mixless_protocol::{MixPlan, StemKind, TrackAnalysis};
+use mixless_protocol::{MixPlan, Polyline, StemKind, TrackAnalysis};
+use std::sync::OnceLock;
 
 pub(super) struct Frame {
     pub u: f32,
@@ -8,47 +9,106 @@ pub(super) struct Frame {
     pub voice: [f32; 2],
 }
 
-pub(super) fn frames(p: &MixPlan, ctx: &PlanContext<'_>) -> Option<Vec<Frame>> {
-    let n = p.summary.as_ref()?.length_bars as f32;
-    (0..=128)
-        .map(|i| {
-            let u = n * i as f32 / 128.;
-            let mut bands = [[[0.; 3]; 4]; 2];
-            let mut voice = [0f32; 2];
-            for (d, t, source) in [
-                (0, ctx.outgoing, &p.outgoing_source),
-                (1, ctx.incoming, &p.incoming_source),
-            ] {
-                // A delayed deck has no audible power before its source clock
-                // starts. Sampling its parked source position would invent a
-                // replacement bed and reward a gap that playback cannot fill.
-                if d == 1 && u + 0.0001 < p.incoming_start_bar {
-                    continue;
-                }
-                t.stems.as_ref()?;
+/// Only the source clock determines these observations. A candidate's
+/// playback seconds, pitch, control envelopes and scores are always its own.
+/// Both initializers are sequential leaf computations with no Rayon work.
+#[derive(Default)]
+pub(crate) struct SourceWindow {
+    power: OnceLock<Option<Vec<Power>>>,
+    voices: OnceLock<Box<[Fade]>>,
+}
+
+const POWER_SAMPLES: usize = 129;
+
+struct Power {
+    bands: [[f32; 3]; 4],
+    voice: f32,
+}
+
+impl SourceWindow {
+    // Reserve before publication so concurrent lazy fills cannot overshoot
+    // the cache budget. At most one chop per quarter bar and one breath
+    // per stem frame. Box the sorted list to discard Vec growth slack.
+    pub(crate) fn reservation(t: &TrackAnalysis, source: &Polyline, n: f32) -> usize {
+        let frames = t.stems.as_ref().map_or(0, |s| {
+            let lo = source.sample(0.);
+            let hi = source.sample(n);
+            s.frames
+                .partition_point(|f| f.start_sec < hi)
+                .saturating_sub(s.frames.partition_point(|f| f.start_sec < lo))
+        });
+        let fades = frames.saturating_add((n * 4.) as usize + 1);
+        (std::mem::size_of::<Self>() + POWER_SAMPLES * std::mem::size_of::<Power>())
+            .saturating_add(fades.saturating_mul(std::mem::size_of::<Fade>()))
+    }
+
+    pub(super) fn voices(&self, source: &Polyline, t: &TrackAnalysis, n: f32) -> &[Fade] {
+        self.voices
+            .get_or_init(|| voice_windows(source, t, n, 0.125).into_boxed_slice())
+    }
+
+    fn power(&self, t: &TrackAnalysis, source: &Polyline, n: f32, launch: f32) -> Option<&[Power]> {
+        self.power
+            .get_or_init(|| measure(t, source, n, launch))
+            .as_deref()
+    }
+}
+
+fn measure(t: &TrackAnalysis, source: &Polyline, n: f32, launch: f32) -> Option<Vec<Power>> {
+    crate::level::evidence::with_part_frames(t, |frames| {
+        let mut cursor = crate::cursor::PolylineCursor::new(source);
+        let mut result = Vec::with_capacity(POWER_SAMPLES);
+        for i in 0..POWER_SAMPLES {
+            let u = n * i as f32 / (POWER_SAMPLES - 1) as f32;
+            let mut bands = [[0.; 3]; 4];
+            let mut voice = 0f32;
+            // Never sample a parked source before its audible launch.
+            if u + 0.0001 >= launch {
+                let base_sec = cursor.sample(u);
+                let max_sec = t.duration_sec - 0.001;
                 for j in 0..5 {
-                    let sec = (source.sample(u) + (j as f32 - 2.) * 0.05)
-                        .clamp(0., t.duration_sec - 0.001);
-                    let (f, power) = crate::level::evidence::frame(t, sec)?;
-                    voice[d] = voice[d].max(f.vocal_activity);
-                    for part in 0..3 {
+                    let sec = (base_sec + (j as f32 - 2.) * 0.05).clamp(0., max_sec);
+                    let (activity, parts) = frames.at(sec)?;
+                    voice = voice.max(activity);
+                    for (sum, part) in bands.iter_mut().zip(parts) {
                         for band in 0..3 {
-                            // Three measured groups, four playback stems. Low
-                            // instruments are a bass proxy, not a fourth meter.
-                            let s = if part == 2 && band == 0 { 3 } else { part };
-                            bands[d][s][band] += power[part][band] / 5.;
+                            sum[band] += part[band] / 5.;
                         }
                     }
                 }
             }
-            Some(Frame {
-                u,
-                sec: p.clock.sample(u),
-                bands,
-                voice,
-            })
-        })
-        .collect()
+            result.push(Power { bands, voice });
+        }
+        Some(result)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn frames(p: &MixPlan, ctx: &PlanContext<'_>) -> Option<Vec<Frame>> {
+    measured_frames(p, ctx, [&SourceWindow::default(), &SourceWindow::default()])
+}
+
+pub(super) fn measured_frames(
+    p: &MixPlan,
+    ctx: &PlanContext<'_>,
+    windows: [&SourceWindow; 2],
+) -> Option<Vec<Frame>> {
+    let n = p.summary.as_ref()?.length_bars as f32;
+    ctx.outgoing.stems.as_ref()?;
+    let a = windows[0].power(ctx.outgoing, &p.outgoing_source, n, 0.)?;
+    let b = windows[1].power(ctx.incoming, &p.incoming_source, n, p.incoming_start_bar)?;
+    let mut clk_c = crate::cursor::PolylineCursor::new(&p.clock);
+    let mut result = Vec::with_capacity(POWER_SAMPLES);
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        let u = n * i as f32 / (POWER_SAMPLES - 1) as f32;
+        result.push(Frame {
+            u,
+            sec: clk_c.sample(u),
+            bands: [a.bands, b.bands],
+            voice: [a.voice, b.voice],
+        });
+    }
+    Some(result)
 }
 
 /// Fade only while the singer is resting. A low frame between consonants or

@@ -50,22 +50,18 @@ fn batch_review_preserves_every_file_and_reports_existing_and_internal_conflicts
         ["a.json", "b.json", "bad.json", "newer.json"]
     );
     for report in ready(&batch) {
-        assert!(
-            report
-                .conflicts
-                .iter()
-                .any(|c| c.contains("already exists"))
-        );
+        assert!(report
+            .conflicts
+            .iter()
+            .any(|c| c.contains("already exists")));
         assert!(report.conflicts.iter().any(|c| c.contains("selected file")));
     }
     assert!(batch.entries[2].result.is_err());
-    assert!(
-        batch.entries[3]
-            .result
-            .as_ref()
-            .unwrap_err()
-            .contains("version")
-    );
+    assert!(batch.entries[3]
+        .result
+        .as_ref()
+        .unwrap_err()
+        .contains("version"));
     assert_eq!(hub.presets(), before);
     assert!(!hub.storage_path().exists());
 }
@@ -149,10 +145,9 @@ fn failed_batch_write_keeps_memory_disk_and_runtime_revision_then_retry_saves_al
     let revision = hub.shared.revision.load(Ordering::Acquire);
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    assert!(
-        hub.accept_imports(vec![report.clone(), report.clone()])
-            .is_err()
-    );
+    assert!(hub
+        .accept_imports(vec![report.clone(), report.clone()])
+        .is_err());
     assert_eq!(hub.presets(), before);
     assert_eq!(hub.shared.revision.load(Ordering::Acquire), revision);
     fs::remove_dir(&file).unwrap();
@@ -176,15 +171,13 @@ fn empty_and_oversized_batch_requests_do_not_read_or_save_presets() {
     let path = dir.path().join("large.json");
     let file = fs::File::create(&path).unwrap();
     file.set_len(MAX_IMPORT_BYTES + 1).unwrap();
-    assert!(
-        hub.preview_imports(&[path.clone()])
-            .unwrap_err()
-            .to_string()
-            .contains("64 MiB")
-    );
-    assert!(
-        hub.preview_imports(&vec![path; MAX_IMPORT_FILES + 1])
-            .is_err()
-    );
+    assert!(hub
+        .preview_imports(&[path.clone()])
+        .unwrap_err()
+        .to_string()
+        .contains("64 MiB"));
+    assert!(hub
+        .preview_imports(&vec![path; MAX_IMPORT_FILES + 1])
+        .is_err());
     assert!(!hub.storage_path().exists());
 }

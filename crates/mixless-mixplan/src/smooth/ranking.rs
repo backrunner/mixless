@@ -15,6 +15,7 @@ pub(super) struct Evidence {
     pub key: f32,
     pub key_shift: f32,
     pub clash: f32,
+    pub groove: f32,
     pub drop_cut: bool,
     pub scratch_cut: bool,
     pub spinback: bool,
@@ -69,6 +70,7 @@ mod tests {
             key: 1.,
             key_shift: 0.,
             clash: 0.,
+            groove: 1.,
             drop_cut: false,
             scratch_cut: false,
             spinback: false,
@@ -107,6 +109,7 @@ impl Evidence {
             key,
             key_shift,
             clash,
+            groove,
             drop_cut,
             scratch_cut,
             spinback,
@@ -144,10 +147,20 @@ impl Evidence {
                             | mixless_protocol::SectionLabel::Break
                             | mixless_protocol::SectionLabel::Breakdown
                     )));
+        let skipped_major = crate::drops::skipped(b, bin);
+        let extra_peaks_skipped = crate::drops::peaks(b)
+            .iter()
+            .filter(|p| p.1 <= bin + 0.05)
+            .count()
+            .saturating_sub(skipped_major);
+        let late_entry_excess = (bin / b.duration_sec.max(1.) - 0.45).max(0.);
         let position = (if recovery_overlap { 0.12 } else { 0. })
-            - 0.03 * bin / b.duration_sec
-            // Each major peak skipped by a late entry is music never heard.
-            - 0.08 * crate::drops::skipped(b, bin) as f32
+            - 0.03 * bin / b.duration_sec.max(1.)
+            - 0.14 * late_entry_excess
+            // Each major peak skipped by a late entry is music never heard;
+            // earlier lighter choruses/drops skipped past the intro also count.
+            - 0.08 * skipped_major as f32
+            - 0.035 * extra_peaks_skipped as f32
             - if explicit_out {
                 0.
             } else {
@@ -179,24 +192,31 @@ impl Evidence {
             _ => 0.35,
         };
         let quality = if blend {
-            // A looped-out handoff is a genuine improvement on the same blend
-            // window, so it scores a touch above a plain swap.
             0.57 + 0.10 * key + 0.10 * structural_score - 0.10 * clash
-                + if loop_out { 0.04 } else { 0. }
-                + if loop_out && stem_pair { 0.04 } else { 0. }
         } else if loop_roll {
-            0.39 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
+            0.42 + 0.08 * structural_score + 0.05 * (1. - vocal_a.min(vocal_b))
         } else {
+            let active_drop_cut = drop_cut
+                && (options.live_moves == crate::LiveMoves::Active
+                    || options.strategy == Some(S::DropCut));
             0.35 + 0.10 * structural_score
                 + 0.02 * fx_decision.confidence
                 + 0.08 * (1. - vocal_a.min(vocal_b))
-                + if drop_cut { 0.08 } else { 0. }
+                + if active_drop_cut {
+                    0.20
+                } else if drop_cut {
+                    0.10
+                } else {
+                    0.
+                }
                 + if spinback { 0.06 } else { 0. }
                 // A handoff that has passed every safety gate as a real
                 // overlap is smoother than a dry boundary cut at the same
                 // place. Performance cuts carry their own accent reward.
                 + if n >= 2. && !drop_cut && !spinback && !scratch_cut {
                     0.05 * (1. - (-n / 4.).exp())
+                } else if n < 2. && !drop_cut && !spinback && !scratch_cut {
+                    -0.16
                 } else {
                     0.
                 }
@@ -247,28 +267,86 @@ impl Evidence {
         // A short bridge is a fallback. A complete, compatible recovery overlap
         // earns useful duration even while preserving a vocal foreground.
         let length_fit = if blend {
-            // Judge sustained compatibility across the whole interval. A useful
-            // long blend earns room to develop, with no penalty beyond 24/32 bars.
-            blend_duration_reward(n, key, clash)
+            // Progressive instrumental Outro/Break -> Intro overlaps earn room
+            // up to 32–64 bars; vocal-bearing or compact arrangements peak at an
+            // 8–16 bar club sweet spot instead of dragging two songs together.
+            let progressive_bed = vocal_a.max(vocal_b) < 0.35
+                && matches!(
+                    sb,
+                    mixless_protocol::SectionLabel::Intro
+                        | mixless_protocol::SectionLabel::Break
+                        | mixless_protocol::SectionLabel::Breakdown
+                );
+            let max_natural = (a.bars.len().min(b.bars.len()) as f32 * 0.5).max(16.);
+            if progressive_bed && n <= max_natural {
+                blend_duration_reward(n, key, clash)
+            } else {
+                let sweet_bars = if progressive_bed {
+                    n.min(max_natural)
+                } else {
+                    n.min(16.)
+                };
+                let excess = (n - sweet_bars).max(0.);
+                blend_duration_reward(sweet_bars, key, clash) - 0.0025 * excess
+            }
+        } else if loop_roll {
+            0.08 * (1. - (-n / 16.).exp()) * (0.6 + 0.4 * key)
         } else if recovery_overlap && !drop_cut && !scratch_cut && n >= 4. {
             0.10 * (1. - (-n / 16.).exp())
         } else {
             0.
         };
-        let score =
-            ((quality + position + phrase * 0.12 + energy * 0.05 + kick * 0.03 + length_fit
-                - crate::score::shift_cost(key_shift)
-                - quiet_pair * 0.25
-                - surge * 0.15
-                - if n < 2. {
-                    0.35 * crate::energy::unearned_rise(a, b, end, bin)
-                } else {
-                    0.
-                }
-                - crate::energy::contrast_cost(a, b, end, bin)
-                + if structural { 0.03 } else { 0. })
-                / 1.4)
-                .clamp(0., 1.);
+        // Straight-vs-triplet rhythmic clashes hurt whole-track blends more than
+        // stem pairs (where drums can swap cleanly instead of overlapping).
+        let groove_penalty = if blend || loop_roll {
+            let weight = if stem_pair { 0.03 } else { 0.08 };
+            (1.0 - groove.clamp(0.0, 1.0)) * weight
+        } else {
+            0.0
+        };
+        // Cool down repeating a headline accent or loop move back-to-back;
+        // consecutive clean blends are normal DJ craft and never penalized.
+        let history_delta = if options.strategy.is_none() && !options.recent_strategies.is_empty() {
+            let last = options.recent_strategies.last().copied();
+            let is_accent = drop_cut || spinback || scratch_cut;
+            let last_was_accent = matches!(
+                last,
+                Some(S::DropCut | S::Spinback | S::TapeStop | S::BuildRoll | S::ScratchCut)
+            );
+            let is_loop = loop_out || loop_roll;
+            let last_was_loop = matches!(last, Some(S::LoopOut | S::LoopConstruct));
+            if is_accent && last_was_accent {
+                -0.06
+            } else if is_loop && last_was_loop {
+                -0.04
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let score = ((quality
+            + position
+            + phrase * 0.12
+            + energy * 0.05
+            + kick * 0.03
+            + length_fit
+            + history_delta
+            - groove_penalty
+            // Price a verified exact correction within the key term. Even
+            // at two semitones its cost stays below the neighbour discount.
+            - crate::score::shift_cost(key_shift) * if key == 1. { 0.10 } else { 1. }
+            - quiet_pair * 0.25
+            - surge * 0.15
+            - if n < 2. {
+                0.35 * crate::energy::unearned_rise(a, b, end, bin)
+            } else {
+                0.
+            }
+            - crate::energy::contrast_cost(a, b, end, bin)
+            + if structural { 0.03 } else { 0. })
+            / 1.4)
+            .clamp(0., 1.);
         Some(score)
     }
 }

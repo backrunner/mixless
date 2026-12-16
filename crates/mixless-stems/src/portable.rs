@@ -1,5 +1,5 @@
 //! Cache transfer is available on every platform and never loads a model.
-use crate::{Error, Processor, Result, cache};
+use crate::{cache, Error, Processor, Result};
 use std::{fs, path::Path};
 
 pub const FILES: [&str; 5] = [

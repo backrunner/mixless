@@ -22,7 +22,7 @@ impl PackageButton {
             Self::Cancel => s.cancel_package(),
             Self::Close => {
                 s.package.export_open = false;
-                s.keyboard_focus.focus(window);
+                s.keyboard_focus.focus(window, cx);
             }
         }
         cx.notify();

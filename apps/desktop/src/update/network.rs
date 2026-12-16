@@ -7,39 +7,57 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    client(60)?
-        .get(url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json::<T>())
-        .map_err(|e| format!("GET {url}: {e}"))
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const JSON_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+fn user_agent() -> String {
+    format!("mixless/{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .user_agent(format!("mixless/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("Cannot initialize update client: {e}"))
+pub(super) fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let ua = user_agent();
+    let response = mixless_net::open_get(
+        url,
+        &[("User-Agent", ua.as_str())],
+        CONNECT_TIMEOUT,
+        JSON_READ_TIMEOUT,
+    )
+    .map_err(|e| format!("GET {url}: {e}"))?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("GET {url}: HTTP {status}"));
+    }
+    let bytes = response
+        .read_to_vec(MAX_JSON_BYTES)
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("GET {url}: {e}"))
 }
 
 pub(super) fn download(url: &str, dest: &Path, progress: impl Fn(u8)) -> Result<(), String> {
     progress(0);
     let mut last_percent = 0;
-    let mut response = client(900)?
-        .get(url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Download failed: {e}"))?;
+    let ua = user_agent();
+    let response = mixless_net::open_get(
+        url,
+        &[("User-Agent", ua.as_str())],
+        CONNECT_TIMEOUT,
+        DOWNLOAD_READ_TIMEOUT,
+    )
+    .map_err(|e| format!("Download failed: {e}"))?;
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("Download failed: HTTP {status}"));
+    }
     let total = response.content_length().unwrap_or(0);
+    let mut reader = response.into_reader();
     let mut file =
         fs::File::create(dest).map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
     let mut written = 0u64;
     let mut buf = [0u8; 262144];
     loop {
-        let n = response
+        let n = reader
             .read(&mut buf)
             .map_err(|e| format!("Download interrupted: {e}"))?;
         if n == 0 {

@@ -1,6 +1,6 @@
 //! Shared offline fixtures for behavioral engine tests.
 
-mod allocation;
+pub(super) mod allocation;
 mod automix_gain;
 mod cues;
 mod fx;

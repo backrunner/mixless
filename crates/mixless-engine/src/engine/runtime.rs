@@ -28,14 +28,17 @@ impl DeckRt {
             source_revision: 0,
             source: None,
             stems: None,
-            stem_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15)),
+            stem_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025)),
             stem_values: [1.; 4],
+            stem_stretch_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020)),
+            stem_stretch_values: [1.; 4],
             touching: false,
             monitor_scrub: false,
             scratch_speed: 0.0,
             slip_position: 0.0,
             amplitude: SmoothValue::new(0.0, sr, 0.001),
             fader: SmoothValue::new(1.0, sr, 0.003),
+            post_gain: SmoothValue::new(1.0, sr, 0.003),
             balance_l: SmoothValue::new(1.0, sr, 0.003),
             balance_r: SmoothValue::new(1.0, sr, 0.003),
             eq: std::array::from_fn(|_| SmoothValue::new(1.0, sr, 0.005)),
@@ -143,6 +146,7 @@ impl Shared {
         rt: &mut DeckRt,
         device_sr: f32,
         buf: Option<&AudioBuffer>,
+        build: Option<&[f32; 2]>,
     ) -> (f32, f32) {
         let slot = &self.decks[idx];
         rt.cue_sample = [0.0; 2];
@@ -152,10 +156,16 @@ impl Shared {
             return (output[0], output[1]);
         };
         rt.stem_values = std::array::from_fn(|i| rt.stem_gain[i].next());
+        rt.stem_stretch_values = std::array::from_fn(|i| rt.stem_stretch_gain[i].next());
         let source = crate::source::StemSource::new(
             buf,
             rt.stems.as_ref().map(|s| s.audio.as_ref()),
             rt.stem_values,
+        );
+        let stretch_source = crate::source::StemSource::new(
+            buf,
+            rt.stems.as_ref().map(|s| s.audio.as_ref()),
+            rt.stem_stretch_values,
         );
 
         let src_sr = buf.sample_rate.max(1) as f32;
@@ -229,7 +239,9 @@ impl Shared {
             .map(|(anchor, beat, slope)| beat + (ph - anchor) * slope);
 
         if amplitude > 0.0 && (rt.music_mode || music_blend > 0.0) {
-            let (music, music_step) = rt.music.next(&source, &rt.resampler, ph, rt.music_params);
+            let (music, music_step) =
+                rt.music
+                    .next(&stretch_source, &rt.resampler, ph, rt.music_params);
             l += music_blend * (music[0] - l);
             r += music_blend * (music[1] - r);
             if rt.music_mode {
@@ -282,6 +294,11 @@ impl Shared {
         rt.isolator_l.gain = eq;
         rt.isolator_r.gain = eq;
 
+        // A loop follows the incoming drum fader and all normal channel DSP.
+        if let Some(hit) = build {
+            l += hit[0] * rt.stem_values[1];
+            r += hit[1] * rt.stem_values[1];
+        }
         let normalized_amplitude = amplitude * buf.loudness.gain;
         l = rt
             .filter_l

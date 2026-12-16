@@ -34,7 +34,19 @@ pub(super) fn owed_peak(track: &TrackAnalysis, entry: f32) -> Option<(f32, f32)>
                 .iter()
                 .any(|s| s.label == S::Drop && s.start_sec < p.1 - 0.05 && s.end_sec > p.0 + 0.05)
     });
+    let bar_sec = track.tempo.meter_num.max(1) as f32 * 60. / track.tempo.global_bpm.max(20.);
     let first_drop = first_drop.map(|peak| {
+        // An extended continuous movement (>= 48 local bars, e.g. 96+ s at 120 BPM
+        // or 64+ s at 180 BPM) that ends on a measured timbral/structural novelty
+        // boundary completes the owed movement instead of forcing a 250+ s run
+        // to play out to EOF. Standard EDM drops (< 48 bars) keep whole-run protection.
+        let extended_movement = peak.1 - peak.0 >= 48. * bar_sec - 0.05
+            && track.phrase_boundaries.iter().any(|p| {
+                (p.time_sec - peak.1).abs() < 0.08 && p.confidence >= 0.60 && p.novelty >= 0.20
+            });
+        if extended_movement {
+            return peak;
+        }
         // Keep the remainder of a contiguous peak after a late entry. Only a
         // measured release makes its internal units complete for set policy.
         runs(track)
@@ -519,4 +531,40 @@ fn late_entry_does_not_finish_a_contiguous_peak_after_one_short_unit() {
     assert_eq!(owed_peak(&t, 48.), Some((48., 144.)));
     assert!(!allows(&t, 64., 80., 48., false));
     assert!(allows(&t, 128., 144., 48., false));
+}
+
+#[cfg(test)]
+#[test]
+fn extended_movement_with_measured_boundary_completes_owed_peak_while_short_drop_does_not() {
+    use mixless_protocol::{PhraseBoundary, Section};
+    // 120 BPM => 2s/bar; 56-bar Drop (112s) followed directly by 40-bar Chorus (80s).
+    let mut t = crate::tests::track(1, 120., "8A", S::Drop, 112, 0.9, 0.3);
+    t.sections = [
+        (0., 16., S::Intro),
+        (16., 128., S::Drop),
+        (128., 208., S::Chorus),
+        (208., 224., S::Outro),
+    ]
+    .into_iter()
+    .map(|(start_sec, end_sec, label)| Section {
+        start_sec,
+        end_sec,
+        label,
+    })
+    .collect();
+    // Without a measured novelty boundary at 128s, whole-run protection holds to 208s.
+    t.phrase_boundaries = vec![PhraseBoundary {
+        time_sec: 128.,
+        confidence: 0.4,
+        novelty: 0.05,
+    }];
+    assert_eq!(owed_peak(&t, 0.), Some((16., 208.)));
+
+    // With a strong measured novelty boundary at the end of the 56-bar Drop, it completes at 128s.
+    t.phrase_boundaries = vec![PhraseBoundary {
+        time_sec: 128.,
+        confidence: 0.8,
+        novelty: 0.35,
+    }];
+    assert_eq!(owed_peak(&t, 0.), Some((16., 128.)));
 }

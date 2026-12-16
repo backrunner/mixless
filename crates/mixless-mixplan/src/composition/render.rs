@@ -1,13 +1,12 @@
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use super::cost::envelopes::gains;
+use super::cost::envelopes::Envelopes;
 use super::{highpass, power_with_filters, Frame, Shape};
 use mixless_protocol::{MixPlan, Polyline, StemMix};
 
 /// Source-clock observations shared by every shape of one arrangement.
 pub(super) struct Prepared {
-    voices: [Vec<(f32, f32)>; 2],
+    pub(super) voices: [Vec<(f32, f32)>; 2],
     points: Vec<(f32, f32)>,
-    clock_n: f32,
+    pub(super) clock_n: f32,
     /// Number of leading grid points whose pure-outgoing (`g=[[1;4],[0;4]]`)
     /// `power_with_filters` satisfies `band[0][1..=2] * 0.125 >= 1e-12`,
     /// guaranteeing `eq == 0` throughout the prefix `u < min_start`.
@@ -119,10 +118,41 @@ fn push_compact(nodes: &mut Vec<(f32, f32)>, u: f32, v: f32) {
 /// on every candidate evaluated inside `evaluation::choose`.
 #[derive(Default)]
 pub(super) struct Scratch {
+    // Only evaluation::choose consults these, within one window per worker.
+    pub(super) failures: crate::foreground::Failures,
+    pub(super) projection: std::sync::Arc<crate::level::routed::Projection>,
     voice_times: [Vec<f32>; 2],
     points: Vec<(f32, f32)>,
 }
 
+/// Splice sorted fade endpoints into a regular 1/64-bar grid. Copy each
+/// intervening run in bulk. The grid spacing exceeds the dedup tolerance,
+/// so only the two neighbours of each insertion can coincide with it.
+fn merge_points(
+    points: &mut Vec<(f32, f32)>,
+    mut grid: &[(f32, f32)],
+    extra: &[f32],
+    clock: &Polyline,
+) {
+    points.reserve(grid.len() + extra.len());
+    for &u in extra {
+        if points.last().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            continue;
+        }
+        let n = grid.partition_point(|p| p.0.total_cmp(&u).is_le());
+        let (run, rest) = grid.split_at(n);
+        points.extend_from_slice(run);
+        grid = rest;
+        if points.last().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            continue;
+        }
+        points.push((u, clock.sample(u)));
+        if grid.first().is_some_and(|p| (u - p.0).abs() < 1e-6) {
+            grid = &grid[1..];
+        }
+    }
+    points.extend_from_slice(grid);
+}
 pub(super) fn apply_prepared_compact(
     p: &mut MixPlan,
     frames: &[Frame],
@@ -130,6 +160,10 @@ pub(super) fn apply_prepared_compact(
     prepared: &Prepared,
     buffers: &mut Scratch,
 ) -> Option<()> {
+    // Held singers are placeholders for phrasing, never automation knots.
+    if !shape[1][0].end.is_finite() {
+        return None;
+    }
     let n = p.summary.as_ref()?.length_bars as f32;
     for d in 0..2 {
         let fade = shape[d][0];
@@ -160,7 +194,7 @@ pub(super) fn apply_prepared_compact(
     extra.sort_by(f32::total_cmp);
     let points = &mut buffers.points;
     points.clear();
-    let grid_len = prepared.points.len();
+
     // Skip building/evaluating the guaranteed-neutral prefix grid points
     // before `min_start`, keeping exact `(0., _)` and last-prefix endpoint.
     let prefix_skip = if min_start > 0. && prepared.prefix_eq_zero_len > 1 {
@@ -170,10 +204,6 @@ pub(super) fn apply_prepared_compact(
     } else {
         0
     };
-    let mut gi = prefix_skip;
-    let mut ei = 0usize;
-    let mut last_u: Option<f32> = None;
-    let mut clock_cursor = crate::cursor::PolylineCursor::new(&p.clock);
     if prefix_skip > 0 {
         let first = prepared.points[0];
         points.push(first);
@@ -181,33 +211,8 @@ pub(super) fn apply_prepared_compact(
         if (prev.0 - first.0).abs() >= 1e-6 {
             points.push(prev);
         }
-        last_u = Some(prev.0);
     }
-    while gi < grid_len || ei < extra.len() {
-        let take_grid = match (prepared.points.get(gi), extra.get(ei)) {
-            (Some(&(gu, _)), Some(&eu)) => gu.total_cmp(&eu) != std::cmp::Ordering::Greater,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let (u, sec) = if take_grid {
-            let pair = prepared.points[gi];
-            gi += 1;
-            pair
-        } else {
-            let u = extra[ei];
-            ei += 1;
-            if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-                continue;
-            }
-            (u, clock_cursor.sample(u))
-        };
-        if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-            continue;
-        }
-        last_u = Some(u);
-        points.push((u, sec));
-    }
+    merge_points(points, &prepared.points[prefix_skip..], &extra, &p.clock);
     let voice_times = &buffers.voice_times;
     let mut mix = p.stem_mix.take().unwrap_or_else(|| StemMix {
         outgoing: std::array::from_fn(|_| Polyline::default()),
@@ -241,29 +246,56 @@ pub(super) fn apply_prepared_compact(
     }
     let clock_n = prepared.clock_n;
     let mut voice_pos = [0usize; 2];
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-        use std::arch::aarch64::*;
-        let zero = vdupq_n_f32(0.);
-        let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-        let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-        let d0 = vsubq_f32(e0, s0);
-        let st0 = vcleq_f32(d0, zero);
-        let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-        let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-        let d1 = vsubq_f32(e1, s1);
-        let st1 = vcleq_f32(d1, zero);
-        (s0, e0, d0, st0, s1, e1, d1, st1)
-    };
+    let envelopes = Envelopes::new(shape);
     let mut prev_g_bits: Option<[[u32; 4]; 2]> = None;
     let mut prev_cutoff = [20f32; 2];
     let mut prev_routing = crate::part_routing::route([[1.; 4], [0.; 4]]);
+    let mut prev_gain_a = 0f32;
+    let mut prev_end_floor = 0f32;
+    let mut g_run_end: Option<f32> = None;
+    let mut prev_eq_bits: Option<[u32; 6]> = None;
+    let mut prev_eq_vals = [0f32; 6];
+    let mut eq_run_end: Option<f32> = None;
     let mut prev_f_idx = usize::MAX;
     let mut prev_owner = 0usize;
     let mut prev_target1 = 0f32;
     let mut prev_target2 = 0f32;
+    let projection = std::sync::Arc::get_mut(&mut buffers.projection)
+        .expect("previous screening scope finished");
+    projection.reset(points.len() / 2 + 1);
     let last_pt_u = points.last().map_or(n, |&(u, _)| u);
     let last_pt_sec = points.last().map_or(clock_n, |&(_, s)| s);
+    macro_rules! emit_route {
+        ($u:expr, $cutoff:expr, $routing:expr, $gain_a:expr, $end_floor:expr) => {{
+            let u_v = $u;
+            let cut = $cutoff;
+            let r = $routing;
+            push_compact(&mut l.filter_a.hp_hz.nodes, u_v, cut[0]);
+            push_compact(&mut l.filter_b.hp_hz.nodes, u_v, cut[1]);
+            push_compact(&mut l.xfader.nodes, u_v, r.crossfader);
+            push_compact(&mut l.gain_a.nodes, u_v, $gain_a);
+            push_compact(&mut l.gain_b.nodes, u_v, r.gain_db);
+            for s in 0..4 {
+                push_compact(&mut mix.outgoing[s].nodes, u_v, r.stems[0][s]);
+            }
+            let ef = $end_floor;
+            for s in 0..4 {
+                push_compact(&mut mix.incoming[s].nodes, u_v, r.stems[1][s].max(ef));
+            }
+        }};
+    }
+    macro_rules! emit_eq {
+        ($u:expr, $vals:expr) => {{
+            let u_v = $u;
+            let v = $vals;
+            push_compact(&mut l.eq_a.low.nodes, u_v, v[0]);
+            push_compact(&mut l.eq_a.mid.nodes, u_v, v[1]);
+            push_compact(&mut l.eq_a.high.nodes, u_v, v[2]);
+            push_compact(&mut l.eq_b.low.nodes, u_v, v[3]);
+            push_compact(&mut l.eq_b.mid.nodes, u_v, v[4]);
+            push_compact(&mut l.eq_b.high.nodes, u_v, v[5]);
+        }};
+    }
     for (pt_idx, &(u, sec)) in points.iter().enumerate() {
         let f_idx = ((u / n * 128.).round() as usize).min(128);
         let f = &frames[f_idx];
@@ -274,38 +306,7 @@ pub(super) fn apply_prepared_compact(
         } else if u >= max_end {
             [[0.; 4], [1.; 4]]
         } else {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            gains(shape, u)
+            envelopes.at(u)
         };
         let g_bits = [g[0].map(f32::to_bits), g[1].map(f32::to_bits)];
         let g_same = prev_g_bits == Some(g_bits);
@@ -314,14 +315,38 @@ pub(super) fn apply_prepared_compact(
         } else {
             let cutoff = [highpass(g[0], g[1]), highpass(g[1], g[0])];
             let routing = crate::part_routing::route(g);
-            prev_g_bits = Some(g_bits);
-            prev_cutoff = cutoff;
-            prev_routing = routing;
             prev_f_idx = usize::MAX;
             (cutoff, routing)
         };
-        push_compact(&mut l.filter_a.hp_hz.nodes, u, cutoff[0]);
-        push_compact(&mut l.filter_b.hp_hz.nodes, u, cutoff[1]);
+        let x = routing.crossfader;
+        let gain_a = if x == 1. && (previous_x == 1. || u >= n) {
+            -96.
+        } else {
+            routing.gain_db
+        };
+        let end_floor = f32::from(u >= n);
+        if g_same
+            && gain_a.to_bits() == prev_gain_a.to_bits()
+            && end_floor.to_bits() == prev_end_floor.to_bits()
+        {
+            g_run_end = Some(u);
+        } else {
+            if let Some(end_u) = g_run_end.take() {
+                emit_route!(
+                    end_u,
+                    prev_cutoff,
+                    prev_routing,
+                    prev_gain_a,
+                    prev_end_floor
+                );
+            }
+            emit_route!(u, cutoff, routing, gain_a, end_floor);
+            prev_g_bits = Some(g_bits);
+            prev_cutoff = cutoff;
+            prev_routing = routing;
+            prev_gain_a = gain_a;
+            prev_end_floor = end_floor;
+        }
         let mut voice_cap = [-12f32; 2];
         for d in 0..2 {
             let vt = &voice_times[d];
@@ -371,61 +396,57 @@ pub(super) fn apply_prepared_compact(
             .clamp(previous[0][0] - dt, previous[0][0] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.low.nodes, u, c00);
         previous[0][0] = c00;
         let c10 = 0f32
             .clamp(previous[1][0] - dt, previous[1][0] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.low.nodes, u, c10);
         previous[1][0] = c10;
         let req01 = if background == 0 { target1 } else { 0. };
         let c01 = req01
             .clamp(previous[0][1] - dt, previous[0][1] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.mid.nodes, u, c01);
         previous[0][1] = c01;
         let req11 = if background == 1 { target1 } else { 0. };
         let c11 = req11
             .clamp(previous[1][1] - dt, previous[1][1] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.mid.nodes, u, c11);
         previous[1][1] = c11;
         let req02 = if background == 0 { target2 } else { 0. };
         let c02 = req02
             .clamp(previous[0][2] - dt, previous[0][2] + dt)
             .max(neg_rem)
             .max(vc0);
-        push_compact(&mut l.eq_a.high.nodes, u, c02);
         previous[0][2] = c02;
         let req12 = if background == 1 { target2 } else { 0. };
         let c12 = req12
             .clamp(previous[1][2] - dt, previous[1][2] + dt)
             .max(neg_rem)
             .max(vc1);
-        push_compact(&mut l.eq_b.high.nodes, u, c12);
         previous[1][2] = c12;
-        let x = routing.crossfader;
-        push_compact(&mut l.xfader.nodes, u, x);
-        let gain_a = if x == 1. && (previous_x == 1. || u >= n) {
-            -96.
+        projection.record(
+            u,
+            n,
+            crate::level::routed::Knot {
+                route: routing,
+                gain_a,
+                hp: cutoff,
+                eq: previous,
+            },
+        );
+        let eq_vals = [c00, c01, c02, c10, c11, c12];
+        let eq_bits = eq_vals.map(f32::to_bits);
+        if prev_eq_bits == Some(eq_bits) {
+            eq_run_end = Some(u);
         } else {
-            routing.gain_db
-        };
-        push_compact(&mut l.gain_a.nodes, u, gain_a);
-        push_compact(&mut l.gain_b.nodes, u, routing.gain_db);
-        for s in 0..4 {
-            push_compact(&mut mix.outgoing[s].nodes, u, routing.stems[0][s]);
-        }
-        let end_floor = f32::from(u >= n);
-        for s in 0..4 {
-            push_compact(
-                &mut mix.incoming[s].nodes,
-                u,
-                routing.stems[1][s].max(end_floor),
-            );
+            if let Some(end_u) = eq_run_end.take() {
+                emit_eq!(end_u, prev_eq_vals);
+            }
+            emit_eq!(u, eq_vals);
+            prev_eq_bits = Some(eq_bits);
+            prev_eq_vals = eq_vals;
         }
         prev_sec = sec;
         previous_x = x;
@@ -441,6 +462,18 @@ pub(super) fn apply_prepared_compact(
             && previous[1][1] == 0.
             && previous[1][2] == 0.
         {
+            if let Some(end_u) = g_run_end.take() {
+                emit_route!(
+                    end_u,
+                    prev_cutoff,
+                    prev_routing,
+                    prev_gain_a,
+                    prev_end_floor
+                );
+            }
+            if let Some(end_u) = eq_run_end.take() {
+                emit_eq!(end_u, prev_eq_vals);
+            }
             push_compact(&mut l.filter_a.hp_hz.nodes, last_pt_u, 20.);
             push_compact(&mut l.filter_b.hp_hz.nodes, last_pt_u, 20.);
             push_compact(&mut l.eq_a.low.nodes, last_pt_u, c00);
@@ -458,6 +491,18 @@ pub(super) fn apply_prepared_compact(
             }
             break;
         }
+    }
+    if let Some(end_u) = g_run_end.take() {
+        emit_route!(
+            end_u,
+            prev_cutoff,
+            prev_routing,
+            prev_gain_a,
+            prev_end_floor
+        );
+    }
+    if let Some(end_u) = eq_run_end.take() {
+        emit_eq!(end_u, prev_eq_vals);
     }
     l.fx_send_a.nodes.clear();
     l.fx_send_a.nodes.push((0.0, 0.));
@@ -485,6 +530,10 @@ pub(super) fn apply_prepared(
     prepared: &Prepared,
     buffers: &mut Scratch,
 ) -> Option<()> {
+    // Held singers are placeholders for phrasing, never automation knots.
+    if !shape[1][0].end.is_finite() {
+        return None;
+    }
     let n = p.summary.as_ref()?.length_bars as f32;
     // Channel EQ also attenuates the singer. Reserve its restoration before
     // each audible vocal entrance, even while that lane is still muted.
@@ -503,8 +552,6 @@ pub(super) fn apply_prepared(
         }
     }
     let last = p.clock.nodes.last()?.0.max(n);
-    // Merge the 16 sorted fade endpoints into the pre-sorted 1/64-bar grid
-    // in O(N), keeping exact `sort_by(total_cmp)` + `dedup_by(|a,b| |a-b|<1e-6)` semantics.
     let mut extra = [0f32; 16];
     for d in 0..2 {
         for s in 0..4 {
@@ -516,36 +563,7 @@ pub(super) fn apply_prepared(
     extra.sort_by(f32::total_cmp);
     let points = &mut buffers.points;
     points.clear();
-    points.reserve(prepared.points.len() + 16);
-    let mut gi = 0usize;
-    let mut ei = 0usize;
-    let mut last_u: Option<f32> = None;
-    let mut clock_cursor = crate::cursor::PolylineCursor::new(&p.clock);
-    while gi < prepared.points.len() || ei < extra.len() {
-        let take_grid = match (prepared.points.get(gi), extra.get(ei)) {
-            (Some(&(gu, _)), Some(&eu)) => gu.total_cmp(&eu) != std::cmp::Ordering::Greater,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let (u, sec) = if take_grid {
-            let pair = prepared.points[gi];
-            gi += 1;
-            pair
-        } else {
-            let u = extra[ei];
-            ei += 1;
-            if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-                continue;
-            }
-            (u, clock_cursor.sample(u))
-        };
-        if last_u.is_some_and(|prev| (u - prev).abs() < 1e-6) {
-            continue;
-        }
-        last_u = Some(u);
-        points.push((u, sec));
-    }
+    merge_points(points, &prepared.points, &extra, &p.clock);
     let voice_times = &buffers.voice_times;
     let cap = points.len() + usize::from(last > n);
     let mut mix = p.stem_mix.take().unwrap_or_else(|| StemMix {
@@ -593,20 +611,7 @@ pub(super) fn apply_prepared(
             max_end = max_end.max(fade.start).max(fade.end);
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-        use std::arch::aarch64::*;
-        let zero = vdupq_n_f32(0.);
-        let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-        let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-        let d0 = vsubq_f32(e0, s0);
-        let st0 = vcleq_f32(d0, zero);
-        let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-        let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-        let d1 = vsubq_f32(e1, s1);
-        let st1 = vcleq_f32(d1, zero);
-        (s0, e0, d0, st0, s1, e1, d1, st1)
-    };
+    let envelopes = Envelopes::new(shape);
     let mut prev_g_bits: Option<[[u32; 4]; 2]> = None;
     let mut prev_cutoff = [20f32; 2];
     let mut prev_routing = crate::part_routing::route([[1.; 4], [0.; 4]]);
@@ -624,38 +629,7 @@ pub(super) fn apply_prepared(
         } else if u >= max_end {
             [[0.; 4], [1.; 4]]
         } else {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            }
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            gains(shape, u)
+            envelopes.at(u)
         };
         let g_bits = [g[0].map(f32::to_bits), g[1].map(f32::to_bits)];
         let g_same = prev_g_bits == Some(g_bits);
@@ -822,4 +796,50 @@ pub(super) fn apply(
     let mut buffers = Scratch::default();
     apply_prepared(p, frames, shape, &prepared, &mut buffers)?;
     apply_description(p, frames, shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_points_match_stable_grid_order_at_steps_and_near_duplicates() {
+        let clock = Polyline {
+            nodes: vec![(0., 0.), (1.5, 2.8), (4., 8.)],
+        };
+        let grid: Vec<_> = (0..=256)
+            .map(|i| {
+                let u = i as f32 / 64.;
+                (u, clock.sample(u))
+            })
+            .collect();
+        let mut points = Vec::new();
+        for skip in [0, 1, 57] {
+            for delta in [-1.1e-6, -0.9e-6, 0., 0.9e-6, 1.1e-6] {
+                let mut extra = [
+                    1. + delta,
+                    1.,
+                    1.,
+                    1.04,
+                    1.0400004,
+                    1.0400012,
+                    3.75 + delta,
+                    4.,
+                    4.25,
+                ];
+                extra.sort_by(f32::total_cmp);
+                points.clear();
+                if skip > 0 {
+                    points.push(grid[0]);
+                }
+                let mut expected = points.clone();
+                expected.extend_from_slice(&grid[skip..]);
+                expected.extend(extra.map(|u| (u, clock.sample(u))));
+                expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+                expected.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
+                merge_points(&mut points, &grid[skip..], &extra, &clock);
+                assert_eq!(points, expected);
+            }
+        }
+    }
 }

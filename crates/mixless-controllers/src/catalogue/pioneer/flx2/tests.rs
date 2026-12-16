@@ -34,11 +34,10 @@ fn flx2_identity_and_coverage_do_not_inherit_flx4_controls_or_audio_order() {
             | MidiTarget::Automix
             | MidiTarget::CueMix
     )));
-    assert!(
-        p.feedback
-            .iter()
-            .all(|f| !matches!(f.signal, FeedbackSignal::Meter { .. }))
-    );
+    assert!(p
+        .feedback
+        .iter()
+        .all(|f| !matches!(f.signal, FeedbackSignal::Meter { .. })));
     assert!(p.provenance.iter().all(|s| s.url.contains("DDJ-FLX2")));
 }
 
@@ -219,11 +218,10 @@ fn flx2_feedback_has_only_documented_leds_and_output_only_vinyl_setting() {
         );
     }
     for deck_ch in [0, 1] {
-        assert!(
-            p.shutdown
-                .iter()
-                .any(|packet| packet.data == [0x90 | deck_ch, 0x17, 127])
-        );
+        assert!(p
+            .shutdown
+            .iter()
+            .any(|packet| packet.data == [0x90 | deck_ch, 0x17, 127]));
     }
     assert!(route(&mut Router::default(), &p, &[0x90, 0x17, 127]).is_empty());
     assert!(bytes.iter().all(|packet| packet[0] & 0xf0 == 0x90));

@@ -117,11 +117,10 @@ fn best_progress_keeps_order_and_shuffle_clickable(cx: &mut gpui::TestAppContext
                 .collect(),
         );
         // Enter AUTO through its public actions so the retained source is set.
-        // Shuffle opts out of the default cache lookup before the controlled
+        // Explicit Order opts out of the default cache lookup before the controlled
         // in-progress Best job below is installed.
-        state.cycle_automix_order();
+        state.select_automix_order(OrderMode::Order);
         state.toggle_automix();
-        state.automix_shuffle.store(false, Ordering::Release);
         state.automix_loading = true;
         state.automix_status = "Finding the best order".into();
         state.automix_preparation_progress = Some(0.42);
@@ -369,4 +368,23 @@ fn a_failed_best_worker_keeps_the_applied_queue_and_can_be_retried() {
     core.mix_preparation
         .publish_queue(core.mix_preparation.queue_intent(), entries(&best));
     assert_eq!(core.mix_preparation.queue_view().effective, OrderMode::Best);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_explicit_best_while_idle_promotes_a_forecast() {
+    let (_dir, core, tracks) = crate::automix::tests::fixture();
+    core.mix_preparation.warming.store(true, Ordering::Release);
+    assert_eq!(order_priority(&core), OrderPriority::Inherit);
+    core.mix_preparation.best.store(true, Ordering::Release);
+    assert_eq!(order_priority(&core), OrderPriority::Normal);
+    for (deck, id) in [(DeckId::A, tracks[0]), (DeckId::B, tracks[1])] {
+        crate::analysis::load(&core, deck, id, || true).unwrap();
+        core.engine.dispatch(Command::PlayPause { deck }).unwrap();
+        assert_eq!(order_priority(&core), OrderPriority::Inherit);
+        core.engine.dispatch(Command::PlayPause { deck }).unwrap();
+        assert_eq!(order_priority(&core), OrderPriority::Normal);
+    }
+    core.mix_preparation.best.store(false, Ordering::Release);
+    assert_eq!(order_priority(&core), OrderPriority::Inherit);
 }

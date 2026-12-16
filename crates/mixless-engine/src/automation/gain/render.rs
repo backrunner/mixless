@@ -48,6 +48,7 @@ pub(super) fn render(
             (&slot.rate_micro, &source.rate_micro),
             (&slot.pitch_centi, &source.pitch_centi),
             (&slot.fader, &source.fader),
+            (&slot.automix_post_milli, &source.automix_post_milli),
             (&slot.gain_milli, &source.gain_milli),
             (&slot.limiter_gain_centi, &source.limiter_gain_centi),
             (&slot.balance_milli, &source.balance_milli),
@@ -81,12 +82,13 @@ pub(super) fn render(
             slot.inserts[i].restore(&saved);
         }
     }
-    for (to, from) in [
-        (&dest.master, &shared.master),
-        (&dest.master_gain_centi, &shared.master_gain_centi),
-    ] {
-        to.store(from.load(Ordering::Relaxed), Ordering::Relaxed);
-    }
+    // Measure post-master-chain headroom independent of the listener's final
+    // post-limiter monitor volume (which may be turned down or muted).
+    dest.master.store(1000, Ordering::Relaxed);
+    dest.master_gain_centi.store(
+        shared.master_gain_centi.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     *dest.master_chain.settings.lock().ok()? = *shared.master_chain.settings.lock().ok()?;
     for i in 0..2 {
         dest.sends[i].revision.store(

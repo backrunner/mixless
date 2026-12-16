@@ -1,6 +1,8 @@
 //! Plan every adjacent pair of a playlist the way desktop AUTO does and
 //! summarize how often the result is a boundary cut or a played-out track.
 //! cargo run -p mixless-mixplan --features trace --example automix-audit -- ANALYSES.json [--stems] [--summary] [--best]
+//! Time cold AUTO calls on the playback worker pool, emitting JSONL on stderr:
+//! cargo run --release -p mixless-mixplan --features audit --example automix-audit -- ANALYSES.json --stems --playback-timing --json
 use mixless_mixplan::{short_handoff, PlanContext, Planner, PlannerOptions};
 use mixless_protocol::{MixPlan, PerformanceOffset, TrackAnalysis};
 use std::error::Error;
@@ -10,7 +12,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let path = args
         .first()
-        .ok_or("Usage: automix-audit ANALYSES.json [--stems] [--summary] [--best] [--json]")?;
+        .ok_or("Usage: automix-audit ANALYSES.json [--stems] [--summary] [--best] [--json] [--playback-timing]")?;
+    let playback_timing = args.iter().any(|a| a == "--playback-timing");
+    if playback_timing && cfg!(feature = "trace") {
+        return Err("Use --features audit without trace to time the production search".into());
+    }
     let stems = args.iter().any(|a| a == "--stems");
     let json_out = args.iter().any(|a| a == "--json");
     let quiet = args.iter().any(|a| a == "--summary") || json_out;
@@ -49,6 +55,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut sites = std::collections::BTreeMap::<&str, u32>::new();
     let mut pair_data = Vec::new();
     let mut plans = Vec::new();
+    let mut recent_strategies: Vec<mixless_protocol::StrategyId> = Vec::new();
     // Optional durable progress for long corpus runs; the final plans file
     // remains an atomic-at-completion result for the whole input sequence.
     let mut progress = std::env::var_os("AUDIT_PROGRESS_OUT")
@@ -69,9 +76,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             outgoing_entry_sec: entry,
             earliest_outgoing_sec: earliest,
             stem_playback: stems,
+            recent_strategies: recent_strategies.clone(),
             ..Default::default()
         });
-        let mut plan = planner.plan_with_following(&ctx, tracks.get(i + 2));
+        let plan_pair = || planner.plan_with_following(&ctx, tracks.get(i + 2));
+        let mut plan = if playback_timing {
+            let started = std::time::Instant::now();
+            let plan = mixless_mixplan::with_playback_workers(plan_pair);
+            let elapsed = started.elapsed();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "index": i, "pair": [a.track_id, b.track_id],
+                    "plan_ms": elapsed.as_secs_f64() * 1000.,
+                    "earliest_outgoing_sec": earliest,
+                    "planned_start_sec": plan.failure_reason.is_none().then_some(plan.t_in_a),
+                })
+            );
+            plan
+        } else {
+            plan_pair()
+        };
         #[cfg(feature = "trace")]
         let rejected = mixless_mixplan::trace::take();
         #[cfg(not(feature = "trace"))]
@@ -118,6 +143,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         bars += length as u32;
 
         if let Some(s) = &plan.summary {
+            recent_strategies.push(s.strategy);
+            if recent_strategies.len() > 4 {
+                recent_strategies.remove(0);
+            }
             pair_data.push(serde_json::json!({
                 "pair": [a.track_id, b.track_id],
                 "strategy": format!("{:?}", s.strategy).to_lowercase(),

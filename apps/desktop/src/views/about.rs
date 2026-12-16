@@ -32,7 +32,7 @@ impl About {
 impl Render for About {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.focused(cx).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let channel = match env!("MIXLESS_CHANNEL") {
             "stable" => "Stable",
@@ -58,9 +58,9 @@ impl Render for About {
                     cx.stop_propagation();
                 } else if ev.keystroke.key == "tab" {
                     if modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     cx.stop_propagation();
                 } else if modifiers.platform && ev.keystroke.key == "c" {
@@ -283,12 +283,16 @@ pub fn open(cx: &mut App) {
         is_resizable: false,
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |_, cx| {
+    let task = cx.open_window(options, |_, cx| {
         cx.new(|cx| About {
             focus: cx.focus_handle().tab_stop(false),
             copied: false,
         })
-    }) {
-        tracing::warn!("open about window: {error}");
-    }
+    });
+    cx.spawn(async move |_| {
+        if let Err(error) = task.await {
+            tracing::warn!("open about window: {error}");
+        }
+    })
+    .detach();
 }

@@ -1,6 +1,7 @@
 //! Background ordering and progress owned by one playlist request.
 use super::order_cache::{Arranged, Stamp};
 use super::*;
+use mixless_mixplan::order::OrderPriority;
 use std::sync::atomic::AtomicUsize;
 
 pub(super) struct OrderingJob {
@@ -71,6 +72,10 @@ impl OrderingJob {
 }
 
 impl Preparation {
+    pub fn arranging(&self) -> bool {
+        self.arranging.lock().expect("arranging").is_some()
+    }
+
     pub fn order_progress(&self, playlist: &[TrackId]) -> Option<f32> {
         self.arranging
             .lock()
@@ -269,11 +274,11 @@ pub(super) fn arrange(core: &Arc<AppCore>, playlist: Vec<TrackId>) -> Vec<TrackI
             };
             #[cfg(debug_assertions)]
             crate::queue_preview::wait_for_best(active);
-            let Some(order) = mixless_mixplan::order::best_cycle_while_cached(
+            let Some(order) = mixless_mixplan::order::best_cycle_while_scheduled(
                 &analyses,
                 &options,
                 |done, total| job.report(done, total),
-                active,
+                || active().then(|| order_priority(&core)),
                 pairs
                     .as_ref()
                     .map(|pairs| pairs as &dyn mixless_mixplan::order::PairCostCache),
@@ -358,6 +363,16 @@ pub(super) fn publish_order(
             .store(false, Ordering::Release);
     }
     true
+}
+
+// The parent worker stays at utility priority. Only explicitly requested
+// work while idle uses normal priority, scoped to one forecast at a time.
+fn order_priority(core: &AppCore) -> OrderPriority {
+    if cfg!(target_os = "macos") && core.mix_preparation.best() && !core.engine.playback_active() {
+        OrderPriority::Normal
+    } else {
+        OrderPriority::Inherit
+    }
 }
 
 fn background_priority() {

@@ -6,10 +6,12 @@ mod cost;
 mod description;
 mod evaluation;
 mod evidence;
+mod harmony;
 mod occupancy;
 mod participation;
 mod phrasing;
 mod render;
+mod screening;
 mod search;
 mod seeds;
 #[cfg(test)]
@@ -17,20 +19,23 @@ mod tests;
 mod voices;
 
 use crate::{score::Tonality, PlanContext};
-use evidence::{frames, voice_windows, Frame};
+#[cfg(test)]
+use evidence::frames;
+pub(crate) use evidence::SourceWindow;
+use evidence::{voice_windows, Frame};
 use mixless_protocol::{MixPlan, Polyline};
 
 #[derive(Clone, Copy, Debug)]
-struct Fade {
-    start: f32,
-    end: f32,
+pub(crate) struct Fade {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
 }
 fn ease(x: f32) -> f32 {
     let x = x.clamp(0., 1.);
     x * x * x * (10. + x * (-15. + 6. * x))
 }
 impl Fade {
-    fn at(self, u: f32) -> f32 {
+    pub(crate) fn at(self, u: f32) -> f32 {
         if self.end <= self.start {
             return f32::from(u >= self.end);
         }
@@ -163,79 +168,178 @@ pub(crate) fn voice_release_after(
         .map(|f| f.start)
 }
 
-pub(crate) use evaluation::Metrics;
+pub(crate) use evaluation::{Budget, Metrics, Outcome};
+pub(crate) type Schedules = std::sync::Arc<[evaluation::Candidate]>;
+
+/// Deficit cost when a multi-bar blend (`n >= 4`) collapses below 4 audible
+/// overlap bars after part routing. Monotone non-increasing in `bars` so
+/// `short_blend_deficit(upper) <= short_blend_deficit(overlap)` holds for
+/// branch-and-bound pruning.
+#[inline]
+pub(super) fn short_blend_deficit(bars: f32, n: f32, manual: bool) -> f32 {
+    if manual || n < 4. {
+        0.
+    } else {
+        0.14 * ((4. - bars).max(0.) / 3.).clamp(0., 1.)
+    }
+}
 
 /// Return a measured arrangement when a feasible part schedule exists. Other
 /// candidate arrangements still pass the same final foreground/voice checks.
+#[cfg(test)]
 pub(crate) fn arrange(
     p: &mut MixPlan,
     ctx: &PlanContext<'_>,
     tonality: Tonality,
     duration_reward: impl Fn(f32) -> f32 + Sync,
 ) -> Option<Metrics> {
-    let n = p.summary.as_ref()?.length_bars as f32;
+    match arrange_bounded(p, ctx, tonality, None, None, duration_reward) {
+        Outcome::Best(m) => Some(m),
+        Outcome::ExceededBudget | Outcome::Infeasible => None,
+    }
+}
+
+pub(crate) fn arrange_bounded(
+    p: &mut MixPlan,
+    ctx: &PlanContext<'_>,
+    tonality: Tonality,
+    budget: Option<Budget>,
+    window: Option<crate::memo::Blend>,
+    duration_reward: impl Fn(f32) -> f32 + Sync,
+) -> Outcome<Metrics> {
+    let Some(summary) = p.summary.as_ref() else {
+        return Outcome::Infeasible;
+    };
+    let n = summary.length_bars as f32;
     if n < 4. {
-        return None;
+        return Outcome::Infeasible;
     }
-    let frames = frames(p, ctx)?;
-    let reference = [
-        crate::level::reference_power(ctx.outgoing)?,
-        crate::level::reference_power(ctx.incoming)?,
-    ];
-    let participation = participation::samples(p, ctx, n);
-    let mut voices = [
-        voice_windows(&p.outgoing_source, ctx.outgoing, n, 0.125),
-        voice_windows(&p.incoming_source, ctx.incoming, n, 0.125),
-    ];
-    // A source entrance already at a complete breath can open the voice at
-    // launch. Requiring a second rest later would hide its first whole line.
-    // Natural voice overlap is still checked against the outgoing source.
-    let launch = p.incoming_start_bar;
-    if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch)) {
-        voices[1].push(Fade {
-            start: launch,
-            end: launch,
-        });
-        voices[1].sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
-    }
+    let Some((ra, rb)) = crate::level::reference_power(ctx.outgoing)
+        .zip(crate::level::reference_power(ctx.incoming))
+    else {
+        return Outcome::Infeasible;
+    };
+    let reference = [ra, rb];
     let manual = crate::constraints::user_range(ctx.cues_out, ctx.outgoing.sample_rate).is_some();
-    let protected = if manual {
+    let arrival_loss = if manual {
         0.
     } else {
-        crate::drops::peaks(ctx.outgoing)
-            .into_iter()
-            .filter(|p0| p0.0 < p.t_out_a - 0.05 && p0.1 > p.t_in_a + 0.05)
-            .map(|p0| bar_at(&p.outgoing_source, p0.1))
-            .fold(0f32, f32::max)
+        crate::energy::arrival_loss_cost(p, ctx.outgoing, ctx.incoming, reference)
     };
-    let handoff = p.handoff_bar?.clamp(0.5, n - 0.25);
-    let candidates = seeds::candidates(
+    if let Some(b) = budget {
+        if b.merit_deducted && b.legacy_impossible && arrival_loss >= b.limit {
+            return Outcome::ExceededBudget;
+        }
+    }
+    let empty = || {
+        if budget.is_some_and(|b| b.legacy_impossible) {
+            Outcome::ExceededBudget
+        } else {
+            Outcome::Infeasible
+        }
+    };
+    let cached = window.as_ref().and_then(crate::memo::Blend::lookup);
+    if cached.as_ref().is_some_and(|c| c.is_empty()) {
+        return empty();
+    }
+    let local = [SourceWindow::default(), SourceWindow::default()];
+    let saved = window.as_ref().and_then(|w| w.sources(ctx, p));
+    let source = saved
+        .as_ref()
+        .map_or([&local[0], &local[1]], |[a, b]| [a.as_ref(), b.as_ref()]);
+    let Some(frames) = evidence::measured_frames(p, ctx, source) else {
+        return Outcome::Infeasible;
+    };
+    let candidates = if let Some(cached) = cached {
+        cached
+    } else {
+        // Both the ordinary pairings and the joint phrase exchanges
+        // require an outgoing rest. Avoid measuring B if none exists.
+        let outgoing = source[0].voices(&p.outgoing_source, ctx.outgoing, n);
+        if outgoing.is_empty() {
+            if let Some(window) = window {
+                window.reject_geometry();
+            }
+            return empty();
+        }
+        let incoming = source[1].voices(&p.incoming_source, ctx.incoming, n);
+        // A source entrance already at a complete breath can open the voice at
+        // launch. Requiring a second rest later would hide its first whole line.
+        // Natural voice overlap is still checked against the outgoing source.
+        let launch = p.incoming_start_bar;
+        let mut opened;
+        let incoming = if crate::vocals::safe_entry(ctx.incoming, p.incoming_source.sample(launch))
+        {
+            opened = Vec::with_capacity(incoming.len() + 1);
+            opened.extend_from_slice(incoming);
+            opened.push(Fade {
+                start: launch,
+                end: launch,
+            });
+            // A chop and a breath may share a start but end differently.
+            opened.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+            &opened[..]
+        } else {
+            incoming
+        };
+        let voices = [outgoing, incoming];
+        let protected = if manual {
+            0.
+        } else {
+            crate::drops::peaks(ctx.outgoing)
+                .into_iter()
+                .filter(|p0| p0.0 < p.t_out_a - 0.05 && p0.1 > p.t_in_a + 0.05)
+                .map(|p0| bar_at(&p.outgoing_source, p0.1))
+                .fold(0f32, f32::max)
+        };
+        let Some(handoff) = p.handoff_bar.map(|h| h.clamp(0.5, n - 0.25)) else {
+            return Outcome::Infeasible;
+        };
+        let candidates = seeds::candidates(
+            p,
+            ctx,
+            tonality,
+            &frames,
+            reference,
+            n,
+            manual,
+            &voices,
+            protected,
+            handoff,
+            &duration_reward,
+            window,
+        );
+        let candidates: Schedules = candidates.into();
+        if let Some(window) = window {
+            window.remember(candidates.clone());
+        }
+        if candidates.is_empty() {
+            return empty();
+        }
+        candidates
+    };
+    match evaluation::choose(
         p,
         ctx,
-        tonality,
         &frames,
         reference,
         n,
         manual,
-        &voices,
-        protected,
-        handoff,
-        participation.as_deref(),
-        &duration_reward,
-    );
-    let (best, best_cost, metrics) = evaluation::choose(
-        p,
-        ctx,
-        &frames,
-        reference,
-        n,
-        manual,
+        arrival_loss,
+        budget,
         &candidates,
         &duration_reward,
-    )?;
-    *p = best;
-    // This is a deduction, so the caller's cheap score upper-bound remains
-    // valid. An attractive nominal overlap cannot outrank its audible fit.
-    p.summary.as_mut()?.score -= best_cost;
-    Some(metrics)
+    ) {
+        Outcome::Best((best, best_cost, metrics)) => {
+            *p = best;
+            // This is a deduction, so the caller's cheap score upper-bound remains
+            // valid. An attractive nominal overlap cannot outrank its audible fit.
+            if let Some(s) = p.summary.as_mut() {
+                s.score -= best_cost;
+            }
+            Outcome::Best(metrics)
+        }
+        Outcome::ExceededBudget => Outcome::ExceededBudget,
+        Outcome::Infeasible => Outcome::Infeasible,
+    }
 }

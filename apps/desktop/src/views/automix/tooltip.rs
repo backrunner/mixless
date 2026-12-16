@@ -5,6 +5,7 @@ pub(super) struct AutomixTip {
     pub transition: Transition,
     pub gap: f32,
     pub stale: bool,
+    pub state: Option<gpui::WeakEntity<UiState>>,
     pub _subscription: Option<gpui::Subscription>,
 }
 
@@ -33,6 +34,7 @@ impl AutomixTip {
             transition,
             gap,
             stale: false,
+            state: Some(state),
             _subscription: subscription,
         }
     }
@@ -59,11 +61,12 @@ impl gpui::Render for AutomixTip {
             return div();
         }
         let t = &self.transition;
-        let live = if t.paused {
+        let live = if t.paused || t.modified {
             theme::WARN
         } else {
             theme::LED_GREEN
         };
+        let state = self.state.clone();
         let max_height =
             (f32::from(window.viewport_size().height) - self.gap - 80.).clamp(120., 320.);
         div().w(px(284.)).pt(px(self.gap)).child(
@@ -82,6 +85,7 @@ impl gpui::Render for AutomixTip {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
+                .font_family(theme::FONT_UI)
                 .text_size(px(11.))
                 .line_height(px(15.))
                 .text_color(theme::MUTED)
@@ -96,21 +100,75 @@ impl gpui::Render for AutomixTip {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.))
-                                .text_size(px(12.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .justify_between()
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_color(theme::deck_color(t.out))
-                                        .child(label(t.out)),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(
+                                            div()
+                                                .text_color(theme::deck_color(t.out))
+                                                .child(label(t.out)),
+                                        )
+                                        .child("→")
+                                        .child(
+                                            div()
+                                                .text_color(theme::deck_color(t.incoming))
+                                                .child(label(t.incoming)),
+                                        )
+                                        .child(
+                                            div().ml(px(4.)).text_color(theme::TEXT).child(t.name),
+                                        ),
                                 )
-                                .child("→")
-                                .child(
-                                    div()
-                                        .text_color(theme::deck_color(t.incoming))
-                                        .child(label(t.incoming)),
-                                )
-                                .child(div().ml(px(4.)).text_color(theme::TEXT).child(t.name)),
+                                .when(t.modified, |header| {
+                                    header.child(
+                                        div()
+                                            .id("automix-resume-auto")
+                                            .debug_selector(|| "automix-resume-auto".into())
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(theme::with_alpha(theme::ACCENT, 0.45))
+                                            .bg(theme::with_alpha(theme::ACCENT, 0.10))
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::ACCENT)
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.border_color(theme::with_alpha(
+                                                    theme::ACCENT,
+                                                    0.7,
+                                                ))
+                                                .bg(theme::with_alpha(theme::ACCENT, 0.18))
+                                            })
+                                            .child(
+                                                gpui::svg()
+                                                    .path("icons/restore.svg")
+                                                    .size(px(11.))
+                                                    .text_color(theme::ACCENT),
+                                            )
+                                            .child("Resume Auto")
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(state) =
+                                                    state.as_ref().and_then(|s| s.upgrade())
+                                                {
+                                                    state.update(cx, |s, cx| {
+                                                        s.restore_automix();
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                }),
                         )
                         .child(div().text_color(live).child(t.phase.clone())),
                 )
@@ -146,6 +204,18 @@ impl gpui::Render for AutomixTip {
                         ),
                     ),
                 )
+                .when(!t.effects.is_empty(), |tip| {
+                    tip.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .text_size(px(10.))
+                            .text_color(theme::LED_GREEN)
+                            .child("AutoMix FX")
+                            .children(t.effects.iter().cloned().map(|line| div().child(line))),
+                    )
+                })
                 .when(!t.stages.is_empty(), |tip| {
                     tip.child(
                         div()
@@ -186,15 +256,6 @@ impl gpui::Render for AutomixTip {
                                     )
                                     .child(div().flex_1().min_w_0().child(stage.clone()))
                             })),
-                    )
-                })
-                .when_some(t.echo.as_ref(), |tip, echo| {
-                    tip.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(theme::ACCENT)
-                            .child(echo.clone()),
                     )
                 }),
         )

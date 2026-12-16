@@ -3,7 +3,9 @@ use mixless_protocol::{BarFeature, TrackAnalysis};
 
 mod evidence;
 pub(crate) mod pattern;
-pub(crate) use evidence::{continuation, held_note, note_supported, shared, Continuation, Scope};
+pub(crate) use evidence::{
+    continuation, held_note, normalized_pulse, note_supported, Continuation, VocalIndex,
+};
 
 pub(crate) fn continues(t: &TrackAnalysis, sec: f32) -> bool {
     continuation(t, sec) == Continuation::Continuing
@@ -97,10 +99,10 @@ pub(crate) fn safe_entry(t: &TrackAnalysis, start: f32) -> bool {
     if continues(t, start) {
         return false;
     }
-    if t.stems
-        .as_ref()
-        .is_some_and(|s| s.note_crossing(start, mixless_protocol::StemKind::Vocals))
-        && crate::continuity::voice_active(t, start) > 0.2
+    if crate::continuity::voice_active(t, start) > 0.2
+        && t.stems
+            .as_ref()
+            .is_some_and(|s| s.note_crossing(start, mixless_protocol::StemKind::Vocals))
     {
         return false;
     }
@@ -259,6 +261,7 @@ pub(crate) mod chop_tests {
                         drum_low_onset: 0.,
                         vocal_activity: f32::from(vocal && active) * 0.8,
                         note_chroma: [0.; 12],
+                        ..Default::default()
                     }
                 })
                 .collect(),

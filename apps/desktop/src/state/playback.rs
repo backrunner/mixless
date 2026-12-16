@@ -203,6 +203,10 @@ impl UiState {
             .unwrap_or(false)
     }
 
+    pub(crate) fn momentary_fx_slot(&self) -> Option<(DeckId, usize)> {
+        self.momentary_fx.map(|(d, s, _)| (d, s))
+    }
+
     pub fn set_fx_mix(&mut self, deck: DeckId, slot: usize, mix: f32) {
         self.fx[deck.index()][slot].mix = mix;
         self.apply_fx(deck, slot);

@@ -46,6 +46,7 @@ pub(super) fn recording() -> TrackAnalysis {
                     drum_low_onset: 0.1,
                     vocal_activity: 0.,
                     note_chroma: [0.; 12],
+                    ..Default::default()
                 })
                 .collect(),
         }),

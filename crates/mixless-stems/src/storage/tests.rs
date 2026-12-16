@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Processor, Stems, cache};
+use crate::{cache, Processor, Stems};
 use std::{fs, path::Path, sync::Arc};
 
 mod real_audio;
@@ -61,20 +61,16 @@ fn cache_modes_play_resample_transfer_and_reject_corruption() {
         // Cancellation cannot replace a published entry or leave partial output.
         let before = fs::read(path.join("analysis.json")).unwrap();
         let checks = std::cell::Cell::new(0);
-        assert!(
-            cache::save_as(&path, &stems, &analysis, format, &|| {
-                checks.set(checks.get() + 1);
-                checks.get() < 10
-            })
-            .is_err()
-        );
+        assert!(cache::save_as(&path, &stems, &analysis, format, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() < 10
+        })
+        .is_err());
         assert_eq!(fs::read(path.join("analysis.json")).unwrap(), before);
-        assert!(
-            !fs::read_dir(&p.cache)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with(".partial"))
-        );
+        assert!(!fs::read_dir(&p.cache)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".partial")));
         let audio = path.join(&manifest.files()[1]);
         let mut damaged = fs::read(&audio).unwrap();
         let index = damaged.len() / 2;

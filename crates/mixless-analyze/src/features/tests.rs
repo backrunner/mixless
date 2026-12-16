@@ -42,11 +42,10 @@ fn silence_is_unknown_and_never_supplies_a_confident_grid() {
     assert_eq!(a.tempo.segments[0].confidence, 0.);
     assert!(a.tempo.beats.is_empty());
     assert!(a.tempo.downbeats.is_empty());
-    assert!(
-        a.bars
-            .iter()
-            .all(|b| b.rms == 0. && b.section == S::Silence)
-    );
+    assert!(a
+        .bars
+        .iter()
+        .all(|b| b.rms == 0. && b.section == S::Silence));
 }
 #[test]
 fn accented_click_grid_tracks_fractional_bpm_at_source_rates() {
@@ -60,11 +59,10 @@ fn accented_click_grid_tracks_fractional_bpm_at_source_rates() {
         );
         assert!((a.tempo.global_bpm - 127.5).abs() < 0.3);
         assert!(a.tempo.beats.windows(2).all(|p| p[1] > p[0]));
-        assert!(
-            a.bars
-                .iter()
-                .all(|b| b.rms.is_finite() && b.vocal_presence.is_finite())
-        );
+        assert!(a
+            .bars
+            .iter()
+            .all(|b| b.rms.is_finite() && b.vocal_presence.is_finite()));
         assert!(a.bars.iter().any(|b| b.kick_salience > 0.3));
     }
 }
@@ -159,11 +157,10 @@ fn antiphase_stereo_remains_audible_to_structure_detection() {
         frame[1] = -frame[0];
     }
     let a = analyze(TrackId(5), &samples, 22050);
-    assert!(
-        a.bars
-            .iter()
-            .any(|b| b.rms > 0.01 && b.section != S::Silence)
-    );
+    assert!(a
+        .bars
+        .iter()
+        .any(|b| b.rms > 0.01 && b.section != S::Silence));
     assert!(!a.tempo.beats.is_empty());
 }
 
@@ -345,4 +342,61 @@ fn extending_the_tempo_range_does_not_reward_dotted_note_aliases() {
             a.tempo.global_bpm
         );
     }
+}
+
+#[test]
+fn four_on_the_floor_with_chord_changes_resolves_bar_one() {
+    let sr = 22050usize;
+    let seconds = 32.0f32;
+    let bpm = 120.0f32;
+    let bar_offset_beats = 1usize; // Bar 1 starts on beat index 1 (t = 0.5s)
+                                   // Distinct triads changing every 4 beats on beat 1: Am, F, C, G.
+    let chords: [[f32; 3]; 4] = [
+        [220.0, 261.63, 329.63], // Am
+        [174.61, 220.0, 261.63], // F
+        [261.63, 329.63, 392.0], // C
+        [196.0, 246.94, 293.66], // G
+    ];
+    let mut samples = Vec::with_capacity(sr * seconds as usize * 2);
+    for i in 0..(sr as f32 * seconds) as usize {
+        let t = i as f32 / sr as f32;
+        let beat_f = t * bpm / 60.0;
+        let beat = beat_f.floor() as usize;
+        let phase = beat_f.fract() * 60.0 / bpm;
+        // Identical four-on-the-floor kick on every beat (no low-end bar-1 accent).
+        let kick = 0.45 * (-phase * 40.0).exp() * (std::f32::consts::TAU * 65.0 * phase).sin();
+        let chord_bar = beat.saturating_sub(bar_offset_beats) / 4;
+        let triad = chords[chord_bar % chords.len()];
+        let pad: f32 = triad
+            .iter()
+            .map(|&hz| 0.09 * (std::f32::consts::TAU * hz * t).sin())
+            .sum();
+        let s = kick + pad;
+        samples.extend([s, s]);
+    }
+    let a = analyze(TrackId(31), &samples, sr as u32);
+    assert!(
+        (a.tempo.global_bpm - 120.0).abs() < 0.3,
+        "bpm={}",
+        a.tempo.global_bpm
+    );
+    assert!(
+        a.bars.iter().any(|b| b.chord.is_some()),
+        "bar chords should be populated"
+    );
+    // Expected bar-1 times are 0.5 + 2.0 * k (mod 2.0 == 0.5s).
+    let aligned = a
+        .tempo
+        .downbeats
+        .iter()
+        .filter(|&&t| {
+            let d = (t - 0.5).rem_euclid(2.0);
+            d.min(2.0 - d) < 0.08
+        })
+        .count();
+    assert!(
+        aligned * 10 >= a.tempo.downbeats.len() * 8,
+        "downbeats should align to chord-change bar 1 (t=0.5+2k), got {:?}",
+        &a.tempo.downbeats[..a.tempo.downbeats.len().min(8)]
+    );
 }

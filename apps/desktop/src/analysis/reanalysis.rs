@@ -85,12 +85,17 @@ pub(super) fn update_loaded(
         {
             continue;
         }
-        for index in 0..8 {
-            core.engine
-                .dispatch(Command::ClearCue { deck, index })
-                .map_err(|e| e.to_string())?;
+        if core.analysis.loaded.lock().expect("loaded analysis")[deck.index()]
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(&existing.analysis, &prepared.analysis))
+        {
+            continue;
         }
+        let mut present = [false; 8];
         for cue in &cues {
+            if (cue.index as usize) < 8 {
+                present[cue.index as usize] = true;
+            }
             core.engine.set_cue_frame(deck, cue.index, cue.frame);
             core.engine
                 .dispatch(Command::SetCueKind {
@@ -99,6 +104,16 @@ pub(super) fn update_loaded(
                     kind: if cue.user_set { cue.kind } else { CueKind::Hot },
                 })
                 .map_err(|e| e.to_string())?;
+        }
+        for (index, keep) in present.into_iter().enumerate() {
+            if !keep {
+                core.engine
+                    .dispatch(Command::ClearCue {
+                        deck,
+                        index: index as u8,
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if refresh_grid && prepared.analysis.tempo.beats.len() >= 2 {
             core.engine

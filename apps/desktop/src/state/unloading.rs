@@ -112,11 +112,9 @@ impl UiState {
             cx.notify();
             return;
         }
-        self.automix_active = false;
-        self.automix_retry = None;
-        self.automix_status.clear();
-        self.automix_plan = None;
-        self.automix_rx = None;
+        if self.automix_active {
+            self.end_automix_session();
+        }
         self.cancel_deck_transport_press(deck);
         if self.wheel_scrub.is_some_and(|(active, _)| active == deck) {
             self.end_wheel_scrub();

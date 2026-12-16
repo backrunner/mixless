@@ -5,6 +5,8 @@ use mixless_protocol::{DeckId, EngineSnapshot, MixPlan, StrategyId as S};
 
 use super::TextTip;
 mod loading;
+#[cfg(test)]
+pub(crate) use loading::take_last_painted_phase;
 mod tooltip;
 use tooltip::AutomixTip;
 #[cfg(debug_assertions)]
@@ -39,18 +41,19 @@ fn technique(strategy: S) -> &'static str {
 
 /// One-line transition summary plus the detail rows behind it.
 #[derive(Clone, PartialEq)]
-struct Transition {
+pub(crate) struct Transition {
     out: DeckId,
     incoming: DeckId,
     name: &'static str,
     status: String,
     paused: bool,
+    modified: bool,
     phase: String,
     windows: [String; 2],
     parameters: [String; 3],
     stages: Vec<String>,
     active_stage: Option<usize>,
-    echo: Option<String>,
+    effects: Vec<String>,
 }
 
 impl Transition {
@@ -134,30 +137,19 @@ impl Transition {
             .filter(|_| !snapshot.automix_modified)
             .map(|s| s.label.replace(" · ", ", "))
             .collect();
-        let echo = (a.send > 0.001 || b.send > 0.001).then(|| {
-            format!(
-                "{}  {} {:.0}%  /  {} {:.0}%",
-                plan.send_fx
-                    .filter(|_| !snapshot.automix_modified)
-                    .map_or("Send", |fx| fx.kind.label()),
-                label(out),
-                a.send * 100.,
-                label(incoming),
-                b.send * 100.
-            )
-        });
         Self {
             out,
             incoming,
             name,
             status,
             paused: snapshot.automix_paused,
+            modified: snapshot.automix_modified,
             phase,
             windows,
             parameters,
             stages,
             active_stage,
-            echo,
+            effects: crate::fx::activity::details(snapshot),
         }
     }
 }
@@ -178,7 +170,7 @@ impl UiState {
         (self.automix_active && self.deck(deck).track_id == Some(id)).then_some(window)
     }
 
-    fn transition(&self) -> Option<Transition> {
+    pub(crate) fn transition(&self) -> Option<Transition> {
         if !self.automix_active || !self.snapshot.automix_on {
             return None;
         }
@@ -205,7 +197,7 @@ impl UiState {
                 .gap(px(6.))
                 .min_w_0()
                 .max_w(px(if compact { 190. } else { 280. }))
-                .flex_shrink()
+                .flex_shrink_1()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(10.))
@@ -223,11 +215,12 @@ impl UiState {
                 .tooltip(move |_, cx| cx.new(|_| TextTip(status.clone())).into())
                 .into_any_element();
         };
-        let live = if transition.paused {
+        let live = if transition.paused || transition.modified {
             theme::WARN
         } else {
             theme::LED_GREEN
         };
+        let manual_restore = transition.modified && !transition.paused;
         let segment = |color, text: &'static str| div().flex_none().text_color(color).child(text);
         let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
         let measured_anchor = anchor.clone();
@@ -251,6 +244,14 @@ impl UiState {
             .border_color(theme::with_alpha(live, 0.3))
             .bg(theme::with_alpha(live, 0.06))
             .text_size(px(if compact { 8. } else { 10. }))
+            .when(transition.modified, |el| {
+                el.block_mouse_except_scroll()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.restore_automix();
+                        cx.notify();
+                    }))
+            })
             .hover(|s| {
                 s.border_color(theme::with_alpha(live, 0.55))
                     .bg(theme::with_alpha(live, 0.12))
@@ -279,6 +280,14 @@ impl UiState {
                                     .text_color(theme::TEXT)
                                     .child(transition.status.clone()),
                             ),
+                        )
+                    })
+                    .when(manual_restore, |row| {
+                        row.child(
+                            gpui::svg()
+                                .path("icons/restore.svg")
+                                .size(px(if compact { 9. } else { 10. }))
+                                .text_color(live),
                         )
                     }),
             )

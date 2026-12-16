@@ -50,8 +50,8 @@ pub(super) fn arrange(
         ]
         .iter()
         .any(|l| l.sample(end_bar).abs() > 0.001)
-        || plan.lanes.filter_b.lp_hz.sample(end_bar) < 19999.
-        || plan.lanes.filter_b.hp_hz.sample(end_bar) > 20.01
+        || plan.lanes.filter_b.lp_hz.sample_log(end_bar) < 19999.
+        || plan.lanes.filter_b.hp_hz.sample_log(end_bar) > 20.01
         || plan.stem_mix.as_ref().is_some_and(|s| {
             s.incoming
                 .iter()
@@ -134,7 +134,7 @@ pub(super) fn arrange(
             best = Some((merit, target, window));
         }
     }
-    let Some((merit, target, window)) = best else {
+    let Some((merit, target, window)) = best.filter(|(m, _, _)| *m > 0.35) else {
         return;
     };
     if let Some(c) = following {
@@ -182,7 +182,7 @@ pub(super) fn departure(
     let mut best: Option<MixPlan> = None;
     for out in cue_choices(exit_cues, true) {
         for input in cue_choices(entry_cues, false) {
-            let p = planner.plan_next(&PlanContext {
+            let p = planner.ranked_next(&PlanContext {
                 outgoing: b,
                 incoming: c,
                 cues_out: &out,

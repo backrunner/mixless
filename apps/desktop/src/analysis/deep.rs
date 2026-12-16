@@ -311,9 +311,15 @@ fn run(core: &AppCore, id: TrackId, generation: u64) -> Result<PreparedTrack, St
             mixless_analyze::ANALYSIS_VERSION,
         )
         .map_err(|e| e.to_string())?;
-    core.library
-        .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
-        .map_err(|e| e.to_string())?;
+    if !core
+        .library
+        .automatic_cues_current(id)
+        .map_err(|e| e.to_string())?
+    {
+        core.library
+            .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
+            .map_err(|e| e.to_string())?;
+    }
     let enhanced = PreparedTrack {
         track: core.library.get_track(id).map_err(|e| e.to_string())?,
         analysis: Arc::new(analysis),
@@ -337,15 +343,6 @@ fn run(core: &AppCore, id: TrackId, generation: u64) -> Result<PreparedTrack, St
         .content_revision
         .fetch_add(1, Ordering::AcqRel);
     Ok(enhanced)
-}
-
-fn replace_cached(core: &AppCore, prepared: &PreparedTrack) {
-    let mut cache = core.analysis.prepared.lock().expect("prepared cache");
-    cache.retain(|p| p.track.id != prepared.track.id);
-    cache.push_back(prepared.clone());
-    while cache.len() > 8 {
-        cache.pop_front();
-    }
 }
 
 #[cfg(test)]

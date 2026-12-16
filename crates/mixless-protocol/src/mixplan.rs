@@ -81,6 +81,19 @@ pub enum LiveMoves {
     Active,
 }
 
+/// Directional set-level energy progression for playlist ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SetArc {
+    /// Mild upward bias: gentle builds feel natural while abrupt energy drops cost more.
+    #[default]
+    Flow,
+    /// Stronger progression from warm-up opener toward peak tracks.
+    WarmupToPeak,
+    /// Controlled energy waves with soft peaks and resets.
+    Wave,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionMode {
     /// Reliable grids, bounded shared tempo migration, downbeat bass handoff.
@@ -104,6 +117,7 @@ impl Polyline {
         }
     }
 
+    #[inline]
     pub fn sample(&self, bar: f32) -> f32 {
         self.interpolate(bar, false)
     }
@@ -111,11 +125,12 @@ impl Polyline {
         self.interpolate(bar, true)
     }
 
+    #[inline]
     fn interpolate(&self, bar: f32, logarithmic: bool) -> f32 {
         let Some(&(first, value)) = self.nodes.first() else {
             return 0.0;
         };
-        if bar <= first {
+        if self.nodes.len() == 1 || bar <= first {
             return value;
         }
         let next = self.nodes.partition_point(|(u, _)| *u <= bar);
@@ -291,12 +306,38 @@ pub struct MixPlan {
     /// of the plan, e.g. a roll that tightens into the incoming drop.
     #[serde(default)]
     pub insert_a: Option<InsertFx>,
+    /// A loop of a single incoming drum hit during the final master bar.
+    /// Only the drum stem is sampled. Neither transport is looped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drum_build: Option<DrumBuild>,
     /// The incoming deck plays with key lock off, so its speed change is its
     /// transposition and nothing is time-stretched. `lanes.pitch_b` then holds
     /// only an explicit tuning; `incoming_pitch_at` gives the sounding pitch
     /// and `incoming_offset_end` already includes it.
     #[serde(default)]
     pub incoming_varispeed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DrumBuild {
+    /// Start of the detected attack frame in incoming source seconds.
+    pub hit_sec: f32,
+    /// Add two quarter-note pickups in an empty middle half of the preceding bar.
+    #[serde(default)]
+    pub pickup: bool,
+}
+
+impl DrumBuild {
+    pub fn lead_bars(self) -> f32 {
+        if self.pickup {
+            1.75
+        } else {
+            1.
+        }
+    }
+
+    /// Include the onset search interval and a short drum decay.
+    pub const CAPTURE_SEC: f32 = 0.18;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -333,7 +374,10 @@ impl SendFx {
     pub fn valid(&self) -> bool {
         let tail = (self.kind.is_delay()
             && !matches!(self.kind, FxKind::EchoOut | FxKind::ReverseDelay))
-            || matches!(self.kind, FxKind::Reverb | FxKind::Space);
+            || matches!(
+                self.kind,
+                FxKind::Reverb | FxKind::Space | FxKind::FreezeVerb
+            );
         tail && (0.0625..=4.0).contains(&self.beats)
             && (0.0..=0.88).contains(&self.feedback)
             && (0.1..=20.0).contains(&self.decay_seconds)

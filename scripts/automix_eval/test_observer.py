@@ -149,6 +149,18 @@ class ObserverTests(unittest.TestCase):
         p['incoming_source'] = curve((1, 10), (3, 16))
         self.assertAlmostEqual(Plan(p, self.tracks).source_at(1, 4), 21.625)
 
+    def test_delayed_filter_swap_includes_its_natural_release_only(self):
+        p = plan()
+        p['summary'].update(length_bars=1, strategy='fallback_swap_filter')
+        p['incoming_start_bar'] = 1
+        p['clock'] = curve((0, 0), (1, 4), (1.5, 5.5), (2, 7))
+        p['outgoing_source'] = curve((0, 4), (1.5, 9.5))
+        self.assertEqual(Plan(p, self.tracks).mix_end, 5.5)
+        p['summary']['strategy'] = 'dry_cut'
+        self.assertEqual(Plan(p, self.tracks).mix_end, 4)
+        p['drum_build'] = {'hit_sec': 1}
+        self.assertIn('drum_build', Plan(p, self.tracks).unsupported)
+
     def test_cut_with_recovery_does_not_read_the_incoming_intro(self):
         p = plan()
         p['summary']['length_bars'] = 0

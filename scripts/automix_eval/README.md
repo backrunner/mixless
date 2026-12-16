@@ -1,9 +1,269 @@
-# AutoMix evaluation, observer version 8
+# AutoMix evaluation, observer version 9
 
-This observer is independent of the planner's candidate scores. It reads exported
-`TrackAnalysis` and `MixPlan` JSON, uses one reference analysis for every variant,
-and reports separate diagnostics instead of a weighted quality score. Python 3.10+
-and its standard library are sufficient. No audio or personal library is committed.
+The dry observer reads exported `TrackAnalysis` and `MixPlan` JSON independently
+of the planner's candidate scores. Use one reference analysis for every variant.
+Python 3.10+ and its standard library suffice for scoring. The rendered benchmark
+also needs the Rust examples and local audio. Keep all personal data outside Git.
+
+## Rendered transition scores, version 5
+
+Run on a fixed queue first. Retain the audio, audit, routing, analysis and plan
+from **one** render. Use a new output path for each set. The independent dry
+observer needs one analysis per track ID. The renderer takes playback order.
+
+```sh
+cargo run --release --locked -p mixless-analyze --example render-set -- analyses.json paths.json plans.json MODELS CACHE set.wav
+cargo run --release --locked -p mixless-analyze --example perceptual-bench -- set.wav set.audit.json set.routing.jsonl analyses.json plans.json pcm.json --sources paths.json
+python3 scripts/evaluate-automix.py --analyses analyses.json --plans plans.json --output observer.json
+python3 scripts/benchmark-natural-mix.py score --eval observer.json --plans plans.json --analyses analyses.json --pcm pcm.json --output set.score.json
+python3 scripts/benchmark-natural-mix.py summarize first.score.json second.score.json --output corpus.json
+python3 scripts/benchmark-natural-mix.py compare --baseline old.score.json --candidate new.score.json
+```
+
+Pass the same ordered source paths to both Rust examples. New renders record
+BLAKE3 hashes in the audit. Measurement checks these before decoding. An older
+audit without hashes can be remeasured with independently verified originals.
+Its report marks `source_hashes_checked` false. File duration, sample rate, track
+order and routing clocks are checked separately. Rerun the observer to include
+per-deck audible intervals. Omitting `--sources` preserves the v3 measurement
+and scoring path. PCM v4 with aligned originals now produces score v5.
+Re-score both sides from frozen inputs before comparing different plans.
+
+Each numeric quality axis in `quality.transitions` and `quality.summary` uses 0–100.
+Higher means fewer measured disruptions. The weights are engineering choices
+pending listening calibration. Keep raw measurements and blind listening pairs.
+
+| Field | Definition |
+| --- | --- |
+| `spectral_naturalness` | Excess spectral motion and imbalance after accounting for audible sources |
+| `level_continuity` | Unexplained K-weighted level steps, dips and surges, including silence |
+| `output_naturalness` | Equal mean of the two master measurements |
+| `progression_match` | 30% phrase placement, 35% section continuity, 35% energy and groove movement |
+| `quality_before_content` | 60% output naturalness and 40% progression match |
+| `content_fit` | Musical continuity at the audible change of foreground |
+| `transition_quality` | 75% of `quality_before_content` and 25% content fit for the **same occurrence** |
+
+Every 50 ms, measure 400 ms of the actual master. Use up to four seconds on
+either side, clipped at neighbouring exchanges. Only complete solo windows
+count as context. Each side needs at least eight active windows and eight
+adjacent comparisons. Include 200 ms on either side of the exchange so cuts
+have a measurable seam. Positions are relative to `incoming_start` in seconds.
+
+- For each of seven bands, take the wider envelope of the two references'
+  P10–P90 energy shares. Compare the square roots of normalized powers with
+  the nearest point in this envelope. This retains quiet bands without the
+  extreme jumps of dB differences near a spectral null. Also compute Hellinger
+  distance between adjacent windows and subtract the larger solo P90 motion.
+  To catch broad treble loss under strong bass, take the RMS over bands of
+  `1 − sqrt((smaller share + 0.001) / (larger share + 0.001))` relative to the
+  envelope. The floor reduces the weight of bands more than 30 dB below total
+  energy. The largest of the three losses counts. An intermediate colour can be legitimate
+  even when the songs differ. The largest contributor lists a band and signed
+  percentage-point change, relative to the envelope for a balance excursion.
+- Apply the same two-sided reference to loudness in LUFS and absolute steps in
+  LU. Ignore sub-JND ripples up to 0.5 LU (`u = max(0, x − 0.5)`), then convert
+  excess to loss `1 − 10^(−(u² / (u + 1)) / 18)`. At or below −70 LUFS level
+  loss is one and colour is unknown. Count anomalous window centres at 3 LU
+  excess or 0.25 spectral loss. Duration is the number of centres times 50 ms,
+  including window smoothing. These cutoffs affect reporting only.
+- Preserve these measurements in `unadjusted_output`. For PCM v4, decode each
+  original separately and use the same stereo FFT and K filters at 48 kHz.
+  Interpolate the actual source frame counters logged by the engine. Skip
+  missing, recycled, stopped or discontinuous positions. Match to the nearest
+  50 ms source centre. The original 400 ms spans remain in source time.
+  Stretching and pitch shifting can still cause small timing or colour errors.
+- Estimate each track's constant level offset from the median master minus
+  source level in at least eight active solo windows on its own side. The dry
+  observer records `heard_runs_wall_seconds` per deck. Use all decks heard at
+  any point in the current 400 ms window. Build a reference from the aligned,
+  trimmed recordings weighted by each deck's share of routing power gain.
+  Compare the level and whole spectrum to this mixture. For jumps, hold
+  the midpoint shares fixed and compare signed level and square-root spectrum
+  changes across the flanking windows when the same decks participate.
+  Preserve the original loss for missing evidence and silence. Report the
+  measured windows and estimated offsets in `attribution`. Compare
+  `quality_before_content` to the total to isolate the content term within
+  one scoring run. Use frozen v4 reports for historical results.
+- Each master axis scores `100 × (1 − loss)`. Weight mean loss 30%, worst
+  rolling second 50% and peak loss 20%. Use the higher mean loss of the whole
+  exchange and the interval between first incoming and last outgoing sound
+  (including a gap if reversed), with 200 ms on either side. The worst second
+  and peak always cover the whole exchange. For a short exchange use all centres
+  in place of one second. Require at least half the windows overall and in
+  each eligible rolling interval. Preserve the time of the peak. Listen to
+  isolated impacts and intentional filter sweeps before treating them as faults.
+- Progression uses the dry observer's first and last heard source positions.
+  Find each nearest phrase mark of confidence at least 0.5 in local bars.
+  Allow a quarter bar for pickups and tails, with full loss at two bars.
+  Apply the same ramp to distance inside a drop or chorus, scaled by relative
+  bar energy. Check whether a departing build lands on a build, drop or chorus
+  at the actual transfer, even when B entered much earlier. An intentional
+  unresolved build or a mislabelled section can trigger this screen.
+- A marked build can resolve on the other track while A's percussion trails.
+  To count this, require a measured tonal release within half a local bar of
+  A's peak onset, directly after a build. Both peak starts need phrase marks
+  within a quarter bar. B must enter by a quarter bar into its peak, be heard
+  at A's exit, and its peak must start within one B bar of A's tonal release.
+  A's last sound must leave during B's opening peak bar. Require negative
+  voice crossing checks and zero detected vocal phrase damage. Only then use
+  `peak_handoff_release` for A's phrase and section scores. Keep the residual
+  exit and actual join for the movement check. These are conservative musical
+  hypotheses pending listening calibration.
+- Movement uses bar RMS (50%), kick salience (25%) and onset density (25%),
+  each normalized to its nonzero track P75 and capped at one. Charge only
+  the signed change exceeding either source's natural movement across the
+  handoff. During audible overlap also compare successive changes on both
+  warped source clocks. Use the worse of the join and the largest four-step
+  mean disagreement within a continuous run. A short cut has only the join.
+  A rhythmic complement can legitimately have different contours.
+- `review.local_harmony_fit` is 100 times one minus mean pitch-adjusted interval
+  roughness when notes cover at least 80% of the eligible overlap time.
+  A cut with no tonal overlap has no simultaneous harmony measurement.
+
+### Musical continuity
+
+Read `quality.transitions[index].content` alongside the aligned master.
+The dry model estimates the change of foreground from the reference stems,
+warped source clocks and automation. It cannot establish human preference.
+
+1. Between first heard B and last heard A, choose the split minimizing B's
+   share of normalized routed power before it plus A's share after it. Use
+   50 ms cells and each deck's heard intervals. Across a gap use separate
+   departure and arrival times. This accounts for muted pre-roll.
+2. Measure the previous bar of A and the next bar of B, then repeat over
+   the adjacent quarter bars. Report source seconds, signed offsets from
+   confident phrase marks, relative onset density and mean power shares
+   for voice, drums, instruments and instrument lows. Replacement is the
+   increase in B's mean share across the split, floored at zero.
+3. Take the larger of the change in track-relative onset density and the
+   total variation distance between lane shares. Multiply by replacement
+   and a placement factor. Use 0.25 within a quarter bar of **both** marks,
+   rising linearly to 1 when either side is at least a bar from a mark.
+   An offset alone incurs no content loss. A slow blend can change roles
+   without replacing the entire foreground at once.
+4. Compare the pitch-class distributions of exposed, transposed notes across
+   each window, even for a cut. Subtract mean within-side interval roughness
+   from cross-side roughness, floor at zero and multiply by the lesser tonal
+   share and replacement. This estimates pitch contrast across time.
+   Report simultaneous roughness separately. Its loss rises from zero at
+   a measured mean of 0.4 to one at 1, scaled by observed duration up to
+   200 ms. A passing note has less weight than sustained exposure.
+5. Use the largest loss from the role or density change, either pitch window,
+   simultaneous roughness and the measured energy fraction lost from an
+   exposed vocal phrase. Score 100 times one minus this loss. Inspect
+   `largest_loss` and the adjusted values in `losses`, especially for
+   deliberate contrasts and key changes.
+
+Require 80% sample coverage per bar. Below 10% tonal share on either side,
+the sequential pitch comparison is inapplicable. Otherwise require a note
+transcription covering half the weighted tonal power on both sides. Cells
+only count if notes describe 80% of exposed tonal power. Insufficient bar
+evidence leaves content and the combined score null. Missing quarter-bar
+notes, insufficient eligible overlap coverage or unavailable vocal loss
+leave a provisional score with `status: partial`. Check `unknown` on each
+row and `partial_content` in the summary. A provisional score cannot pass
+the complete comparison gate.
+
+Unobserved edges, unsupported dry processing, missing sections or weak phrase
+evidence can leave progression and the combined score null. Keep any measured
+master score. Without PCM, both the combined score and the older four-axis
+`composite_naturalness` are null. A corpus pools individual transitions, reports
+linear-interpolated P10, minimum, worst occurrence, coverage and bounds assigning
+0 or 100 to each missing score. Bounds describe missing evidence only.
+
+The score CLI checks plan and analysis SHA-256 against the PCM measurement
+and observer inputs, then checks occurrence order. This does not authenticate
+the original WAV or its production settings. Compare checks matched reference
+hashes, source hashes, versions, pair order, individual scores, means, P10, minima and lost
+coverage. A drop greater than 2.0 points on a set mean or P10, or greater than
+5.5 points on an individual transition or minimum, triggers review. Missing transition
+evidence prevents a complete pass. Evaluate changed Best queues separately.
+
+## Handoff review, version 1
+
+For PCM v4, inspect `quality.summary.seam.cases` and the corresponding
+`quality.transitions[index].seam`. Indices are zero-based within each set.
+These are listening prompts. They leave all numeric scores and the
+non-regression gate unchanged. A short overlap or hard cut alone triggers
+no flag. Offsets are seconds from incoming transport start, including for a
+delayed launch. The dry observer estimates audibility in 50 ms cells at its
+selected threshold (default 2% of each track's active P75 power).
+
+| Flag | Evidence for review |
+| --- | --- |
+| `fast_entry` | Incoming amplitude gain rises by at least 0.5 in 100 ms and a master rise within 200 ms of that interval's midpoint exceeds its allowance by at least 3 LU |
+| `entry_level_step`, `exit_level_step` | Upward or downward master step at least 6 LU beyond allowance near the first incoming or last outgoing sound |
+| `bass_share_loss` | Both aligned originals have at least 10% of their energy in 20–80 Hz and the master's share is at most a quarter of the smaller share for at least 200 ms |
+| `audibility_gap` | Both decks are below threshold for at least 200 ms and the master stays at least 6 LU below an available solo-adjusted original for at least 200 ms within the gap |
+
+Search 200 ms either side of each heard boundary. For `attack`, freeze the
+incoming stem powers at first audibility and sample dry controls every 10 ms
+to isolate the gain ramp from a musical accent. For `entry` and `exit`, keep
+the largest excess between adjacent 400 ms master windows. Allow the larger
+solo P90 step or a larger same-direction step on an original heard continuously
+across both window centres. `attack_step` retains the coincident rise even if
+a larger drop occurs nearby. One event can explain several flags.
+
+Check bass between the boundaries with a 200 ms margin inside the scheduled
+exchange. Its duration counts consecutive 50 ms centres of overlapping 400 ms
+spectra. Missing or ineligible frames break the run. A filter sweep can be
+intentional. `gap.seconds` uses the longest break between the decks' audible
+intervals, including breaks inside a fragmented blend. `gap.attenuated_seconds`
+reports the longest supported run. The master can still contain sound.
+
+Only observed boundaries are evaluated. `partial` and `missing_heard_edges`
+indicate incomplete evidence. A flag takes precedence in `status`, so inspect
+the individual measurements and `both_edges` coverage as well. For beat sync
+and harmony, `not_applicable` means zero eligible exposure. `limited` means
+complete exposure no longer than the legacy tolerance (1 s and 2 s respectively).
+Partial and unknown evidence remain explicit. These thresholds are engineering
+choices pending listening calibration.
+
+Re-score saved PCM v4 inputs with the same review version before pooling or
+comparing. `compare` lists added and removed flags and lost measurements in
+`seam_changes`. Check lost evidence before interpreting a removed flag.
+
+## Rendered continuity
+
+Observer 9 follows the outgoing source through the natural release of a delayed
+filter swap. The dry observer reports an incoming drum build as unsupported.
+Use the actual engine output to measure the repeated drum hits.
+
+The `perceptual-bench` example writes PCM v4 with sources or v3 without. Pass that JSON to
+`benchmark-natural-mix.py score --pcm`. Both reports retain a per-transition
+`continuity` object for the preceding four seconds, the transition and the
+following four seconds. Timing starts when the incoming transport starts and
+ends at the outgoing release. Both boundaries come from the plan clock relative
+to the recorded launch, including when re-measuring older renders. A running
+transport may still be muted. Compare reports generated with the same versions.
+
+| Field | Meaning |
+| --- | --- |
+| `level_ratio` | Quieter over louder amplitude from adjacent 400 ms K-weighted windows, sampled every 50 ms. Both windows below −70 LUFS give no observation. |
+| `shared_spectrum` | Sum of the smaller normalized energy shares across seven stereo bands for the same adjacent windows. Insensitive to uniform gain. A silent spectrum is unavailable. |
+| `pulse_repetition` | Strongest positive normalized correlation of centered spectral onset strength at lags of 300 to 800 ms, in complete two-second windows every 100 ms. Measures persistence of a pulse, including subdivisions. It cannot establish beat phase or correct downbeats. |
+
+The `landing` object reports K-weighted levels for four consecutive quarters of
+the last complete master bar and the first 400 ms after release. The first to
+fourth quarter change is `rise_lu`. The change across the release is `impact_lu`.
+These signed quantities describe a build and its payoff separately. They use
+the integrated clock and require a complete final bar after incoming start.
+
+For each dimension, `context_rank` compares every measured transition window
+with each neighboring context window. It gives the fraction with stronger
+continuity, splitting ties and weighting the two sides equally. A value of 0.5
+means parity. A missing side leaves the rank unknown. This relative scale helps
+compare a quiet break with a busy passage without treating steady volume as
+the goal of every mix.
+
+Each measurement ranges from zero to one. Use the median for typical behavior,
+the tenth percentile for weak passages and the minimum offset in seconds from
+incoming start to locate the weakest window. Check measured and total window
+counts. Missing evidence is null. Use the nearby solo context and matched
+alternatives for the same pair. A deliberate drop may have a large level or
+spectrum change with a strong pulse through the build. Shared timbre alone
+cannot certify two melodies fit. These observations stay separate from the
+legacy weighted axes until listening preferences are available for calibration.
 
 ## Measurement definitions
 
@@ -54,8 +314,8 @@ Quantitative improvements do not establish listening quality.
 
 ## Measurement contract
 
-The uncalibrated `integrity.score` is retired (`null`). The only score is the
-transition score in [DJ practice comparison](#dj-practice-comparison), whose point
+The uncalibrated `integrity.score` is retired (`null`). The dry observer's score
+is described in [DJ practice comparison](#dj-practice-comparison). Its point
 values are stated and uncalibrated. `instrument_bed_gap_seconds` remains an arrangement descriptor;
 `voice_carried_bed_gap_seconds` reports the part carried by an audible voice.
 `foreground_gap_seconds` screens for removal of the outgoing vocal/instrument

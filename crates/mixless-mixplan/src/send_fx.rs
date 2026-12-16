@@ -121,8 +121,8 @@ pub(crate) fn arrange(ctx: &PlanContext<'_>, plan: &mut MixPlan) {
     {
         return;
     }
+    let sung = sung_into_send(ctx, plan);
     plan.send_fx = Some(if locked(ctx, plan) {
-        let sung = sung_into_send(ctx, plan);
         echo(
             if sung {
                 FxKind::LowCutEcho
@@ -168,10 +168,25 @@ pub(crate) fn cut_tail(ctx: &PlanContext<'_>, plan: &mut MixPlan, harmonic: bool
         // Throw the last sung word: repeats land on the shared beat.
         echo(FxKind::LowCutEcho, 1., 0.4, outgoing_bpm(ctx, plan))
     } else if incoming_voice < 0.35
-        && (harmonic || crate::musical::percussion_only(b, plan.t_in_b, entry_bar))
+        && (harmonic
+            || crate::musical::percussion_only(b, plan.t_in_b, entry_bar)
+            || crate::musical::percussion_only(
+                a,
+                (plan.t_out_a - 1.5).max(plan.t_in_a),
+                plan.t_out_a,
+            )
+            || crate::score::overlap_dissonance(
+                a,
+                b,
+                ((plan.t_out_a - 1.5).max(plan.t_in_a), plan.t_out_a),
+                (plan.t_in_b, entry_bar),
+                plan.outgoing_offset.pitch_semitones,
+                plan.incoming_offset_end.pitch_semitones,
+            )
+            .is_some_and(|d| d <= 0.165))
         && feature(a, plan.t_out_a - 0.01).is_some_and(|f| f.rms > 0.001)
     {
-        reverb(2.5)
+        reverb(if harmonic { 2.5 } else { 1.8 })
     } else {
         return false;
     };

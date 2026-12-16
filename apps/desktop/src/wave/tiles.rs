@@ -3,12 +3,18 @@
 use super::*;
 use gpui::{ContentMask, RenderImage, point, size};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::mpsc::{Receiver, Sender, channel},
 };
 
 const WIDTH: i64 = 512;
-const MAX_TILES: usize = 24;
+const MAX_TILES: usize = 32;
+/// Quantize tile step into fine log-spaced buckets (~0.54% wide) so tempo glides
+/// and micro-PLL bends reuse GPU-scaled cached tiles instead of thrashing.
+const STEP_BUCKETS_PER_OCTAVE: f64 = 128.0;
+/// Maximum bucket distance (~9%) allowed when painting adjacent cached tiles
+/// while the exact bucket renders asynchronously on the background thread.
+const MAX_FALLBACK_BUCKET_DELTA: i32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -21,8 +27,8 @@ struct Key {
 type Reply = (Key, Arc<RenderImage>);
 #[derive(Default)]
 struct Store {
-    images: HashMap<Key, Arc<RenderImage>>,
-    order: VecDeque<Key>,
+    images: HashMap<Key, (Arc<RenderImage>, u64)>,
+    tick: u64,
     pending: HashSet<Key>,
     tx: Option<Sender<Key>>,
     rx: Option<Receiver<Reply>>,
@@ -30,34 +36,47 @@ struct Store {
 #[derive(Default)]
 pub(super) struct TileCache(Mutex<Store>);
 
+fn step_bucket(step: f64) -> i32 {
+    (step.log2() * STEP_BUCKETS_PER_OCTAVE).round() as i32
+}
+
+fn bucket_step(bucket: i32) -> f64 {
+    (bucket as f64 / STEP_BUCKETS_PER_OCTAVE).exp2()
+}
+
+fn tile_range(frame: f64, frames: f64, fpp: f64, anchor: f64, span: f64, step: f64) -> (i64, i64) {
+    let first = (((frame - anchor * fpp) / step / WIDTH as f64).floor() as i64).max(0);
+    let last = (((frame + (span - anchor) * fpp) / step / WIDTH as f64).floor() as i64)
+        .min((frames / step / WIDTH as f64).floor() as i64);
+    (first, last)
+}
+
 impl TileCache {
     pub(super) fn poll(&self) -> bool {
-        let mut cache = self.0.lock().unwrap();
+        let mut guard = self.0.lock().unwrap();
+        let cache = &mut *guard;
         let mut changed = false;
         while let Some(Ok((key, image))) = cache.rx.as_ref().map(|rx| rx.try_recv()) {
             cache.pending.remove(&key);
-            cache.order.retain(|k| *k != key);
-            cache.order.push_back(key);
-            cache.images.insert(key, image);
-            while cache.order.len() > MAX_TILES {
-                if let Some(old) = cache.order.pop_front() {
+            let tick = cache.tick;
+            cache.tick = tick.wrapping_add(1);
+            cache.images.insert(key, (image, tick));
+            while cache.images.len() > MAX_TILES {
+                if let Some((&old, _)) = cache.images.iter().min_by_key(|(_, (_, t))| *t) {
                     cache.images.remove(&old);
+                } else {
+                    break;
                 }
             }
             changed = true;
         }
         changed
     }
-    fn get(&self, data: &Arc<WaveCache>, key: Key) -> Option<Arc<RenderImage>> {
-        let mut cache = self.0.lock().unwrap();
-        if let Some(image) = cache.images.get(&key).cloned() {
-            cache.order.retain(|k| *k != key);
-            cache.order.push_back(key);
-            return Some(image);
-        }
+
+    fn request(cache: &mut Store, data: &Arc<WaveCache>, key: Key) {
         // Bound stale requests when a user resizes or scrubs rapidly.
         if cache.pending.len() >= 12 || !cache.pending.insert(key) {
-            return None;
+            return;
         }
         if cache.tx.is_none() {
             let (tx, requests) = channel::<Key>();
@@ -76,7 +95,120 @@ impl TileCache {
             cache.rx = Some(rx);
         }
         let _ = cache.tx.as_ref().unwrap().send(key);
-        None
+    }
+
+    fn collect(
+        &self,
+        data: &Arc<WaveCache>,
+        frame: f64,
+        frames: f64,
+        fpp: f64,
+        anchor: f64,
+        span: f64,
+        raw_step: f64,
+        height: u16,
+        vertical: bool,
+    ) -> (f64, Vec<(i64, Arc<RenderImage>)>, bool) {
+        let target_bucket = step_bucket(raw_step);
+        let tile_step = bucket_step(target_bucket);
+        let (first, last) = tile_range(frame, frames, fpp, anchor, span, tile_step);
+        let frames_bits = frames.to_bits();
+        let step_bits = tile_step.to_bits();
+
+        let mut guard = self.0.lock().unwrap();
+        let cache = &mut *guard;
+        let mut images = Vec::with_capacity((last - first + 1).max(0) as usize);
+        let mut missing = false;
+        for index in first..=last + 1 {
+            let key = Key {
+                index,
+                step: step_bits,
+                frames: frames_bits,
+                height,
+                vertical,
+            };
+            let hit = if let Some((image, lru)) = cache.images.get_mut(&key) {
+                let tick = cache.tick;
+                cache.tick = tick.wrapping_add(1);
+                *lru = tick;
+                Some(image.clone())
+            } else {
+                None
+            };
+            if let Some(image) = hit {
+                if index <= last {
+                    images.push((index, image));
+                }
+            } else {
+                Self::request(cache, data, key);
+                if index <= last {
+                    missing = true;
+                }
+            }
+        }
+        if !missing {
+            return (tile_step, images, false);
+        }
+
+        // During a tempo glide or minor resize, reuse already-cached tiles from
+        // the nearest scale bucket while the exact bucket renders asynchronously.
+        let mut candidate_steps: Vec<(i32, u64)> = Vec::new();
+        for key in cache.images.keys() {
+            if key.frames != frames_bits
+                || key.height != height
+                || key.vertical != vertical
+                || key.step == step_bits
+            {
+                continue;
+            }
+            if candidate_steps.iter().any(|(_, s)| *s == key.step) {
+                continue;
+            }
+            let alt_step = f64::from_bits(key.step);
+            let delta = (step_bucket(alt_step) - target_bucket).abs();
+            if delta <= MAX_FALLBACK_BUCKET_DELTA {
+                candidate_steps.push((delta, key.step));
+            }
+        }
+        candidate_steps.sort_by_key(|(delta, _)| *delta);
+
+        for (_, alt_step_bits) in candidate_steps {
+            let alt_step = f64::from_bits(alt_step_bits);
+            let (alt_first, alt_last) = tile_range(frame, frames, fpp, anchor, span, alt_step);
+            if alt_first > alt_last {
+                continue;
+            }
+            let all_present = (alt_first..=alt_last).all(|index| {
+                cache.images.contains_key(&Key {
+                    index,
+                    step: alt_step_bits,
+                    frames: frames_bits,
+                    height,
+                    vertical,
+                })
+            });
+            if all_present {
+                let mut alt_images = Vec::with_capacity((alt_last - alt_first + 1) as usize);
+                for index in alt_first..=alt_last {
+                    let key = Key {
+                        index,
+                        step: alt_step_bits,
+                        frames: frames_bits,
+                        height,
+                        vertical,
+                    };
+                    if let Some((image, lru)) = cache.images.get_mut(&key) {
+                        let tick = cache.tick;
+                        cache.tick = tick.wrapping_add(1);
+                        *lru = tick;
+                        alt_images.push((index, image.clone()));
+                    }
+                }
+                return (alt_step, alt_images, false);
+            }
+        }
+
+        (tile_step, images, true)
     }
 }
 
@@ -158,35 +290,18 @@ pub(super) fn paint(
     if !step.is_finite() || step <= 0. || frames <= 0. {
         return;
     }
-    let first = (((frame - anchor * fpp) / step / WIDTH as f64).floor() as i64).max(0);
-    let last = (((frame + (span - anchor) * fpp) / step / WIDTH as f64).floor() as i64)
-        .min((frames / step / WIDTH as f64).floor() as i64);
     let height = (thickness as f64 * scale).ceil().clamp(8., 384.) as u16;
-    let mut images = Vec::new();
-    let mut missing = false;
-    for index in first..=last + 1 {
-        let key = Key {
-            index,
-            step: step.to_bits(),
-            frames: frames.to_bits(),
-            height,
-            vertical,
-        };
-        if let Some(image) = data.tiles.get(data, key) {
-            if index <= last {
-                images.push((index, image));
-            }
-        } else if index <= last {
-            missing = true;
-        }
-    }
+    let (paint_step, images, missing) = data.tiles.collect(
+        data, frame, frames, fpp, anchor, span, step, height, vertical,
+    );
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         if missing {
             raster::paint(window, bounds, vertical, data, frame, frames, fpp, anchor);
         }
         for (index, image) in images {
-            let x = origin as f64 + anchor + (((index * WIDTH - 1) as f64 * step) - frame) / fpp;
-            let length = px(((WIDTH + 2) as f64 / scale) as f32);
+            let x =
+                origin as f64 + anchor + (((index * WIDTH - 1) as f64 * paint_step) - frame) / fpp;
+            let length = px(((WIDTH + 2) as f64 * paint_step / fpp) as f32);
             let image_bounds = if vertical {
                 Bounds {
                     origin: point(bounds.origin.x, px(x as f32)),
@@ -198,7 +313,7 @@ pub(super) fn paint(
                     size: size(length, bounds.size.height),
                 }
             };
-            let _ = window.paint_image(image_bounds, px(0.).into(), image, 0, false);
+            let _ = window.paint_image(image_bounds, image_bounds, px(0.).into(), image, 0, false);
         }
     });
 }
@@ -242,5 +357,83 @@ mod tests {
                 &b.as_bytes(0).unwrap()[y * stride..y * stride + 8]
             );
         }
+    }
+
+    #[test]
+    fn tempo_glide_reuses_quantized_and_nearby_tiles_without_raster_fallback() {
+        let data = Arc::new(WaveCache::new(Arc::new(Waveform {
+            columns: 64,
+            duration_sec: 120.,
+            peak: vec![180; 64],
+            peak_pos: vec![],
+            peak_neg: vec![],
+            rms: vec![90; 64],
+            low: vec![200; 64],
+            low_mid: vec![80; 64],
+            mid: vec![120; 64],
+            high: vec![60; 64],
+            detail_pos: vec![],
+            detail_neg: vec![],
+            detail_rms: vec![],
+        })));
+        let frames = 48_000.0 * 120.0;
+        let fpp_base = 300.0;
+        let scale = 2.0;
+        let span = 800.0;
+        let anchor = 400.0;
+        let frame = 48_000.0 * 30.0;
+        let height = 96;
+
+        // Pre-seed exact bucket tiles at base tempo.
+        let base_step = bucket_step(step_bucket(fpp_base / scale));
+        let (first, last) = tile_range(frame, frames, fpp_base, anchor, span, base_step);
+        {
+            let mut store = data.tiles.0.lock().unwrap();
+            for index in first..=last + 1 {
+                let key = Key {
+                    index,
+                    step: base_step.to_bits(),
+                    frames: frames.to_bits(),
+                    height,
+                    vertical: false,
+                };
+                store.images.insert(key, (Arc::new(render(&data, key)), 1));
+            }
+        }
+
+        // Subtle ULP / micro-PLL jitter lands in the exact same bucket.
+        let fpp_micro = fpp_base * 1.0008;
+        let (paint_step, images, missing) = data.tiles.collect(
+            &data,
+            frame,
+            frames,
+            fpp_micro,
+            anchor,
+            span,
+            fpp_micro / scale,
+            height,
+            false,
+        );
+        assert!(!missing);
+        assert_eq!(paint_step, base_step);
+        assert!(!images.is_empty());
+
+        // Crossing into the next bucket during a tempo glide still serves
+        // nearby cached tiles instead of falling back to CPU raster::paint.
+        let fpp_glide = fpp_base * 1.02;
+        let (paint_step, images, missing) = data.tiles.collect(
+            &data,
+            frame,
+            frames,
+            fpp_glide,
+            anchor,
+            span,
+            fpp_glide / scale,
+            height,
+            false,
+        );
+        assert!(!missing);
+        assert_eq!(paint_step, base_step);
+        assert!(!images.is_empty());
     }
 }

@@ -39,6 +39,8 @@ pub(super) fn recording(clock: f32, gap_level: f32) -> TrackAnalysis {
                 hat_salience: 0.5,
                 vocal_presence: 0.,
                 vocal_confidence: None,
+                acoustic_live: 0.,
+                ambient_sustained: 0.,
                 energy_slope: 0.,
                 section: if gap { S::Break } else { S::Drop },
             }
@@ -295,6 +297,7 @@ fn separated_kit_release_survives_a_loud_synth_bed() {
                             drum_low_onset: 0.,
                             vocal_activity: 0.,
                             note_chroma: [0.; 12],
+                            ..Default::default()
                         }
                     })
                     .collect(),

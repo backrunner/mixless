@@ -1,6 +1,26 @@
 //! Factor audible part envelopes through the mixer's equal-power crossfader.
 //! Channel level is cleared after routing has reached the receiving deck.
 
+use mixless_protocol::Polyline;
+
+// B is still stopped during this release. Give A a raised-cosine amplitude
+// with zero slope at the endpoints. Each stage contributes one cosine:
+// the mixer takes the square root of the fader power, then applies channel dB.
+pub(crate) fn dry_release(end: f32, fade: f32) -> (Polyline, Polyline) {
+    let mut xf = vec![(0., -1.), (end - fade, -1.)];
+    let mut gain = vec![(0., 0.), (end - fade, 0.)];
+    for i in 1..32 {
+        let t = i as f32 / 32.;
+        let u = end - fade * (1. - t);
+        let level = (std::f32::consts::FRAC_PI_2 * t).cos();
+        xf.push((u, 1. - 2. * level * level));
+        gain.push((u, 20. * level.log10()));
+    }
+    xf.push((end, 1.));
+    gain.push((end, -96.));
+    (Polyline { nodes: xf }, Polyline { nodes: gain })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Routing {
     pub crossfader: f32,

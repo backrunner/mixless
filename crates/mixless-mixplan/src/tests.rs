@@ -72,6 +72,8 @@ pub(crate) fn track(
                 hat_salience: 0.5,
                 vocal_presence: 0.1,
                 vocal_confidence: None,
+                acoustic_live: 0.,
+                ambient_sustained: 0.,
                 energy_slope: 0.,
                 section: label,
             })
@@ -109,6 +111,29 @@ fn plan(a: &TrackAnalysis, b: &TrackAnalysis) -> MixPlan {
 fn close(a: f32, b: f32) {
     assert!((a - b).abs() < 0.001, "{a} != {b}");
 }
+
+#[test]
+fn playback_limits_only_the_exported_score_after_ranking() {
+    let (a, b) = pair();
+    let mut ranked = plan(&a, &b);
+    for (raw, published) in [(-0.006, 0.), (0.45, 0.45), (1.01, 1.)] {
+        ranked.summary.as_mut().unwrap().score = raw;
+        let mut playback = Planner::for_playback(ranked.clone());
+        assert_eq!(playback.summary.as_ref().unwrap().score, published);
+        playback.summary.as_mut().unwrap().score = raw;
+        assert_eq!(
+            serde_json::to_value(&playback).unwrap(),
+            serde_json::to_value(&ranked).unwrap()
+        );
+    }
+    ranked.summary.as_mut().unwrap().score = f32::NAN;
+    assert!(Planner::for_playback(ranked)
+        .summary
+        .unwrap()
+        .score
+        .is_nan());
+}
+
 fn measured_phrases(t: &mut TrackAnalysis, bars: &[u32]) {
     t.phrase_boundaries = bars
         .iter()

@@ -66,9 +66,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn stopped_auto_shows_its_remembered_choice_without_waiting_for_playback(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn shuffle_only_applies_during_auto_and_the_idle_cycle_skips_it(cx: &mut gpui::TestAppContext) {
         let (_dir, core, tracks) = crate::automix::tests::fixture();
         let state = cx.new(|cx| {
             let mut state = UiState::new(core.clone(), cx);
@@ -81,15 +79,27 @@ mod tests {
             state
         });
         state.update(cx, |s, _| {
+            s.automix_active = true;
+            s.automix_tracks = tracks.clone();
             s.select_automix_order(Mode::Shuffle);
-            assert_eq!(s.order_button_mode(), Mode::Shuffle);
+            assert!(s.automix_shuffle.load(Ordering::Acquire));
+            s.stop_automix();
+            assert_eq!(s.order_button_mode(), Mode::Order);
             assert_eq!(s.order_status_text(), None);
-            core.mix_preparation.end_queue_session();
-            s.automix_queue = core.mix_preparation.queue_view();
-            assert_eq!(s.order_button_mode(), Mode::Shuffle);
+            assert!(!s.automix_shuffle.load(Ordering::Acquire));
+            assert!(Arc::ptr_eq(&s.tracks, &s.shown_tracks()));
+            s.toggle_automix();
+            assert_eq!(core.mix_preparation.queue_view().requested, Mode::Shuffle);
+            s.stop_automix();
+            s.select_automix_order(Mode::Shuffle);
+            assert_eq!(core.mix_preparation.queue_view().requested, Mode::Order);
             s.cycle_automix_order();
             assert_eq!(s.order_button_mode(), Mode::Best);
             assert_eq!(core.mix_preparation.queue_view().requested, Mode::Best);
+            s.cycle_automix_order();
+            assert_eq!(s.order_button_mode(), Mode::Order);
+            assert!(!s.automix_shuffle.load(Ordering::Acquire));
+            assert!(!s.automix_active);
         });
         core.shutting_down.store(true, Ordering::Release);
     }
@@ -97,6 +107,13 @@ mod tests {
 
 impl UiState {
     pub(crate) fn order_status_text(&self) -> Option<String> {
+        self.automix_order_status.clone()
+    }
+
+    fn poll_order_status(&self) -> Option<String> {
+        if !self.automix_active && !self.automix_order_selection.prefers_best() {
+            return None;
+        }
         let queue = &self.automix_queue;
         if queue.error.is_some() {
             return Some("Best unavailable".into());
@@ -108,6 +125,22 @@ impl UiState {
         };
         if let Some(progress) = self.core.mix_preparation.order_progress(&tracks) {
             return Some(format!("Best {:.0}%", progress * 100.));
+        }
+        if !self.automix_active
+            && tracks.len() >= 3
+            && crate::automix::arranged(&self.core, &tracks).is_none()
+        {
+            // An unfinished analysis invalidates the worker's snapshot. Unlike
+            // AUTO startup there is no playback worker to resume preparation.
+            if !self.core.mix_preparation.arranging() {
+                if crate::analysis::preparation_error(&self.core, &tracks).is_some() {
+                    return Some("Best unavailable".into());
+                }
+                if !crate::analysis::needs_work(&self.core, &tracks) {
+                    crate::automix::prepare_playlist(&self.core, tracks);
+                }
+            }
+            return Some("Calculating Best".into());
         }
         if self.automix_active && queue.pending {
             return Some(
@@ -129,10 +162,10 @@ impl UiState {
     pub(crate) fn order_button_mode(&self) -> Mode {
         if self.automix_active {
             self.automix_queue.effective
+        } else if self.automix_order_selection.prefers_best() {
+            Mode::Best
         } else {
-            self.automix_order_selection
-                .choice()
-                .unwrap_or(self.automix_queue.requested)
+            Mode::Order
         }
     }
     pub(crate) fn showing_mix_playlist(&self) -> bool {
@@ -147,17 +180,25 @@ impl UiState {
         }
     }
 
-    /// The rows the library shows. While AUTO plays this playlist in BEST
-    /// order the list follows that order; the playlist itself is untouched
-    /// and its own order returns as soon as AUTO stops.
+    /// Playback owns the running queue. With AUTO off, preview only a valid
+    /// Best result for the current source, without rewriting the playlist.
     pub fn shown_tracks(&self) -> Arc<Vec<Track>> {
-        if !self.automix_active || self.automix_playlist != self.playlist_sel {
+        let order: Vec<_> = if self.showing_mix_playlist() {
+            self.automix_queue
+                .rows
+                .iter()
+                .map(|entry| entry.track)
+                .collect()
+        } else if !self.automix_active && self.automix_order_selection.prefers_best() {
+            let ids: Vec<_> = self.tracks.iter().map(|track| track.id).collect();
+            let Some(order) = crate::automix::arranged(&self.core, &ids) else {
+                return self.tracks.clone();
+            };
+            order
+        } else {
             return self.tracks.clone();
-        }
-        let ids: Vec<_> = self.tracks.iter().map(|track| track.id).collect();
-        let queue = &self.automix_queue;
-        let order: Vec<_> = queue.rows.iter().map(|entry| entry.track).collect();
-        if order.is_empty() || order == ids {
+        };
+        if order.is_empty() || order.iter().copied().eq(self.tracks.iter().map(|t| t.id)) {
             return self.tracks.clone();
         }
         let mut cache = self.best_rows.borrow_mut();
@@ -183,6 +224,10 @@ impl UiState {
         self.select_automix_order_source(self.mix_playlist());
         if self.automix_active {
             self.automix_tracks = tracks.clone();
+        } else if self.automix_order_selection.prefers_best() && !self.core.mix_preparation.best() {
+            // Source changes and stopping AUTO clear the prepared playback mode.
+            crate::automix::set_order_mode(&self.core, Mode::Best, tracks);
+            return;
         }
         if self.automix_active && self.automix_order_selection.pending_cache && !tracks.is_empty() {
             self.automix_order_selection.pending_cache = false;
@@ -195,29 +240,33 @@ impl UiState {
         let Some(choice) = self.automix_order_selection.select(source) else {
             return;
         };
-        self.automix_shuffle
-            .store(matches!(choice, Some(Mode::Shuffle)), Ordering::Release);
+        let shuffle = self.automix_active && choice == Some(Mode::Shuffle);
+        self.automix_shuffle.store(shuffle, Ordering::Release);
         crate::automix::reset_order_for_playlist(
             &self.core,
             choice.map(|mode| matches!(mode, Mode::Best)),
         );
-        if matches!(choice, Some(Mode::Shuffle)) {
+        if shuffle {
             crate::automix::set_order_mode(&self.core, Mode::Shuffle, Vec::new());
         }
     }
 
-    /// ORDER, SHUFFLE and BEST in turn. BEST plays the playlist in the order
-    /// that mixes most smoothly, computed in the background.
+    /// Controller actions cycle through the same choices as the menu.
     pub fn cycle_automix_order(&mut self) {
         let current = if self.automix_active {
             self.core.mix_preparation.queue_view().requested
         } else {
             self.order_button_mode()
         };
-        self.select_automix_order(current.next());
+        let modes = Mode::available(self.automix_active);
+        let index = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+        self.select_automix_order(modes[(index + 1) % modes.len()]);
     }
 
     pub fn select_automix_order(&mut self, mode: crate::automix::OrderMode) {
+        if !Mode::available(self.automix_active).contains(&mode) {
+            return;
+        }
         let shuffle = mode == Mode::Shuffle;
         let best = mode == Mode::Best;
         self.automix_shuffle.store(shuffle, Ordering::Release);
@@ -267,11 +316,13 @@ impl UiState {
         self.automix_order_selection.pending_cache = false;
         // Prefer a cached Best order; a miss starts this session in playlist
         // order while Best warms independently. Explicit choices are retained.
-        if self.automix_shuffle.load(Ordering::Acquire) {
+        self.order_menu.open = false;
+        if self.automix_order_selection.choice() == Some(Mode::Shuffle) {
+            self.automix_shuffle.store(true, Ordering::Release);
             crate::automix::set_order_mode(&self.core, Mode::Shuffle, tracks.clone());
         } else if self.automix_order_selection.prefers_best() {
             crate::automix::prefer_cached_best(&self.core, tracks.clone());
-        } else if !self.automix_shuffle.load(Ordering::Acquire) {
+        } else {
             crate::automix::default_to_best(&self.core, tracks.clone());
         }
         crate::automix::prepare_playlist(&self.core, tracks.clone());
@@ -311,11 +362,26 @@ impl UiState {
         });
     }
 
+    pub fn restore_automix(&mut self) {
+        let current = self.core.engine.snapshot();
+        if current.automix_on && current.automix_modified {
+            self.dispatch(Command::RestoreAutomix);
+            self.snapshot = self.core.engine.snapshot();
+        }
+    }
+
     pub fn stop_automix(&mut self) {
         let core = self.core.clone();
         let _commit = core.automix_commit.lock().expect("automix commit");
         self.automix_epoch.fetch_add(1, Ordering::AcqRel);
+        self.dispatch(Command::StopAutomix);
+        drop(_commit);
+        self.end_automix_session();
+    }
+
+    pub(super) fn end_automix_session(&mut self) {
         self.automix_active = false;
+        self.automix_shuffle.store(false, Ordering::Release);
         self.automix_waiting = false;
         self.automix_loading = false;
         self.automix_preparation_progress = None;
@@ -323,11 +389,10 @@ impl UiState {
         self.automix_status.clear();
         self.automix_plan = None;
         self.automix_rx = None;
+        self.opening_filter = Default::default();
         self.order_menu.open = false;
         self.core.mix_preparation.end_queue_session();
         self.automix_queue = self.core.mix_preparation.queue_view();
-        self.dispatch(Command::StopAutomix);
-        drop(_commit);
         self.automix_playlist = None;
         self.automix_tracks.clear();
         self.prepare_mix_playlist(self.tracks.iter().map(|track| track.id).collect());
@@ -336,10 +401,10 @@ impl UiState {
     pub(super) fn poll_automix(&mut self) -> bool {
         let mut changed = false;
         self.automix_queue = self.core.mix_preparation.queue_view();
-        let order_status = self.order_status_text();
+        let order_status = self.poll_order_status();
         if self.automix_order_status != order_status {
             self.automix_order_status = order_status;
-            changed |= self.automix_active;
+            changed = true;
         }
         if let Some(rx) = self.automix_rx.take() {
             let mut finished = false;
@@ -357,6 +422,9 @@ impl UiState {
                 };
                 changed = true;
                 match message {
+                    crate::automix::AutomixMsg::OpeningFilter(filter) => {
+                        self.opening_filter = filter;
+                    }
                     crate::automix::AutomixMsg::Status(status) => {
                         self.automix_loading = false;
                         self.automix_preparation_progress = None;
@@ -403,22 +471,6 @@ impl UiState {
                 self.automix_rx = Some(rx);
             }
         }
-        // The channel reports worker lifecycle, not playback identity. Read
-        // the committed plan belonging to this exact engine snapshot.
-        let current = self
-            .snapshot
-            .automix_on
-            .then(|| self.core.engine.automix_plan(self.snapshot.automix_plan_id))
-            .flatten();
-        if self
-            .automix_plan
-            .as_ref()
-            .map(|(d, p)| (*d, Arc::as_ptr(p)))
-            != current.as_ref().map(|(d, p)| (*d, Arc::as_ptr(p)))
-        {
-            self.automix_plan = current;
-            changed = true;
-        }
         if self.automix_waiting {
             if let Some(error) =
                 crate::analysis::preparation_error(&self.core, &self.automix_tracks)
@@ -447,6 +499,27 @@ impl UiState {
             changed = true;
         }
         changed
+    }
+
+    pub(super) fn sync_automix_plan(&mut self) -> bool {
+        // The channel reports worker lifecycle, not playback identity. Read
+        // the committed plan belonging to this exact engine snapshot.
+        let current = self
+            .snapshot
+            .automix_on
+            .then(|| self.core.engine.automix_plan(self.snapshot.automix_plan_id))
+            .flatten();
+        if self
+            .automix_plan
+            .as_ref()
+            .map(|(d, p)| (*d, Arc::as_ptr(p)))
+            != current.as_ref().map(|(d, p)| (*d, Arc::as_ptr(p)))
+        {
+            self.automix_plan = current;
+            true
+        } else {
+            false
+        }
     }
 
     fn update_preparation_progress(&mut self) -> bool {

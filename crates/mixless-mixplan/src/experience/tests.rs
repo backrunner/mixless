@@ -308,3 +308,206 @@ fn terminal_quality_uses_the_heard_exit_and_includes_ordinary_dry_cuts() {
         "current quality must survive raw-score pruning"
     );
 }
+
+#[test]
+fn muted_intro_claws_back_unearned_intro_credit_invariantly_while_active_drum_intro_does_not() {
+    for bpm in [96., 128., 174.] {
+        for gain in [0.2, 1.0, 2.5] {
+            for offset in [0., 19.] {
+                let (mut b, mut p) = fixture(bpm, gain, offset);
+                let bar = 240. / bpm;
+                b.sections = [
+                    (0., 4., S::Intro),
+                    (4., 16., S::BuildUp),
+                    (16., 48., S::Drop),
+                    (48., 64., S::Outro),
+                ]
+                .map(|(a, z, label)| Section {
+                    start_sec: offset + a * bar,
+                    end_sec: offset + z * bar,
+                    label,
+                })
+                .to_vec();
+
+                // Counterexample: active drum StemSwap during Intro is audible from bar 0 -> zero Intro clawback.
+                let active_debt = arrival_debt(&p, &b);
+                assert_eq!(
+                    active_debt, 0.,
+                    "audible drum intro must not incur muted-intro debt ({bpm}, {gain}, {offset})"
+                );
+
+                // Positive case: completely muting Intro (0..5 bars, first audible in BuildUp) claws back Intro credit.
+                let muted_intro = Polyline {
+                    nodes: vec![(0., 0.), (5., 0.), (5.5, 1.), (16., 1.)],
+                };
+                p.stem_mix.as_mut().unwrap().incoming =
+                    std::array::from_fn(|_| muted_intro.clone());
+                let debt = arrival_debt(&p, &b);
+                let expected_min = 0.065 / 1.4;
+                assert!(
+                    debt > expected_min && debt < expected_min + 0.01,
+                    "unexpected muted-intro debt {debt} ({bpm}, {gain}, {offset})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_handoff_ignores_trailing_eof_silence_padding() {
+    let (mut a, mut p) = fixture(120., 1., 0.);
+    let b = a.clone();
+    // Mark bars 52..64 (104..128s) as trailing EOF Silence; audible track ends at 104s.
+    a.sections = vec![
+        Section {
+            start_sec: 0.,
+            end_sec: 104.,
+            label: S::Outro,
+        },
+        Section {
+            start_sec: 104.,
+            end_sec: 128.,
+            label: S::Silence,
+        },
+    ];
+    for bar in &mut a.bars[52..] {
+        bar.section = S::Silence;
+        bar.rms = 0.0;
+    }
+    p.summary.as_mut().unwrap().length_bars = 1;
+    p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+    p.t_in_a = 100.;
+    p.t_out_a = 102.;
+    p.outgoing_source.nodes = vec![(0., 100.), (1., 102.)];
+    p.incoming_source.nodes = vec![(0., 0.), (1., 2.)];
+    p.lanes.xfader.nodes = vec![(0., -1.), (1., 1.)];
+    assert!(
+        terminal_handoff(&p, &a, &b),
+        "102s is 98% of audible_end (104s), even though 102/128 = 79.7% of padded duration"
+    );
+
+    // Counterexample: an exit well before the audible tail (80s / 104s = 77%) is not a terminal handoff.
+    p.t_in_a = 78.;
+    p.t_out_a = 80.;
+    p.outgoing_source.nodes = vec![(0., 78.), (1., 80.)];
+    assert!(!terminal_handoff(&p, &a, &b));
+}
+
+#[test]
+fn an_established_sung_phrase_can_take_over_without_four_bars_of_layered_leads() {
+    let (a, mut p) = fixture(120., 1., 0.);
+    let mut b = a.clone();
+    p.requires_stems = true;
+    p.t_in_a = 96.;
+    p.t_out_a = 128.;
+    p.outgoing_source.nodes = vec![(0., 96.), (16., 128.)];
+    p.lanes.xfader.nodes = vec![(0., -1.), (10., -1.), (12., 1.), (16., 1.)];
+    p.stem_mix.as_mut().unwrap().outgoing = std::array::from_fn(|_| Polyline::constant(1.));
+    assert!(terminal_handoff(&p, &a, &b));
+    for f in &mut b.stems.as_mut().unwrap().frames {
+        if (24. ..29.).contains(&f.start_sec) {
+            f.vocal_activity = 1.;
+            f.band_db[0] = [-15.; 3];
+        }
+    }
+    assert!(
+        terminal_handoff(&p, &a, &b),
+        "a solo after a cut cannot earn overlap"
+    );
+    p.lanes.xfader.nodes = vec![(0., -1.), (10., -1.), (12., 0.85), (15., 0.85), (16., 1.)];
+    let release = Polyline {
+        nodes: vec![(0., 1.), (10., 1.), (12., 0.3), (16., 0.3)],
+    };
+    p.stem_mix.as_mut().unwrap().outgoing = std::array::from_fn(|_| release.clone());
+    assert!(!terminal_handoff(&p, &a, &b));
+    p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(0.);
+    assert!(terminal_handoff(&p, &a, &b));
+}
+
+#[test]
+fn closed_fader_edges_match_full_overlap_scan() {
+    let (a, mut p) = fixture(120., 1., 0.);
+    let (b, _) = fixture(120., 0.5, 0.);
+    p.stem_mix.as_mut().unwrap().outgoing = std::array::from_fn(|_| Polyline::constant(1.));
+    let reference = [&a, &b].map(|t| crate::level::reference_power(t).unwrap());
+    for (left, right) in [(0., 16.), (2.03, 13.94), (7.75, 8.25), (3., 15.)] {
+        p.lanes.xfader.nodes = vec![(0., -1.), (left, -1.), (right, 1.), (16., 1.)];
+        p.lanes.xfader.nodes.dedup();
+        let mut full = 0.;
+        for i in 0..128 {
+            let [x, y] = crate::level::deck_power(&p, &a, &b, (i as f32 + 0.5) / 8.);
+            let (x, y) = (x / reference[0], y / reference[1]);
+            if x.min(y) > 0.01 && x.min(y) > (x + y) * 0.01 {
+                full += 0.125;
+            }
+        }
+        assert!(full > 0.);
+        assert_eq!(overlap_with_reference(&p, &a, &b, reference), full);
+    }
+}
+
+#[test]
+fn repair_only_an_audible_fragment_not_a_withheld_singer_or_a_complete_line() {
+    for gain in [0.1, 1., 2.] {
+        let (mut b, mut p) = fixture(120., gain, 0.);
+        for frame in &mut b.stems.as_mut().unwrap().frames {
+            if frame.start_sec < 8. && !(6.5..7.).contains(&frame.start_sec) {
+                frame.vocal_activity = 0.9;
+                frame.band_db[0] = [-15. + 20. * gain.log10(); 3];
+            }
+        }
+        assert!(!vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(0.);
+        assert!(!vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline {
+            nodes: vec![(0., 0.), (3.25, 0.), (3.5, 1.)],
+        };
+        assert!(vocal_fragment(&p, &b));
+        p.stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(1.);
+        p.t_in_b = 7.;
+        p.incoming_source.nodes = vec![(0., 7.), (16., 39.)];
+        p.t_end_b = 39.;
+        assert!(vocal_fragment(&p, &b));
+        p.incoming_source.nodes.clear();
+        p.summary.as_mut().unwrap().length_bars = 0;
+        p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+        p.t_end_b = p.t_in_b + 0.25;
+        assert!(vocal_fragment(&p, &b));
+        for frame in &mut b.stems.as_mut().unwrap().frames {
+            if (5.5..7.).contains(&frame.start_sec) {
+                frame.vocal_activity = 0.;
+            }
+        }
+        assert!(!vocal_fragment(&p, &b));
+    }
+}
+
+#[test]
+fn skipped_peak_bound_requires_silence_beyond_the_opening_bar() {
+    use crate::composition::Fade;
+    for (bpm, gain, offset) in [(90., 0.1, 37.), (120., 1., 0.), (175., 3., 37.)] {
+        let (mut b, mut p) = fixture(bpm, gain, offset);
+        let floor = ArrivalFloor::new(&p, &b).unwrap();
+        let open = Fade { start: 0., end: 0. };
+        for start in [7.9, 8.5, 9., 9.5, 12.] {
+            let late = Fade {
+                start,
+                end: start + 0.25,
+            };
+            let line = Polyline {
+                nodes: vec![(0., 0.), (late.start, 0.), (late.end, 1.), (16., 1.)],
+            };
+            for part in [0, 2] {
+                p.stem_mix.as_mut().unwrap().incoming[part] = line.clone();
+            }
+            let debt = floor.minimum(&[late, open, late, open]);
+            assert!(debt <= arrival_debt(&p, &b));
+            assert_eq!(debt > 0., start > 9.);
+            assert_eq!(floor.minimum(&[late, open, open, open]), 0.);
+        }
+        b.stems.as_mut().unwrap().frames.truncate(11 * 32);
+        assert!(ArrivalFloor::new(&p, &b).is_none());
+        b.stems = None;
+        assert!(ArrivalFloor::new(&p, &b).is_none());
+    }
+}

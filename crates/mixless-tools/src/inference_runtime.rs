@@ -43,16 +43,59 @@ pub fn verify(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify the packaged `.app` runtime layout. Mach-O `.dylib` binaries are
+/// modified by `codesign` when signing a release bundle, so their integrity is
+/// enforced by `codesign --verify --deep --strict` while this checks presence
+/// and verifies the exact SHA-256 of non-Mach-O Metal kernel resources.
+pub fn verify_bundle(app: &Path) -> Result<()> {
+    let frameworks = app.join("Contents/Frameworks");
+    let resources = app.join("Contents/Resources/inference-runtime");
+    if frameworks.join(VERSION).exists() {
+        return Err(format!(
+            "Unexpected nested runtime version directory in {}",
+            frameworks.display()
+        )
+        .into());
+    }
+    if frameworks.join("mlx.metallib").exists() {
+        return Err(format!(
+            "Metal kernels must live in Resources, not {}",
+            frameworks.display()
+        )
+        .into());
+    }
+    for archive in ARCHIVES {
+        for &(name, hash) in archive.files {
+            if name.ends_with(".metallib") {
+                let target = resources.join(name);
+                if !valid(&target, hash)? {
+                    return Err(format!(
+                        "Missing or damaged Metal runtime resource: {}",
+                        target.display()
+                    )
+                    .into());
+                }
+            } else {
+                let target = frameworks.join(name);
+                let ok = fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() > 0);
+                if !ok {
+                    return Err(
+                        format!("Missing bundled inference library: {}", target.display()).into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn prepare(root: &Path) -> Result<()> {
     let dir = root.join(VERSION);
     fs::create_dir_all(&dir)?;
     if verify(&dir).is_ok() {
         return Ok(());
     }
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(600))
-        .build()?;
+    let user_agent = concat!("mixless-tools/", env!("CARGO_PKG_VERSION"));
     for archive in ARCHIVES {
         if archive
             .files
@@ -64,16 +107,46 @@ pub fn prepare(root: &Path) -> Result<()> {
         eprintln!("Preparing native inference runtime: {}", archive.prefix);
         let temp = tempfile::tempdir_in(root)?;
         let download = temp.path().join("archive.zip");
-        let mut response = client
-            .get(archive.url)
-            .send()?
-            .error_for_status()?
-            .take(80 * 1024 * 1024 + 1);
-        let mut file = fs::File::create(&download)?;
-        let size = std::io::copy(&mut response, &mut file)?;
-        file.flush()?;
-        if size > 80 * 1024 * 1024 || !valid(&download, archive.sha256)? {
-            return Err("Inference archive size/checksum mismatch".into());
+        let mut last_error: Option<String> = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(attempt as u64));
+            }
+            let res = (|| -> Result<()> {
+                let response = mixless_net::open_get(
+                    archive.url,
+                    &[("User-Agent", user_agent)],
+                    Duration::from_secs(20),
+                    Duration::from_secs(60),
+                )
+                .map_err(|e| format!("GET {}: {e}", archive.url))?;
+                if response.status() != 200 {
+                    return Err(
+                        format!("HTTP {} downloading {}", response.status(), archive.url).into(),
+                    );
+                }
+                let mut reader = response.into_reader().take(80 * 1024 * 1024 + 1);
+                let mut file = fs::File::create(&download)?;
+                let size = std::io::copy(&mut reader, &mut file)?;
+                file.flush()?;
+                file.sync_all()?;
+                if size > 80 * 1024 * 1024 || !valid(&download, archive.sha256)? {
+                    return Err("Inference archive size/checksum mismatch".into());
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(error.into());
         }
         let mut zip = zip::ZipArchive::new(fs::File::open(download)?)?;
         for &(name, hash) in archive.files {
@@ -153,5 +226,30 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn bundle_runtime_check_rejects_missing_dylibs_and_misplaced_metallib() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Mixless.app");
+        let frameworks = app.join("Contents/Frameworks");
+        let resources = app.join("Contents/Resources/inference-runtime");
+        fs::create_dir_all(&frameworks).unwrap();
+        fs::create_dir_all(&resources).unwrap();
+        assert!(verify_bundle(&app).is_err());
+        for archive in ARCHIVES {
+            for &(name, _) in archive.files {
+                if name.ends_with(".metallib") {
+                    fs::write(resources.join(name), b"wrong").unwrap();
+                } else {
+                    fs::write(frameworks.join(name), b"dylib").unwrap();
+                }
+            }
+        }
+        // Corrupt metallib is rejected by exact SHA-256.
+        assert!(verify_bundle(&app).is_err());
+        // Loose metallib inside Frameworks is rejected even before hashing.
+        fs::write(frameworks.join("mlx.metallib"), b"wrong").unwrap();
+        assert!(verify_bundle(&app).is_err());
     }
 }

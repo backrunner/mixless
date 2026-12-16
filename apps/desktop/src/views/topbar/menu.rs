@@ -80,11 +80,11 @@ mod tests {
         let shortcuts = Rc::new(Cell::new(0));
         let opened = preferences.clone();
         cx.update(|_, cx| {
-            cx.on_action(move |_: &menus::Preferences, _| opened.set(opened.get() + 1))
+            cx.on_action(move |_: &menus::Preferences, _| opened.set(opened.get() + 1));
         });
         let opened = shortcuts.clone();
         cx.update(|_, cx| {
-            cx.on_action(move |_: &menus::KeyboardShortcuts, _| opened.set(opened.get() + 1))
+            cx.on_action(move |_: &menus::KeyboardShortcuts, _| opened.set(opened.get() + 1));
         });
         open(cx);
         let settings = cx.debug_bounds("brand-menu-entry-0").unwrap().center();
@@ -124,7 +124,7 @@ impl UiState {
         self.brand_menu.open = true;
         self.brand_menu.highlighted = 0;
         self.brand_menu.scroll = gpui::ScrollHandle::new();
-        self.keyboard_focus.focus(window);
+        self.keyboard_focus.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
     }

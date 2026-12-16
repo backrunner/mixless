@@ -2,15 +2,23 @@
 use super::{power, Frame, Shape};
 use crate::score::Tonality;
 pub(super) mod envelopes;
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use envelopes::gains;
+use envelopes::Envelopes;
 
 #[derive(Debug)]
 pub(super) enum Rejection {
-    /// Voice, tonal overlap and foreground gates do not depend on drum fades.
-    Shared,
+    /// All the samples in this run failed the foreground test.
+    Foreground { first: f32, last: f32 },
+    /// The interval contains enough simultaneous tonal material to fail,
+    /// possibly on nonconsecutive samples. A vocal clash needs just one.
+    Tonal { first: f32, last: f32 },
     /// Routed power includes drums, so this rejection is shape-specific.
-    Level,
+    Level(f32),
+}
+
+impl Rejection {
+    pub(super) fn independent_of_drums(&self) -> bool {
+        matches!(self, Self::Foreground { .. } | Self::Tonal { .. })
+    }
 }
 
 struct PreparedFrame {
@@ -133,14 +141,7 @@ pub(super) struct PreparedShared {
 
 #[inline(always)]
 fn eval_fade_exact(fade: super::Fade, u: f32, invert: bool) -> f32 {
-    let v = if fade.end <= fade.start {
-        f32::from(u >= fade.end)
-    } else {
-        let x = ((u - fade.start) / (fade.end - fade.start)).clamp(0., 1.);
-        let inner = -15. + 6. * x;
-        let inner = 10. + x * inner;
-        ((x * x) * x) * inner
-    };
+    let v = fade.at(u);
     if invert {
         1. - v
     } else {
@@ -175,7 +176,7 @@ fn hp_denom(hp: f32) -> [f32; 3] {
 }
 
 impl Prepared {
-    /// Validate all drum-independent gates (`Rejection::Shared`) once across a
+    /// Validate all drum-independent gates once across a
     /// batch of drum variants and precompute their shared non-drum power terms.
     pub(super) fn prepare_shared(&self, shape: &Shape) -> Option<PreparedShared> {
         let tonality = self.tonality;
@@ -197,20 +198,7 @@ impl Prepared {
                 max_end = max_end.max(fade.start).max(fade.end);
             }
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-            use std::arch::aarch64::*;
-            let zero = vdupq_n_f32(0.);
-            let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-            let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-            let d0 = vsubq_f32(e0, s0);
-            let st0 = vcleq_f32(d0, zero);
-            let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-            let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-            let d1 = vsubq_f32(e1, s1);
-            let st1 = vcleq_f32(d1, zero);
-            (s0, e0, d0, st0, s1, e1, d1, st1)
-        };
+        let envelopes = Envelopes::new(shape);
         let mut frames = Vec::with_capacity(len);
         let mut prev_melody = [0f32; 2];
         let mut slope_terms = Vec::new();
@@ -239,38 +227,7 @@ impl Prepared {
                 previous = f.u;
                 ([0f32, 0., 0.], [1f32, 1., 1.])
             } else {
-                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                let g = unsafe {
-                    use std::arch::aarch64::*;
-                    let zero = vdupq_n_f32(0.);
-                    let one = vdupq_n_f32(1.);
-                    let pos = vdupq_n_f32(f.u);
-                    let eval = |start: float32x4_t,
-                                end: float32x4_t,
-                                diff: float32x4_t,
-                                step_mask: uint32x4_t,
-                                invert: bool|
-                     -> [f32; 4] {
-                        let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                        let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                        let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                        let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                        let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                        let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                        let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                        let value = vbslq_f32(step_mask, step, smooth);
-                        let value = if invert { vsubq_f32(one, value) } else { value };
-                        let mut out = [0f32; 4];
-                        vst1q_f32(out.as_mut_ptr(), value);
-                        out
-                    };
-                    [
-                        eval(start0, end0, diff0, step0, true),
-                        eval(start1, end1, diff1, step1, false),
-                    ]
-                };
-                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-                let g = gains(shape, f.u);
+                let g = envelopes.at(f.u);
                 if tonality != Tonality::Compatible {
                     let sounding = |d: usize, s: usize| data.sounding[d][s];
                     if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {
@@ -457,6 +414,11 @@ impl Prepared {
         let tonality = self.tonality;
         let len = self.data.len();
         let mut absent = 0.;
+        // The frame grid belongs to the window. Matching gains from the first
+        // contributing sample through the failure reproduces every increment,
+        // including the first sample's distance from the preceding grid point.
+        let mut absent_start = 0.;
+        let mut shared_start = 0.;
         let mut previous = 0.;
         // Tonal time both decks hold above -12 dB (unknown keys) or at all
         // (conflicting keys): one bar is a crossfade, not a sustained layer.
@@ -485,31 +447,17 @@ impl Prepared {
             .max(shape[0][1].end)
             .max(shape[1][1].start)
             .max(shape[1][1].end);
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (start0, end0, diff0, step0, start1, end1, diff1, step1) = unsafe {
-            use std::arch::aarch64::*;
-            let zero = vdupq_n_f32(0.);
-            let s0 = vld1q_f32(shape[0].map(|f| f.start).as_ptr());
-            let e0 = vld1q_f32(shape[0].map(|f| f.end).as_ptr());
-            let d0 = vsubq_f32(e0, s0);
-            let st0 = vcleq_f32(d0, zero);
-            let s1 = vld1q_f32(shape[1].map(|f| f.start).as_ptr());
-            let e1 = vld1q_f32(shape[1].map(|f| f.end).as_ptr());
-            let d1 = vsubq_f32(e1, s1);
-            let st1 = vcleq_f32(d1, zero);
-            (s0, e0, d0, st0, s1, e1, d1, st1)
-        };
-        // Pass 1: evaluate all drum-independent (`Shared`) gates first, caching
-        // gains for pass 2. Any `Shared` failure makes every drum variant
-        // infeasible, so returning `Err(Rejection::Shared)` immediately skips
-        // all `power`, `highpass`, and `log10f` work on rejected shapes.
-        let mut stack_gains = [[[0f32; 4]; 2]; 130];
+        let envelopes = Envelopes::new(shape);
+        // Evaluate the drum-independent gates first. A failure rejects all
+        // drum variants before the routed power pass.
+        // Avoid zeroing 4 KB of stack on every call when Pass 1 may reject early.
+        let mut stack_gains = [std::mem::MaybeUninit::<[[f32; 4]; 2]>::uninit(); 130];
         let mut heap_gains = if len > stack_gains.len() {
-            vec![[[0f32; 4]; 2]; len]
+            vec![std::mem::MaybeUninit::<[[f32; 4]; 2]>::uninit(); len]
         } else {
             Vec::new()
         };
-        let all_gains: &mut [[[f32; 4]; 2]] = if len <= stack_gains.len() {
+        let all_gains: &mut [std::mem::MaybeUninit<[[f32; 4]; 2]>] = if len <= stack_gains.len() {
             &mut stack_gains[..len]
         } else {
             &mut heap_gains
@@ -518,80 +466,64 @@ impl Prepared {
             let f = &data.frame;
             if f.u < min_start_shared {
                 if data.absent_pure[0] {
+                    if absent == 0. {
+                        absent_start = f.u;
+                    }
                     absent += f.u - previous;
                     if absent >= 1. {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Foreground {
+                            first: absent_start,
+                            last: f.u,
+                        });
                     }
                 } else {
                     absent = 0.;
                 }
                 previous = f.u;
                 if f.u >= min_start {
-                    all_gains[i] = [
+                    all_gains[i].write([
                         [1., eval_fade_exact(shape[0][1], f.u, true), 1., 1.],
                         [0., eval_fade_exact(shape[1][1], f.u, false), 0., 0.],
-                    ];
+                    ]);
                 } else {
-                    all_gains[i] = [[1.; 4], [0.; 4]];
+                    all_gains[i].write([[1.; 4], [0.; 4]]);
                 }
                 continue;
             }
             if f.u >= max_end_shared {
                 if data.absent_pure[1] {
+                    if absent == 0. {
+                        absent_start = f.u;
+                    }
                     absent += f.u - previous;
                     if absent >= 1. {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Foreground {
+                            first: absent_start,
+                            last: f.u,
+                        });
                     }
                 } else {
                     absent = 0.;
                 }
                 previous = f.u;
                 if f.u < max_end {
-                    all_gains[i] = [
+                    all_gains[i].write([
                         [0., eval_fade_exact(shape[0][1], f.u, true), 0., 0.],
                         [1., eval_fade_exact(shape[1][1], f.u, false), 1., 1.],
-                    ];
+                    ]);
                 } else {
-                    all_gains[i] = [[0.; 4], [1.; 4]];
+                    all_gains[i].write([[0.; 4], [1.; 4]]);
                 }
                 continue;
             }
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            let g = unsafe {
-                use std::arch::aarch64::*;
-                let zero = vdupq_n_f32(0.);
-                let one = vdupq_n_f32(1.);
-                let pos = vdupq_n_f32(f.u);
-                let eval = |start: float32x4_t,
-                            end: float32x4_t,
-                            diff: float32x4_t,
-                            step_mask: uint32x4_t,
-                            invert: bool|
-                 -> [f32; 4] {
-                    let x = vdivq_f32(vsubq_f32(pos, start), diff);
-                    let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                    let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                    let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                    let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                    let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                    let step = vbslq_f32(vcgeq_f32(pos, end), one, zero);
-                    let value = vbslq_f32(step_mask, step, smooth);
-                    let value = if invert { vsubq_f32(one, value) } else { value };
-                    let mut out = [0f32; 4];
-                    vst1q_f32(out.as_mut_ptr(), value);
-                    out
-                };
-                [
-                    eval(start0, end0, diff0, step0, true),
-                    eval(start1, end1, diff1, step1, false),
-                ]
-            };
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            let g = gains(shape, f.u);
+            let g = envelopes.at(f.u);
             if tonality != Tonality::Compatible {
                 let sounding = |d: usize, s: usize| data.sounding[d][s];
                 if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {
-                    return Err(Rejection::Shared);
+                    return Err(Rejection::Tonal {
+                        first: f.u,
+                        last: f.u,
+                    });
                 }
                 let tonal = |d: usize| {
                     let mut m = 0f32;
@@ -607,14 +539,23 @@ impl Prepared {
                     m
                 };
                 if tonal(0) > floor && tonal(1) > floor {
+                    if shared == 0. {
+                        shared_start = f.u;
+                    }
                     shared += f.u - previous;
                     if shared > 1. + 1e-4 {
-                        return Err(Rejection::Shared);
+                        return Err(Rejection::Tonal {
+                            first: shared_start,
+                            last: f.u,
+                        });
                     }
                 }
             }
             if data.voice_both && g[0][0] * g[1][0] > 0.01 {
-                return Err(Rejection::Shared);
+                return Err(Rejection::Tonal {
+                    first: f.u,
+                    last: f.u,
+                });
             }
             let progress = g[1][2];
             let bed = data.melody[0] * (g[0][2] * g[0][2]) + data.melody[1] * (g[1][2] * g[1][2]);
@@ -625,30 +566,39 @@ impl Prepared {
                 && voice < data.available * 0.125)
                 || (expected > data.full_sum_05 && bed + voice < expected * 0.25)
             {
+                if absent == 0. {
+                    absent_start = f.u;
+                }
                 absent += f.u - previous;
                 if absent >= 1. {
-                    return Err(Rejection::Shared);
+                    return Err(Rejection::Foreground {
+                        first: absent_start,
+                        last: f.u,
+                    });
                 }
             } else {
                 absent = 0.;
             }
             previous = f.u;
-            all_gains[i] = g;
+            all_gains[i].write(g);
         }
+        // SAFETY: Pass 1 wrote every element `0..len` before reaching Pass 2.
+        let all_gains: &[[[f32; 4]; 2]] =
+            unsafe { std::slice::from_raw_parts(all_gains.as_ptr().cast(), len) };
         // Pass 2: routed power, level gate, and masking cost.
         let mut cost = 0.;
         for (i, data) in self.data.iter().enumerate() {
             let f = &data.frame;
             if f.u < min_start {
                 if data.level_reject_pure[0] {
-                    return Err(Rejection::Level);
+                    return Err(Rejection::Level(f.u));
                 }
                 cost += data.cost_pure[0];
                 continue;
             }
             if f.u >= max_end {
                 if data.level_reject_pure[1] {
-                    return Err(Rejection::Level);
+                    return Err(Rejection::Level(f.u));
                 }
                 cost += data.cost_pure[1];
                 continue;
@@ -661,11 +611,11 @@ impl Prepared {
                 (((((p[0][0] + p[0][1]) + p[0][2]) + p[1][0]) + p[1][1]) + p[1][2]).max(1e-12);
             let ratio = heard / target;
             if ratio < 0.25 {
-                return Err(Rejection::Level);
+                return Err(Rejection::Level(f.u));
             }
             let delta = 10. * ratio.log10();
             if delta < -6. {
-                return Err(Rejection::Level);
+                return Err(Rejection::Level(f.u));
             }
             cost += delta.min(0.).powi(2) + 0.2 * delta.max(0.).powi(2);
             for b in [1, 2] {

@@ -87,8 +87,8 @@ pub(crate) fn voice_cut_safe(t: &TrackAnalysis, sec: f32) -> bool {
         return false;
     }
     if let Some(stems) = &t.stems {
-        if stems.note_crossing(sec, mixless_protocol::StemKind::Vocals)
-            && voice_active(t, sec) > 0.2
+        if voice_active(t, sec) > 0.2
+            && stems.note_crossing(sec, mixless_protocol::StemKind::Vocals)
         {
             return false;
         }
@@ -102,15 +102,17 @@ pub(crate) fn voice_cut_safe(t: &TrackAnalysis, sec: f32) -> bool {
             .sections
             .iter()
             .any(|s| (s.start_sec - sec).abs() < 0.04 || (s.end_sec - sec).abs() < 0.04);
-        let released = (voice_active(t, sec - 0.15) < 0.35 && voice_active(t, sec - 0.30) < 0.5)
-            || (stems.notes.iter().any(|n| {
-                n.stem == mixless_protocol::StemKind::Vocals
-                    && n.confidence >= 0.45
-                    && n.end_sec > sec - 0.30
-                    && n.end_sec < sec + 0.02
-            }) && voice_active(t, sec + 0.10) < 0.4);
+        let released = || {
+            (voice_active(t, sec - 0.15) < 0.35 && voice_active(t, sec - 0.30) < 0.5)
+                || (stems.notes.iter().any(|n| {
+                    n.stem == mixless_protocol::StemKind::Vocals
+                        && n.confidence >= 0.45
+                        && n.end_sec > sec - 0.30
+                        && n.end_sec < sec + 0.02
+                }) && voice_active(t, sec + 0.10) < 0.4)
+        };
         if structural
-            && released
+            && released()
             && stems.notes.iter().any(|n| {
                 n.stem == mixless_protocol::StemKind::Vocals
                     && (n.start_sec - sec).abs() < 0.035

@@ -40,25 +40,27 @@ impl std::io::Write for Fingerprint {
 pub(super) fn key(
     tracks: &[crate::analysis::PreparedTrack],
     options: &mixless_mixplan::PlannerOptions,
-) -> Result<String, serde_json::Error> {
+) -> Result<String, String> {
+    let evidence = tracks
+        .iter()
+        .map(crate::analysis::PreparedTrack::evidence_hash)
+        .collect::<Result<Vec<_>, _>>()?;
     fingerprint(
-        tracks.iter().map(|p| {
-            (
-                p.track.id,
-                p.track.content_hash.as_str(),
-                p.analysis.as_ref(),
-            )
-        }),
+        tracks
+            .iter()
+            .zip(evidence)
+            .map(|(p, digest)| (p.track.id, p.track.content_hash.as_str(), digest)),
         options,
         mixless_analyze::ANALYSIS_VERSION,
         mixless_mixplan::order::ORDER_VERSION,
     )
+    .map_err(|e| e.to_string())
 }
 
 pub(super) fn track_keys(
     tracks: &[crate::analysis::PreparedTrack],
     options: &mixless_mixplan::PlannerOptions,
-) -> Result<Vec<String>, serde_json::Error> {
+) -> Result<Vec<String>, String> {
     // Hash each payload once, then combine these fixed-size fingerprints for
     // every directional pair. Playlist insertion or reordering preserves them.
     tracks
@@ -68,7 +70,7 @@ pub(super) fn track_keys(
 }
 
 fn fingerprint<'a>(
-    tracks: impl Iterator<Item = (TrackId, &'a str, &'a mixless_protocol::TrackAnalysis)>,
+    tracks: impl Iterator<Item = (TrackId, &'a str, [u8; 32])>,
     options: &mixless_mixplan::PlannerOptions,
     analysis_version: u32,
     order_version: u32,
@@ -86,6 +88,8 @@ fn fingerprint<'a>(
         outgoing_entry_sec,
         stem_playback,
         live_moves,
+        recent_strategies: _,
+        set_arc,
     } = options;
     serde_json::to_writer(
         &mut sink,
@@ -102,6 +106,7 @@ fn fingerprint<'a>(
             outgoing_entry_sec,
             stem_playback,
             live_moves,
+            set_arc,
         ),
     )?;
     for track in tracks {
@@ -147,7 +152,18 @@ mod tests {
                     av,
                     ov,
                     source| {
-            fingerprint(ids.iter().map(|id| (TrackId(*id), source, a)), o, av, ov).unwrap()
+            let digest = crate::analysis::hash_analysis(a).unwrap();
+            assert_eq!(
+                digest.as_slice(),
+                Sha256::digest(serde_json::to_vec(a).unwrap()).as_slice()
+            );
+            fingerprint(
+                ids.iter().map(|id| (TrackId(*id), source, digest)),
+                o,
+                av,
+                ov,
+            )
+            .unwrap()
         };
         let original = hash(&[1, 2, 1], &analysis, &options, 1, 1, "audio");
         assert_eq!(

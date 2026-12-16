@@ -4,9 +4,9 @@
 use mixless_protocol::TrackAnalysis;
 
 mod arrangement;
-pub(crate) use arrangement::loss_cost;
+pub(crate) use arrangement::{arrival_loss_cost, loss_cost, loss_cost_bounded};
 
-fn reference(t: &TrackAnalysis) -> Option<f32> {
+pub(crate) fn reference(t: &TrackAnalysis) -> Option<f32> {
     crate::memo::energy_reference(t, |t| {
         let mut levels: Vec<_> = t
             .bars
@@ -47,6 +47,27 @@ pub(crate) fn handoff_supported(
     before < 0.55 || after >= before * 0.5
 }
 
+/// An incoming breakdown or sparse verse can sit below A's active foreground
+/// without being an empty fade-in pickup. Stem composition may still fit a
+/// continuous 4-part route (and price any arrival drop via `loss_cost`) when
+/// the takeover bar already carries an authored musical body (>= -12.4 dB
+/// relative to B's own active reference).
+pub(crate) fn authored_handoff_body(b: &TrackAnalysis, input: f32) -> bool {
+    if crate::continuity::silent(b, input, 0.5) {
+        return false;
+    }
+    let Some(rb) = reference(b) else {
+        return true;
+    };
+    let gb = crate::grid::Grid(b);
+    let span_b = gb.meter() * 60. / gb.bpm(gb.beat(input));
+    let Some(after) = crate::musical::average_rms(b, input, (input + span_b).min(b.duration_sec))
+    else {
+        return true;
+    };
+    after / rb >= 0.24
+}
+
 /// The existing ranking budget: reward matched levels, but never mistake
 /// two equally quiet windows for an established handoff.
 pub(crate) fn balance(levels: [Option<f32>; 2]) -> f32 {
@@ -83,6 +104,92 @@ pub(crate) fn entry_score(a: &TrackAnalysis, b: &TrackAnalysis, out: f32, input:
         - 0.03 * input / b.duration_sec
 }
 
+/// Ranking for an incoming start after the outgoing track has finished to its
+/// own ending: when A already decayed naturally, match that quiet release and
+/// favor an early authored phrase entrance rather than penalizing gentle intros
+/// into jarring mid-song jumps.
+pub(crate) fn terminal_entry_score(
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    out: f32,
+    input: f32,
+) -> f32 {
+    let ga = crate::grid::Grid(a);
+    let gb = crate::grid::Grid(b);
+    let before =
+        crate::musical::average_rms(a, ga.sec((ga.beat(out) - 2. * ga.meter()).max(0.)), out);
+    let out_weak = weakness(a, before);
+    if out_weak < 0.45 {
+        return entry_score(a, b, out, input);
+    }
+    let first_body = b
+        .sections
+        .iter()
+        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        .map_or(0., |s| s.start_sec);
+    let beat_b = (60. / gb.bpm(gb.beat(first_body)).max(30.)).max(0.2);
+    let anacrusis_beats =
+        if first_body > 0.1 && input >= first_body - 2.2 * beat_b && input < first_body {
+            (first_body - input) / beat_b
+        } else {
+            0.
+        };
+    let eval_in = if anacrusis_beats > 0. {
+        first_body
+    } else {
+        input
+    };
+    let after = crate::musical::average_rms(
+        b,
+        eval_in,
+        gb.sec(gb.beat(eval_in) + gb.meter()).min(b.duration_sec),
+    );
+    // Still reject an unestablished fade-in pickup (< 0.24 * rb, -12.4 dB),
+    // while avoiding penalizing an authored gentle intro/breakdown into a mid-song jump.
+    let fade_in_weakness = after
+        .zip(reference(b))
+        .filter(|(local, rb)| *local > 0. && *rb > 0.001)
+        .map_or(0., |(local, rb)| {
+            (20. * (0.24 * rb / local).log10() / 9.).clamp(0., 1.)
+        });
+    0.12 * crate::phrasing::boundary_quality(b, eval_in) + 0.08 * balance([before, after])
+        - 0.25 * out_weak.min(fade_in_weakness)
+        - 0.15 * eval_in / b.duration_sec.max(1.)
+        - 0.02 * anacrusis_beats
+}
+
+/// True when `out` sits on a measured retreat-to-climax drop resolution
+/// (at least +4.1 dB upward surge into >= 3 bars of near-reference full-kick
+/// energy), even when coarse section labeling tagged the final movement `Outro`.
+pub(crate) fn resolves_into_climax(a: &TrackAnalysis, out: f32) -> bool {
+    let Some(ra) = reference(a) else {
+        return false;
+    };
+    let ga = crate::grid::Grid(a);
+    let bar_sec = (ga.meter() * 60. / ga.bpm(ga.beat(out)).max(30.)).max(0.5);
+    let Some(before) = crate::musical::average_rms(a, (out - 2. * bar_sec).max(0.), out) else {
+        return false;
+    };
+    let after_bars: Vec<_> = a
+        .bars
+        .iter()
+        .filter(|b| {
+            b.start_sec >= out - 0.12
+                && b.start_sec < out + 4.2 * bar_sec
+                && b.end_sec <= a.duration_sec + 0.08
+                && b.rms.is_finite()
+        })
+        .take(4)
+        .collect();
+    if after_bars.len() < 3 {
+        return false;
+    }
+    let n = after_bars.len() as f32;
+    let after_rms = after_bars.iter().map(|b| b.rms).sum::<f32>() / n;
+    let after_kick = after_bars.iter().map(|b| b.kick_salience).sum::<f32>() / n;
+    after_rms >= ra * 0.85 && after_rms >= before * 1.60 && after_kick >= 0.75
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +219,129 @@ mod tests {
                     }
                     assert!(handoff_supported(&released, &b, a.bars[32].start_sec, 0.));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_handoff_body_accepts_atmospheric_breakdown_and_rejects_empty_pickup_invariantly() {
+        for gain_a in [0.15, 1., 3.] {
+            for gain_b in [0.15, 1., 3.] {
+                for tempo in [87.5, 135., 175.] {
+                    let a = crate::tests::track(1, tempo, "4A", L::Outro, 64, 0.9, 0.35 * gain_a);
+                    let mut b =
+                        crate::tests::track(2, tempo, "4A", L::Intro, 64, 0.9, 0.30 * gain_b);
+                    // Bars 0..4: empty -22 dB fade-in pickup (0.08 * rb) -> must be rejected.
+                    for bar in &mut b.bars[..4] {
+                        bar.rms *= 0.08;
+                    }
+                    // Bars 4..16: authored atmospheric breakdown (0.33 * rb, -9.6 dB) -> below
+                    // whole-track `handoff_supported`, yet strong enough for 4-stem composition.
+                    for bar in &mut b.bars[4..16] {
+                        bar.rms *= 0.33;
+                    }
+                    let out = a.bars[32].start_sec;
+                    let pickup_in = b.bars[0].start_sec;
+                    let breakdown_in = b.bars[4].start_sec;
+                    assert!(
+                        !handoff_supported(&a, &b, out, pickup_in),
+                        "empty pickup must fail whole-track handoff ({tempo}, {gain_b})"
+                    );
+                    assert!(
+                        !authored_handoff_body(&b, pickup_in),
+                        "empty -22 dB pickup must fail authored_handoff_body ({tempo}, {gain_b})"
+                    );
+                    assert!(
+                        !handoff_supported(&a, &b, out, breakdown_in),
+                        "0.33 * rb breakdown sits below whole-track 6 dB gate ({tempo}, {gain_b})"
+                    );
+                    assert!(
+                        authored_handoff_body(&b, breakdown_in),
+                        "0.33 * rb authored breakdown must remain eligible for stem composition ({tempo}, {gain_b})"
+                    );
+                }
+            }
+        }
+        // Counterexample: absolute silence at takeover is rejected even when track reference is tiny.
+        let mut silent_b = crate::tests::track(3, 150., "8A", L::Intro, 32, 0.8, 0.002);
+        for bar in &mut silent_b.bars[..4] {
+            bar.rms = 0.0005;
+        }
+        assert!(!authored_handoff_body(&silent_b, 0.));
+    }
+
+    #[test]
+    fn resolves_into_climax_detects_mislabeled_final_drop_and_ignores_releases_or_steady_bars() {
+        use mixless_protocol::Section;
+        for gain in [0.2, 1., 2.5] {
+            for tempo in [90., 150., 175.] {
+                let mut a = crate::tests::track(1, tempo, "8A", L::Drop, 36, 0.92, 0.30 * gain);
+                let b20 = a.bars[20].start_sec;
+                let b24 = a.bars[24].start_sec;
+                let dur = a.duration_sec;
+                a.sections = vec![
+                    Section {
+                        start_sec: 0.,
+                        end_sec: b20,
+                        label: L::Drop,
+                    },
+                    Section {
+                        start_sec: b20,
+                        end_sec: b24,
+                        label: L::Breakdown,
+                    },
+                    Section {
+                        start_sec: b24,
+                        end_sec: dur,
+                        label: L::Outro,
+                    },
+                ];
+                for bar in &mut a.bars[20..24] {
+                    bar.rms = 0.12 * gain;
+                    bar.kick_salience = 0.25;
+                }
+                for bar in &mut a.bars[24..34] {
+                    bar.rms = 0.31 * gain;
+                    bar.kick_salience = 0.92;
+                }
+                for bar in &mut a.bars[34..36] {
+                    bar.rms = 0.04 * gain;
+                    bar.kick_salience = 0.15;
+                }
+                assert!(
+                    resolves_into_climax(&a, b24),
+                    "pre-climax break resolving into full-kick final drop must trigger ({tempo}, {gain})"
+                );
+
+                // Counterexample 1: genuine Outro energy retreat.
+                let mut genuine_outro = a.clone();
+                for bar in &mut genuine_outro.bars[20..24] {
+                    bar.rms = 0.30 * gain;
+                }
+                for bar in &mut genuine_outro.bars[24..34] {
+                    bar.rms = 0.14 * gain;
+                }
+                assert!(!resolves_into_climax(&genuine_outro, b24));
+
+                // Counterexample 2: steady high-energy continuation without pre-drop retreat.
+                let mut steady = a.clone();
+                for bar in &mut steady.bars[20..24] {
+                    bar.rms = 0.27 * gain;
+                }
+                assert!(!resolves_into_climax(&steady, b24));
+
+                // Counterexample 3: drumless ambient swell or modest lift below peak reference.
+                let mut ambient = a.clone();
+                for bar in &mut ambient.bars[24..34] {
+                    bar.kick_salience = 0.35;
+                }
+                assert!(!resolves_into_climax(&ambient, b24));
+
+                let mut modest = a.clone();
+                for bar in &mut modest.bars[24..34] {
+                    bar.rms = 0.21 * gain;
+                }
+                assert!(!resolves_into_climax(&modest, b24));
             }
         }
     }

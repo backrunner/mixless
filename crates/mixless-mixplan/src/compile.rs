@@ -244,6 +244,7 @@ pub(crate) fn compile(
         requires_stems: false,
         send_fx: None,
         insert_a: None,
+        drum_build: None,
         incoming_varispeed: false,
     }
 }

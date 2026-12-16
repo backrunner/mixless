@@ -353,6 +353,8 @@ impl SessionState {
                 let (shape, data) = value.try_extract_tensor::<f32>()?;
                 let expected: &[i64] = if self.name.starts_with("separator") {
                     &[1, 4, 2, 1025, 801]
+                } else if *name == "StatefulPartitionedCall:0" {
+                    &[1, 172, 264]
                 } else {
                     &[1, 172, 88]
                 };

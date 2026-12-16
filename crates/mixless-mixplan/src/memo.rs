@@ -11,9 +11,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+mod blends;
+pub(crate) use blends::Blend;
 mod key;
 mod weight;
 use key::Key;
+pub use weight::plan as plan_buffer_bytes;
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -24,7 +27,9 @@ impl Limits {
     fn for_tracks(n: usize) -> Self {
         Self {
             entries: n.saturating_mul(n.saturating_add(64)).clamp(256, 8192),
-            bytes: n.saturating_mul(32).clamp(64, 512) * 1024 * 1024,
+            // Matrix cells only retain a cost. Most plan reuse now happens
+            // between adjacent forecasts or successive repair rounds.
+            bytes: n.saturating_mul(4).clamp(16, 64) * 1024 * 1024,
         }
     }
 }
@@ -42,6 +47,7 @@ struct Values {
 
 #[derive(Default)]
 struct TrackCache {
+    grooves: Mutex<HashMap<[u32; 2], Option<Groove>>>,
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,
     peaks: OnceLock<mixless_protocol::TrackPeaks>,
@@ -50,12 +56,16 @@ struct TrackCache {
     bar_floor: OnceLock<f32>,
     energy_ref: OnceLock<Option<f32>>,
     melody_edges: OnceLock<Vec<f32>>,
+    melody_cache: OnceLock<Arc<crate::melody::MelodyCache>>,
     grid: OnceLock<Arc<crate::smooth::GridCache>>,
     tonal_frames: OnceLock<Arc<mixless_protocol::TonalCache>>,
     kit_level: OnceLock<f32>,
+    fade_stats: OnceLock<(f32, Option<f32>)>,
+    tempo_masking: [OnceLock<Arc<crate::tempo_masking::TrackMasking>>; 8],
 }
 
 struct Shared {
+    blends: blends::Cache,
     tracks: HashMap<usize, Arc<TrackCache>>,
     values: Mutex<Values>,
     sources: crate::evidence::Sources,
@@ -92,6 +102,7 @@ impl<'a> Session<'a> {
                         .or_insert_with(|| Arc::new(TrackCache::default()));
                 }
                 Arc::new(Shared {
+                    blends: Default::default(),
                     tracks: map,
                     values: Mutex::new(Values::default()),
                     sources: crate::evidence::Sources::default(),
@@ -230,6 +241,31 @@ pub(crate) fn energy_reference(
     compute(t)
 }
 
+type Groove = ([f32; 12], f32);
+
+/// Phase bins depend only on this track and the exact source interval.
+/// A different partner or playback offset can reuse the measurement,
+/// but the compatibility of the two decks is still computed per pair.
+pub(crate) fn groove(
+    t: &TrackAnalysis,
+    range: (f32, f32),
+    compute: impl FnOnce(&TrackAnalysis, f32, f32) -> Option<Groove>,
+) -> Option<Groove> {
+    let Some(cache) = track_cache(t) else {
+        return compute(t, range.0, range.1);
+    };
+    let key = [range.0.to_bits(), range.1.to_bits()];
+    if let Some(value) = cache.grooves.lock().unwrap().get(&key) {
+        return *value;
+    }
+    let value = compute(t, range.0, range.1);
+    let mut entries = cache.grooves.lock().unwrap();
+    if entries.len() < 4096 {
+        entries.insert(key, value);
+    }
+    value
+}
+
 pub(crate) fn melody_edges(
     t: &TrackAnalysis,
     compute: impl FnOnce(&TrackAnalysis) -> Vec<f32>,
@@ -238,6 +274,16 @@ pub(crate) fn melody_edges(
         return cache.melody_edges.get_or_init(|| compute(t)).clone();
     }
     compute(t)
+}
+
+pub(crate) fn melody_cache(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::melody::MelodyCache,
+) -> Arc<crate::melody::MelodyCache> {
+    if let Some(cache) = track_cache(t) {
+        return Arc::clone(cache.melody_cache.get_or_init(|| Arc::new(compute(t))));
+    }
+    Arc::new(compute(t))
 }
 
 pub(crate) fn grid_cache(
@@ -260,6 +306,32 @@ pub(crate) fn kit_level(t: &TrackAnalysis, compute: impl FnOnce(&TrackAnalysis) 
         return *cache.kit_level.get_or_init(|| compute(t));
     }
     compute(t)
+}
+
+pub(crate) fn fade_stats(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> (f32, Option<f32>),
+) -> (f32, Option<f32>) {
+    if let Some(cache) = track_cache(t) {
+        return *cache.fade_stats.get_or_init(|| compute(t));
+    }
+    compute(t)
+}
+
+pub(crate) fn tempo_masking(
+    t: &TrackAnalysis,
+    varispeed: bool,
+    decelerating: bool,
+    allow_elevated: bool,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::tempo_masking::TrackMasking,
+) -> Arc<crate::tempo_masking::TrackMasking> {
+    if let Some(cache) = track_cache(t) {
+        let slot = ((varispeed as usize) << 2)
+            | ((decelerating as usize) << 1)
+            | (allow_elevated as usize);
+        return Arc::clone(cache.tempo_masking[slot].get_or_init(|| Arc::new(compute(t))));
+    }
+    Arc::new(compute(t))
 }
 
 pub(crate) fn plans(

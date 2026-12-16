@@ -2,8 +2,8 @@
 //! often descend through the same shapes; neither failures nor successes need
 //! to be scored again. The iteration order and strict tie rules stay unchanged.
 //! Drum variants may share a failed vocal/tonal/foreground gate; level failures
-//! and successful scores always retain the complete shape key.
-use super::{Frame, Shape, Tonality};
+//! and successful scores always retain the complete shape key in the table.
+use super::{cost::Rejection, Frame, Shape, Tonality};
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
@@ -127,6 +127,81 @@ pub(super) struct Costs {
     values: [Mutex<Cache>; 32],
 }
 
+/// A failed gate only constrains the parts it heard over its own interval.
+/// The source frames and sample times are immutable for the whole job.
+struct Conflict {
+    shape: Shape,
+    first: f32,
+    last: f32,
+}
+
+impl Conflict {
+    #[inline]
+    fn repeats(&self, shape: &Shape, parts: &[usize]) -> bool {
+        for &part in parts {
+            for deck in 0..2 {
+                let a = self.shape[deck][part];
+                let b = shape[deck][part];
+                // A held vocal is represented by (+inf, +inf). Its width
+                // is undefined in the vector path. Leave such schedules to
+                // the original scorer even when the other fade starts later.
+                if !a.start.is_finite()
+                    || !a.end.is_finite()
+                    || !b.start.is_finite()
+                    || !b.end.is_finite()
+                {
+                    return false;
+                }
+                // Equal fades, two unopened fades or two completed fades
+                // have identical gains throughout. A step fires at its end,
+                // including when start == end == last.
+                if a.start == b.start && a.end == b.end
+                    || a.start.min(a.end) > self.last && b.start.min(b.end) > self.last
+                    || a.end <= self.first && b.end <= self.first
+                {
+                    continue;
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Keep one local example per gate. Missing a match just costs a full score.
+#[derive(Default)]
+pub(super) struct Failures {
+    foreground: Option<Conflict>,
+    tonal: Option<Conflict>,
+    level: Option<Conflict>,
+    pub(super) shared: FxHashSet<[u32; 12]>,
+}
+impl Failures {
+    #[inline]
+    pub(super) fn rejects(&self, shape: &Shape) -> bool {
+        self.foreground
+            .as_ref()
+            .is_some_and(|c| c.repeats(shape, &[2, 0]))
+            || self
+                .tonal
+                .as_ref()
+                .is_some_and(|c| c.repeats(shape, &[2, 0, 3]))
+            || self
+                .level
+                .as_ref()
+                .is_some_and(|c| c.repeats(shape, &[1, 2, 0, 3]))
+    }
+
+    fn record(&mut self, shape: Shape, reason: &Rejection) {
+        let (slot, first, last) = match *reason {
+            Rejection::Foreground { first, last } => (&mut self.foreground, first, last),
+            Rejection::Tonal { first, last } => (&mut self.tonal, first, last),
+            Rejection::Level(at) => (&mut self.level, at, at),
+        };
+        *slot = Some(Conflict { shape, first, last });
+    }
+}
+
 impl Costs {
     pub(super) fn new(frames: &[Frame], tonality: Tonality) -> Self {
         let prepared = super::cost::Prepared::new(frames, tonality);
@@ -143,31 +218,30 @@ impl Costs {
 
     /// Check a worker-local set of proven shared rejections before touching
     /// any shard lock; newly observed shared rejections are recorded locally.
-    pub(super) fn get_with_local(
-        &self,
-        shape: &Shape,
-        local_rejected: &mut FxHashSet<[u32; 12]>,
-    ) -> Option<f32> {
+    pub(super) fn get_with_local(&self, shape: &Shape, failures: &mut Failures) -> Option<f32> {
         let k = key(shape);
         let shared = shared_key(&k);
-        if local_rejected.contains(&shared) {
+        if failures.shared.contains(&shared) {
             return None;
         }
         let index = shard_index(&shared);
         let mut cache = self.values[index].lock().unwrap();
         if cache.rejected.contains(&shared) {
             drop(cache);
-            if local_rejected.len() >= 1024 {
-                local_rejected.clear();
+            if failures.shared.len() >= 1024 {
+                failures.shared.clear();
             }
-            local_rejected.insert(shared);
+            failures.shared.insert(shared);
             return None;
         }
         if let Some(&value) = cache.values.get(&k) {
             return value;
         }
         let value = self.prepared.score(shape);
-        let shared_rejection = matches!(value, Err(super::cost::Rejection::Shared));
+        if let Err(reason) = &value {
+            failures.record(*shape, reason);
+        }
+        let shared_rejection = value.as_ref().is_err_and(Rejection::independent_of_drums);
         let value = value.ok();
         if shared_rejection {
             if cache.rejected.len() >= 128 {
@@ -175,10 +249,10 @@ impl Costs {
             }
             cache.rejected.insert(shared);
             drop(cache);
-            if local_rejected.len() >= 1024 {
-                local_rejected.clear();
+            if failures.shared.len() >= 1024 {
+                failures.shared.clear();
             }
-            local_rejected.insert(shared);
+            failures.shared.insert(shared);
         } else {
             if cache.values.len() >= 128 {
                 cache.values.clear();
@@ -236,7 +310,7 @@ impl Costs {
                     continue;
                 }
                 let value = self.prepared.score(&shapes[i]);
-                if matches!(value, Err(super::cost::Rejection::Shared)) {
+                if value.as_ref().is_err_and(Rejection::independent_of_drums) {
                     if cache.rejected.len() >= 128 {
                         cache.rejected.clear();
                     }
@@ -307,7 +381,7 @@ impl Costs {
             return value;
         }
         let value = self.prepared.score(shape);
-        let shared_rejection = matches!(value, Err(super::cost::Rejection::Shared));
+        let shared_rejection = value.as_ref().is_err_and(Rejection::independent_of_drums);
         let value = value.ok();
         if shared_rejection {
             if cache.rejected.len() >= 128 {
@@ -386,7 +460,7 @@ mod tests {
         };
         assert!(matches!(
             prepared.score(&bad),
-            Err(super::super::cost::Rejection::Level)
+            Err(super::super::cost::Rejection::Level(_))
         ));
         assert!(prepared.score(&good).is_ok());
         assert_eq!(costs.get(&bad), None);
@@ -432,5 +506,65 @@ mod tests {
         // Restoring only the voice fade makes the arrangement valid, even
         // though the previous rejected drum variants remain cached.
         assert!(costs.get(&good).is_some());
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+    use crate::composition::Fade;
+
+    #[test]
+    fn conflicts_only_apply_to_the_parts_and_samples_that_failed() {
+        let late = Fade { start: 6., end: 7. };
+        let mut shape = [[late; 4]; 2];
+        shape[0][0] = Fade { start: 0., end: 2. };
+        let mut failures = Failures::default();
+        failures.record(
+            shape,
+            &Rejection::Foreground {
+                first: 2.,
+                last: 4.,
+            },
+        );
+        let mut held = shape;
+        held[1][0] = Fade {
+            start: f32::INFINITY,
+            end: f32::INFINITY,
+        };
+        assert!(!failures.rejects(&held));
+        let mut held_failure = Failures::default();
+        held_failure.record(held, &Rejection::Level(1.));
+        assert!(!held_failure.rejects(&shape));
+        let mut other = shape;
+        other[0][0] = Fade { start: 1., end: 1. };
+        other[0][3] = Fade { start: 3., end: 4. };
+        other[1][1] = Fade { start: 2., end: 3. };
+        other[1][2] = Fade {
+            start: 4.01,
+            end: 5.,
+        };
+        assert!(failures.rejects(&other));
+        other[1][2] = Fade { start: 4., end: 4. };
+        assert!(!failures.rejects(&other));
+        other[1][2] = Fade { start: 7., end: 3. };
+        assert!(!failures.rejects(&other));
+        other[1][2] = late;
+        let mut failures = Failures::default();
+        failures.record(
+            shape,
+            &Rejection::Tonal {
+                first: 2.,
+                last: 4.,
+            },
+        );
+        assert!(!failures.rejects(&other));
+        other[0][3] = late;
+        assert!(failures.rejects(&other));
+        let mut failures = Failures::default();
+        failures.record(shape, &Rejection::Level(3.));
+        assert!(!failures.rejects(&other));
+        other[1][1] = late;
+        assert!(failures.rejects(&other));
     }
 }

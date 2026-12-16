@@ -13,21 +13,149 @@ mod index;
 pub(crate) struct TrackPower {
     index: index::Index,
     frames: Vec<Power>,
+    bass_frames: Vec<Option<[f32; 3]>>,
+    parts: Vec<[[f32; 3]; 4]>,
     reference: OnceLock<Option<f32>>,
+    vocal: OnceLock<crate::vocals::VocalIndex>,
+}
+
+fn split_parts(f: &Power, bass: &Option<[f32; 3]>) -> [[f32; 3]; 4] {
+    if let Some(bp) = bass {
+        [
+            f[0],
+            f[1],
+            [
+                (f[2][0] - bp[0]).max(0.),
+                (f[2][1] - bp[1]).max(0.),
+                (f[2][2] - bp[2]).max(0.),
+            ],
+            *bp,
+        ]
+    } else {
+        [f[0], f[1], [0., f[2][1], f[2][2]], [f[2][0], 0., 0.]]
+    }
+}
+
+/// Keep the track lookup outside the loop over a whole source window.
+pub(crate) fn with_part_frames<T>(
+    t: &TrackAnalysis,
+    f: impl FnOnce(PartFrames<'_>) -> Option<T>,
+) -> Option<T> {
+    let frames = &t.stems.as_ref()?.frames;
+    with_track(t, |power| f(PartFrames { frames, power }))
+}
+
+pub(crate) struct PartFrames<'a> {
+    frames: &'a [StemFrame],
+    power: Option<&'a TrackPower>,
+}
+
+impl PartFrames<'_> {
+    #[inline]
+    pub(crate) fn at(&self, sec: f32) -> Option<(f32, [[f32; 3]; 4])> {
+        let i = self.power.map_or_else(
+            || self.frames.partition_point(|f| f.end_sec <= sec),
+            |v| v.index.at(sec),
+        );
+        let frame = self.frames.get(i).filter(|f| f.start_sec <= sec)?;
+        let parts = self.power.map_or_else(
+            || split_parts(&measure(frame), &measure_bass(frame)),
+            |v| v.parts[i],
+        );
+        Some((frame.vocal_activity, parts))
+    }
 }
 
 impl TrackPower {
     pub(crate) fn new(t: &TrackAnalysis) -> Arc<Self> {
+        let frames: Vec<Power> = t
+            .stems
+            .iter()
+            .flat_map(|s| &s.frames)
+            .map(measure)
+            .collect();
+        let bass_frames: Vec<Option<[f32; 3]>> = t
+            .stems
+            .iter()
+            .flat_map(|s| &s.frames)
+            .map(measure_bass)
+            .collect();
+        let parts: Vec<[[f32; 3]; 4]> = frames
+            .iter()
+            .zip(&bass_frames)
+            .map(|(f, bass)| split_parts(f, bass))
+            .collect();
         Arc::new(Self {
             index: index::Index::new(t.stems.as_ref().map_or(&[], |s| &s.frames)),
-            frames: t
-                .stems
-                .iter()
-                .flat_map(|s| &s.frames)
-                .map(measure)
-                .collect(),
+            frames,
+            bass_frames,
+            parts,
             reference: OnceLock::new(),
+            vocal: OnceLock::new(),
         })
+    }
+
+    #[inline]
+    pub(super) fn bands_from_indices_raw(
+        &self,
+        indices: &[u32; 4],
+        count: u8,
+        g: [f32; 4],
+    ) -> [f32; 3] {
+        let mut power = [0f32; 3];
+        let g0 = g[0];
+        let g1 = g[1];
+        let g2 = g[2];
+        let g3 = g[3];
+        for &idx in &indices[..count as usize] {
+            let p = &self.parts[idx as usize];
+            if g0 != 0. {
+                power[0] += p[0][0] * g0 * g0;
+                power[1] += p[0][1] * g0 * g0;
+                power[2] += p[0][2] * g0 * g0;
+            }
+            if g1 != 0. {
+                power[0] += p[1][0] * g1 * g1;
+                power[1] += p[1][1] * g1 * g1;
+                power[2] += p[1][2] * g1 * g1;
+            }
+            if g2 != 0. {
+                power[0] += p[2][0] * g2 * g2;
+                power[1] += p[2][1] * g2 * g2;
+                power[2] += p[2][2] * g2 * g2;
+            }
+            if g3 != 0. {
+                power[0] += p[3][0] * g3 * g3;
+                power[1] += p[3][1] * g3 * g3;
+                power[2] += p[3][2] * g3 * g3;
+            }
+        }
+        let inv = count as f32;
+        [power[0] / inv, power[1] / inv, power[2] / inv]
+    }
+
+    /// Exact unmixed (`stems = None`) accumulation order matching `level::bands`.
+    #[inline]
+    pub(super) fn bands_unmixed_exact(&self, indices: &[u32; 4], count: u8) -> [f32; 3] {
+        let mut power = [0f32; 3];
+        for &idx in &indices[..count as usize] {
+            let i = idx as usize;
+            let p = &self.parts[i];
+            if self.bass_frames[i].is_some() {
+                for band in 0..3 {
+                    power[band] += p[0][band] + p[1][band] + p[2][band] + p[3][band];
+                }
+            } else {
+                let f = &self.frames[i];
+                for stem in f {
+                    for band in 0..3 {
+                        power[band] += stem[band];
+                    }
+                }
+            }
+        }
+        let inv = count as f32;
+        [power[0] / inv, power[1] / inv, power[2] / inv]
     }
 }
 type Values = [(usize, Arc<TrackPower>); 2];
@@ -38,6 +166,11 @@ pub(crate) struct Scope<'a>(Option<Values>, PhantomData<(&'a TrackAnalysis, Rc<(
 
 fn measure(f: &StemFrame) -> Power {
     f.band_db.map(|bands| bands.map(|db| 10f32.powf(db / 10.)))
+}
+
+pub(super) fn measure_bass(f: &StemFrame) -> Option<[f32; 3]> {
+    f.bass_band_db
+        .map(|bands| bands.map(|db| 10f32.powf(db / 10.)))
 }
 
 impl<'a> Evidence<'a> {
@@ -79,6 +212,16 @@ pub(crate) fn frame(t: &TrackAnalysis, sec: f32) -> Option<(&StemFrame, Power)> 
     with_track(t, |values| sample(&stems.frames, sec, values))
 }
 
+/// Resolve frame, precomputed 3-stem linear power, and precomputed 4-stem bass
+/// power in a single index lookup (avoiding repeated `10f32.powf` calls).
+pub(crate) fn frame_with_bass(
+    t: &TrackAnalysis,
+    sec: f32,
+) -> Option<(&StemFrame, Power, Option<[f32; 3]>)> {
+    let stems = t.stems.as_ref()?;
+    with_track(t, |values| sample_with_bass(&stems.frames, sec, values))
+}
+
 /// Read precomputed linear powers for a slice of stem frames `[first..last]`
 /// without repeating `10f32.powf(db / 10.)`.
 pub(crate) fn with_frame_powers<T>(
@@ -89,6 +232,31 @@ pub(crate) fn with_frame_powers<T>(
 ) -> Option<T> {
     with_track(t, |values| {
         values.and_then(|v| v.frames.get(first..last)).map(f)
+    })
+}
+
+pub(crate) fn frame_index(t: &TrackAnalysis, sec: f32) -> Option<usize> {
+    with_track(t, |values| values.map(|v| v.index.at(sec)))
+}
+
+pub(crate) fn with_vocal_index<T>(
+    t: &TrackAnalysis,
+    f: impl FnOnce(&crate::vocals::VocalIndex) -> Option<T>,
+) -> Option<T> {
+    with_track(t, |values| {
+        let v = values?;
+        let idx = v.vocal.get_or_init(|| crate::vocals::VocalIndex::new(t));
+        f(idx)
+    })
+}
+
+pub(super) fn track_power_arc(t: &TrackAnalysis) -> Option<Arc<TrackPower>> {
+    VALUES.with(|v| {
+        v.borrow().as_ref().and_then(|v| {
+            v.iter()
+                .find(|(key, _)| *key == t as *const _ as usize)
+                .map(|(_, values)| Arc::clone(values))
+        })
     })
 }
 
@@ -114,6 +282,22 @@ fn sample<'a>(
     );
     let f = frames.get(i).filter(|f| f.start_sec <= sec)?;
     Some((f, values.map_or_else(|| measure(f), |v| v.frames[i])))
+}
+
+fn sample_with_bass<'a>(
+    frames: &'a [StemFrame],
+    sec: f32,
+    values: Option<&TrackPower>,
+) -> Option<(&'a StemFrame, Power, Option<[f32; 3]>)> {
+    let i = values.map_or_else(
+        || frames.partition_point(|f| f.end_sec <= sec),
+        |v| v.index.at(sec),
+    );
+    let f = frames.get(i).filter(|f| f.start_sec <= sec)?;
+    match values {
+        Some(v) => Some((f, v.frames[i], v.bass_frames[i])),
+        None => Some((f, measure(f), measure_bass(f))),
+    }
 }
 
 /// Resolve up to four nearby frame indices inside the scoped `TrackPower`.
@@ -148,46 +332,29 @@ pub(super) fn bands_from_indices(
         return None;
     }
     with_track(t, |values| {
-        let frames = &values?.frames;
-        let g = stems.unwrap_or([1.; 4]);
-        let mut power = [0f32; 3];
-        for &idx in &indices[..count as usize] {
-            let f = &frames[idx as usize];
-            let g0 = g[0];
-            if g0 != 0. {
-                power[0] += f[0][0] * g0 * g0;
-                power[1] += f[0][1] * g0 * g0;
-                power[2] += f[0][2] * g0 * g0;
-            }
-            let g1 = g[1];
-            if g1 != 0. {
-                power[0] += f[1][0] * g1 * g1;
-                power[1] += f[1][1] * g1 * g1;
-                power[2] += f[1][2] * g1 * g1;
-            }
-            let g3 = g[3];
-            if g3 != 0. {
-                power[0] += f[2][0] * g3 * g3;
-            }
-            let g2 = g[2];
-            if g2 != 0. {
-                power[1] += f[2][1] * g2 * g2;
-                power[2] += f[2][2] * g2 * g2;
-            }
-        }
-        let inv = count as f32;
-        Some([power[0] / inv, power[1] / inv, power[2] / inv])
+        let v = values?;
+        Some(v.bands_from_indices_raw(indices, count, stems.unwrap_or([1.; 4])))
     })
 }
 
 /// Resolve the scoped evidence once for the original four source observations.
 /// Visit each valid frame in the original order, including repeated frames.
+#[cfg(test)]
 pub(super) fn nearby(t: &TrackAnalysis, sec: f32, mut visit: impl FnMut(Power)) {
+    nearby_with_bass(t, sec, |power, _| visit(power));
+}
+
+pub(super) fn nearby_with_bass(
+    t: &TrackAnalysis,
+    sec: f32,
+    mut visit: impl FnMut(Power, Option<[f32; 3]>),
+) {
     let Some(stems) = &t.stems else { return };
     with_track(t, |values| {
         for i in 0..4 {
-            if let Some((_, power)) = sample(&stems.frames, sec - 0.15 + 0.1 * i as f32, values) {
-                visit(power);
+            let s = sec - 0.15 + 0.1 * i as f32;
+            if let Some((_, power, bass)) = sample_with_bass(&stems.frames, s, values) {
+                visit(power, bass);
             }
         }
     });
@@ -366,5 +533,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn four_stem_bass_band_db_separates_mid_synth_bass_from_instruments_consistently() {
+        let mut a = track(1, 0.);
+        for f in &mut a.stems.as_mut().unwrap().frames {
+            // Combined instrument group carries 1.0 linear power (0 dB) in low and mid,
+            // of which 75% of the mid band is distorted synth bass growl (-1.25 dB).
+            f.band_db[2] = [0.0, 0.0, -12.0];
+            f.bass_band_db = Some([0.0, 10.0 * 0.75f32.log10(), -30.0]);
+        }
+        let evidence = Evidence::new(&a, &a);
+        let _scope = evidence.enter();
+        let (idx, count) = nearby_indices(&a, 2.0).unwrap();
+        let full = bands_from_indices(&a, &idx, count, Some([1., 1., 1., 1.])).unwrap();
+        let bass_muted = bands_from_indices(&a, &idx, count, Some([1., 1., 1., 0.])).unwrap();
+        assert!(
+            (full[1] - bass_muted[1] - 0.75).abs() < 1e-4,
+            "muting 4-stem bass must remove its mid-band harmonics from level prediction: full={full:?}, muted={bass_muted:?}"
+        );
+        let parts = super::super::unmixed_parts(&a, 2.0).unwrap();
+        assert!(
+            parts[3] > 1.7 && parts[2] < 0.35,
+            "4-stem unmixed_parts must assign mid bass energy to stem 3 instead of stem 2: {parts:?}"
+        );
     }
 }

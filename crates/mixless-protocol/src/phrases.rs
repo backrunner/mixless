@@ -4,6 +4,43 @@ use crate::{SectionLabel as S, TrackAnalysis};
 mod relative;
 pub use relative::{relative_recoveries, PeakEvidence, PeakScope, TrackPeaks};
 
+/// Primary cue locations and the end of non-silent bars, in source seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixCuePoints {
+    pub entry: f32,
+    pub exit: f32,
+    pub audible_end: f32,
+}
+
+/// Audible IN and the natural OUT after the main peak, in source seconds.
+/// Keep the visible cue suggestions and the planner on the same anchors.
+pub fn automatic_mix_points(t: &TrackAnalysis) -> Option<MixCuePoints> {
+    let mut audible = t
+        .bars
+        .iter()
+        .filter(|b| b.rms > 0.001 && b.section != S::Silence);
+    let first = audible.next()?;
+    let last = audible.next_back().unwrap_or(first);
+    let entry = first.start_sec;
+    // The natural exit follows the main drop, the moment the track builds
+    // towards, not a shorter preview drop before it.
+    let exit = main_peak(t, entry)
+        .filter(|&(start, end)| {
+            end - start >= 8. && end > entry + 16. && drop_suspension(t, end).is_none()
+        })
+        .or_else(|| {
+            peak_ranges(t).into_iter().find(|&(start, end)| {
+                end - start >= 8. && end > entry + 16. && drop_suspension(t, end).is_none()
+            })
+        })
+        .map_or(last.end_sec.min(t.duration_sec), |(_, end)| end);
+    Some(MixCuePoints {
+        entry,
+        exit,
+        audible_end: last.end_sec,
+    })
+}
+
 /// Merge adjacent peak variations before applying the minimum duration. A
 /// timbre or vocal change inside a drop does not finish its musical phrase.
 pub fn peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {
@@ -104,7 +141,39 @@ pub fn percussion_release(track: &TrackAnalysis, start: f32, end: f32) -> bool {
 /// alone cannot distinguish one from a usable short breakdown. Compare its
 /// source duration with both surrounding passages, independently of half/double
 /// tempo interpretation, then require level, bass and attack retreat + return.
+fn compute_drop_suspensions(track: &TrackAnalysis) -> Vec<(f32, f32)> {
+    peak_ranges(track)
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0].1, pair[1].0);
+            (end > start + 0.1
+                && (end - start) * 2. <= (pair[0].1 - pair[0].0).min(pair[1].1 - pair[1].0)
+                // A recovery with its own supported phrase is an independent
+                // passage, even between much longer peaks. Do not consume it just
+                // because the whole interval is quieter than those peaks.
+                && !track.phrase_boundaries.iter().any(|p| {
+                    p.confidence >= 0.5 && p.time_sec > start + 0.08 && p.time_sec < end - 0.08
+                })
+                && track
+                    .sections
+                    .iter()
+                    .filter(|s| s.start_sec < end && s.end_sec > start)
+                    .all(|s| {
+                        matches!(
+                            s.label,
+                            S::Break | S::Breakdown | S::BuildUp | S::Silence | S::Unknown
+                        )
+                    })
+                && measured_retreat(track, start, end))
+            .then_some((start, end))
+        })
+        .collect()
+}
+
 pub fn drop_suspension(track: &TrackAnalysis, sec: f32) -> Option<(f32, f32)> {
+    if let Some(cached) = relative::cached_drop_suspension(track, sec, compute_drop_suspensions) {
+        return cached;
+    }
     peak_ranges(track).windows(2).find_map(|pair| {
         let (start, end) = (pair[0].1, pair[1].0);
         (end > start + 0.1
@@ -245,7 +314,7 @@ fn compute_major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
         })
         .collect();
     let top = medians.iter().copied().fold(0., f32::max);
-    let bar = 240. / track.tempo.global_bpm.max(20.);
+    let bar = track.tempo.meter_num.max(1) as f32 * 60. / track.tempo.global_bpm.max(20.);
     let major: Vec<_> = peaks
         .iter()
         .zip(medians)

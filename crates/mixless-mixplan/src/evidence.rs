@@ -7,13 +7,11 @@ pub(crate) mod cache;
 #[derive(Clone, Default)]
 pub(crate) struct Sources {
     patterns: Arc<cache::Shared<Option<mixless_protocol::VocalPattern>>>,
-    continuations: Arc<cache::Shared<crate::vocals::Continuation>>,
 }
 impl Sources {
     fn new(a: &TrackAnalysis, b: &TrackAnalysis) -> Self {
         crate::memo::sources(a, b).unwrap_or_else(|| Self {
             patterns: crate::vocals::pattern::shared(a, b).unwrap_or_default(),
-            continuations: crate::vocals::shared(a, b).unwrap_or_default(),
         })
     }
 }
@@ -59,8 +57,6 @@ impl<'a> Prepared<'a> {
         let [a, b] = self.tracks;
         let _patterns =
             crate::vocals::pattern::Scope::with_cache(a, b, Arc::clone(&self.sources.patterns));
-        let _continuation =
-            crate::vocals::Scope::with_cache(a, b, Arc::clone(&self.sources.continuations));
         f()
     }
 }

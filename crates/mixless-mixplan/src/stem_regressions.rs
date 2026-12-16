@@ -14,6 +14,7 @@ pub(crate) fn with_stems(mut track: TrackAnalysis) -> TrackAnalysis {
             drum_low_onset: 0.,
             vocal_activity: 0.9,
             note_chroma: std::array::from_fn(|p| if p == 0 { 1. } else { 0. }),
+            ..Default::default()
         })
         .collect();
     track.stems = Some(StemAnalysis {
@@ -772,5 +773,282 @@ fn harmonic_stem_blends_swap_one_part_at_a_time_and_can_ride_the_vocal() {
                 "a dry carry is also valid"
             );
         }
+    }
+}
+
+#[test]
+fn tempo_matched_cross_key_stem_pair_prefers_multi_bar_blend_over_dry_cut() {
+    let mut a = with_stems(crate::tests::track(
+        1,
+        180.,
+        "6A",
+        SectionLabel::Outro,
+        64,
+        0.85,
+        0.25,
+    ));
+    let mut b = with_stems(crate::tests::track(
+        2,
+        180.,
+        "10B",
+        SectionLabel::Intro,
+        64,
+        0.85,
+        0.25,
+    ));
+    for t in [&mut a, &mut b] {
+        for f in &mut t.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 0.;
+            f.band_db[0] = [-80.; 3];
+            f.rms[0] = 0.;
+        }
+        for bar in &mut t.bars {
+            bar.vocal_presence = 0.1;
+            bar.vocal_confidence = Some(0.);
+        }
+    }
+    let planner = Planner::with_options(PlannerOptions {
+        harmonic_key_shift: true,
+        stem_playback: true,
+        ..Default::default()
+    });
+    let plan = planner.plan_pair(&a, &b, &[], &[], Default::default(), Default::default());
+    let summary = plan.summary.as_ref().expect("cross-key stem plan");
+    assert_ne!(
+        summary.strategy,
+        StrategyId::DryCut,
+        "tempo-matched stem pair must not collapse to a dry cut: {summary:?}"
+    );
+    assert!(
+        summary.length_bars >= 4,
+        "expected multi-bar stem blend, got {summary:?}"
+    );
+}
+
+#[test]
+fn composed_stem_blend_reaches_authored_breakdown_while_rejecting_empty_pickup_or_stemless_drop() {
+    for gain in [0.25f32, 1.0, 2.0] {
+        let mut a = with_stems(crate::tests::track(
+            1,
+            175.,
+            "4A",
+            SectionLabel::Outro,
+            64,
+            0.85,
+            0.36 * gain,
+        ));
+        let mut b = with_stems(crate::tests::track(
+            2,
+            175.,
+            "4A",
+            SectionLabel::Breakdown,
+            64,
+            0.85,
+            0.30 * gain,
+        ));
+        let bar_a = 240. / 175.;
+        let bar_b = 240. / 175.;
+        // Outgoing A finishes a 40-bar Drop peak and has only 12 bars of Outro (bars 40..52),
+        // bounding any post-peak blend to <= 12 bars so takeover on B must land inside bars 0..24.
+        a.duration_sec = 52. * bar_a;
+        a.stems.as_mut().unwrap().duration_sec = a.duration_sec;
+        a.stems
+            .as_mut()
+            .unwrap()
+            .frames
+            .retain(|f| f.start_sec < a.duration_sec);
+        a.bars.truncate(52);
+        a.tempo.downbeats.retain(|d| *d <= a.duration_sec + 0.05);
+        a.tempo.beats.retain(|bt| *bt <= a.duration_sec + 0.05);
+        a.sections = vec![
+            mixless_protocol::Section {
+                start_sec: 0.,
+                end_sec: 40. * bar_a,
+                label: SectionLabel::Drop,
+            },
+            mixless_protocol::Section {
+                start_sec: 40. * bar_a,
+                end_sec: 52. * bar_a,
+                label: SectionLabel::Outro,
+            },
+        ];
+        a.phrase_boundaries = vec![
+            mixless_protocol::PhraseBoundary {
+                time_sec: 0.,
+                confidence: 0.9,
+                novelty: 0.7,
+            },
+            mixless_protocol::PhraseBoundary {
+                time_sec: 40. * bar_a,
+                confidence: 0.9,
+                novelty: 0.8,
+            },
+            mixless_protocol::PhraseBoundary {
+                time_sec: 52. * bar_a,
+                confidence: 0.9,
+                novelty: 0.6,
+            },
+        ];
+        // Bars 0..20: authored atmospheric breakdown (0.33 * rb, -9.6 dB);
+        // Bars 20..28: 8-bar Drop (1.0 * rb -> 75th percentile of 28 bars is index 20 = 1.0 * rb,
+        // while < 8 bars remain from bar 20 to EOF so no >= 8-bar blend can start at bar 20).
+        b.duration_sec = 28. * bar_b;
+        b.stems.as_mut().unwrap().duration_sec = b.duration_sec;
+        b.stems
+            .as_mut()
+            .unwrap()
+            .frames
+            .retain(|f| f.start_sec < b.duration_sec);
+        b.bars.truncate(28);
+        b.tempo.downbeats.retain(|d| *d <= b.duration_sec + 0.05);
+        b.tempo.beats.retain(|bt| *bt <= b.duration_sec + 0.05);
+        b.sections = vec![
+            mixless_protocol::Section {
+                start_sec: 0.,
+                end_sec: 20. * bar_b,
+                label: SectionLabel::Breakdown,
+            },
+            mixless_protocol::Section {
+                start_sec: 20. * bar_b,
+                end_sec: 28. * bar_b,
+                label: SectionLabel::Drop,
+            },
+        ];
+        b.phrase_boundaries = vec![
+            mixless_protocol::PhraseBoundary {
+                time_sec: 0.,
+                confidence: 0.9,
+                novelty: 0.75,
+            },
+            mixless_protocol::PhraseBoundary {
+                time_sec: 8. * bar_b,
+                confidence: 0.8,
+                novelty: 0.4,
+            },
+            mixless_protocol::PhraseBoundary {
+                time_sec: 12. * bar_b,
+                confidence: 0.8,
+                novelty: 0.4,
+            },
+            mixless_protocol::PhraseBoundary {
+                time_sec: 20. * bar_b,
+                confidence: 0.9,
+                novelty: 0.8,
+            },
+        ];
+        let gain_db = 20. * gain.log10();
+        for t in [&mut a, &mut b] {
+            for f in &mut t.stems.as_mut().unwrap().frames {
+                f.vocal_activity = 0.;
+                f.rms[0] = 0.;
+                f.band_db[0] = [-80.; 3];
+                f.rms[1] *= gain;
+                f.rms[2] *= gain;
+                for part in 1..3 {
+                    for db in &mut f.band_db[part] {
+                        *db += gain_db;
+                    }
+                }
+            }
+            for bar in &mut t.bars {
+                bar.vocal_presence = 0.05;
+                bar.vocal_confidence = Some(0.);
+                if t.track_id == mixless_protocol::TrackId(2) {
+                    bar.section = if bar.start_sec < 20. * bar_b {
+                        SectionLabel::Breakdown
+                    } else {
+                        SectionLabel::Drop
+                    };
+                }
+            }
+        }
+        for bar in &mut b.bars[..20] {
+            bar.rms *= 0.33;
+            bar.low_db -= 9.6;
+            bar.mid_db -= 9.6;
+            bar.high_db -= 9.6;
+        }
+        for f in &mut b.stems.as_mut().unwrap().frames {
+            if f.end_sec <= 20. * bar_b + 0.05 {
+                f.rms[1] *= 0.33;
+                f.rms[2] *= 0.33;
+                for part in 1..3 {
+                    for db in &mut f.band_db[part] {
+                        *db -= 9.6;
+                    }
+                }
+            }
+        }
+        let planner = Planner::with_options(PlannerOptions {
+            strategy: Some(StrategyId::EnergyHold),
+            harmonic_key_shift: true,
+            stem_playback: true,
+            ..Default::default()
+        });
+        let with_stems_plan =
+            planner.plan_pair(&a, &b, &[], &[], Default::default(), Default::default());
+        let summary = with_stems_plan.summary.as_ref().unwrap_or_else(|| {
+            panic!(
+                "4-stem composition should take over inside the 20-bar authored breakdown (gain={gain}): {:?}",
+                with_stems_plan.failure_reason
+            )
+        });
+        assert_eq!(
+            with_stems_plan.transition_mode,
+            Some(mixless_protocol::TransitionMode::BeatBlend)
+        );
+        assert!(
+            with_stems_plan.t_end_b < 20. * bar_b - 0.1 && summary.length_bars >= 8,
+            "expected >=8-bar takeover inside authored breakdown: {:?}",
+            (with_stems_plan.t_in_b, with_stems_plan.t_end_b, summary)
+        );
+
+        // Counterexample 1: without stems on B, whole-track `handoff_supported` rejects taking over inside 0.33*rb.
+        let mut stemless_bd = b.clone();
+        stemless_bd.stems = None;
+        let stemless_plan = planner.plan_pair(
+            &a,
+            &stemless_bd,
+            &[],
+            &[],
+            Default::default(),
+            Default::default(),
+        );
+        assert!(
+            stemless_plan.failure_reason.is_some() || stemless_plan.t_end_b >= 20. * bar_b - 0.1,
+            "stemless pair must not take over inside a 0.33*rb breakdown before bar 20"
+        );
+
+        // Counterexample 2: empty -22 dB pickup (0.08 * rb) across bars 0..20 must NOT take over inside bars 0..20 even with stems.
+        let mut empty_pickup = b;
+        for bar in &mut empty_pickup.bars[..20] {
+            bar.rms *= 0.08 / 0.33;
+            bar.low_db -= 12.4;
+            bar.mid_db -= 12.4;
+            bar.high_db -= 12.4;
+        }
+        for f in &mut empty_pickup.stems.as_mut().unwrap().frames {
+            if f.end_sec <= 20. * bar_b + 0.05 {
+                f.rms[1] *= 0.08 / 0.33;
+                f.rms[2] *= 0.08 / 0.33;
+                for part in 1..3 {
+                    for db in &mut f.band_db[part] {
+                        *db -= 12.4;
+                    }
+                }
+            }
+        }
+        let pickup_plan = planner.plan_pair(
+            &a,
+            &empty_pickup,
+            &[],
+            &[],
+            Default::default(),
+            Default::default(),
+        );
+        assert!(
+            pickup_plan.failure_reason.is_some() || pickup_plan.t_end_b >= 20. * bar_b - 0.1,
+            "empty 0.08*rb pickup must not bypass energy handoff gate into bars 0..20"
+        );
     }
 }

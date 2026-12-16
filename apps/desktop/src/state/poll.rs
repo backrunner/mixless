@@ -93,7 +93,12 @@ impl UiState {
         for action in super::midi::coalesce(midi_commands) {
             self.apply_midi(action);
         }
-        let snapshot = self.core.engine.snapshot();
+        let mut snapshot = self.core.engine.snapshot();
+        if self.automix_active
+            && let Some(filter) = self.opening_filter.upgrade()
+        {
+            filter.annotate(&mut snapshot);
+        }
         if let Some(DragCtl::Knob {
             ctl: KnobCtl::Stem(deck, stem),
             ..
@@ -112,8 +117,10 @@ impl UiState {
         changed |= snapshot != self.snapshot;
         self.fx = std::array::from_fn(|index| snapshot.decks[index].fx);
         self.snapshot = snapshot;
+        changed |= self.sync_automix_plan();
         self.master_mixer.sample(self.snapshot.master_meters);
         self.presentation_frames = self.core.engine.presentation_frames(&self.snapshot);
+        self.refresh_deck_tracks();
 
         for index in 0..2 {
             if let Some(rx) = self.deck_load_rx[index].take() {

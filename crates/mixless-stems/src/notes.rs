@@ -49,20 +49,34 @@ impl Inference {
             let out = self.notes.run(
                 "serving_default_input_2:0",
                 Tensor::from_array(([1usize, SAMPLES, 1], audio))?,
-                &["StatefulPartitionedCall:1", "StatefulPartitionedCall:2"],
+                &[
+                    "StatefulPartitionedCall:0",
+                    "StatefulPartitionedCall:1",
+                    "StatefulPartitionedCall:2",
+                ],
                 active,
             )?;
-            let (shape, note) = out[0].try_extract_tensor::<f32>()?;
-            let (oshape, onset) = out[1].try_extract_tensor::<f32>()?;
+            let (cshape, contour) = out[0].try_extract_tensor::<f32>()?;
+            let (shape, note) = out[1].try_extract_tensor::<f32>()?;
+            let (oshape, onset) = out[2].try_extract_tensor::<f32>()?;
             if shape.len() != 3
                 || shape[0] != 1
                 || shape[2] != 88
                 || shape != oshape
+                || cshape.len() != 3
+                || cshape[0] != 1
+                || cshape[1] != shape[1]
+                || cshape[2] != 264
                 || shape[1] <= (2 * TRIM) as i64
             {
                 return Err(Error::Model("Unexpected note model output shape".into()));
             }
-            if note.iter().chain(onset).any(|v| !v.is_finite()) {
+            if contour
+                .iter()
+                .chain(note)
+                .chain(onset)
+                .any(|v| !v.is_finite())
+            {
                 return Err(Error::Model("Non-finite note evidence".into()));
             }
             for f in TRIM..shape[1] as usize - TRIM {
@@ -75,10 +89,31 @@ impl Inference {
                 }
                 times.push(sec);
                 frames.push(std::array::from_fn::<_, 88, _>(|p| {
-                    (
-                        note[f * 88 + p].clamp(0., 1.),
-                        onset[f * 88 + p].clamp(0., 1.),
-                    )
+                    let raw_note = note[f * 88 + p].clamp(0., 1.);
+                    let base = f * 264 + p * 3;
+                    let c_lo = if base > f * 264 {
+                        contour[base - 1]
+                    } else {
+                        0.
+                    };
+                    let c_hi = if p * 3 + 3 < 264 {
+                        contour[base + 3]
+                    } else {
+                        0.
+                    };
+                    let contour_peak = contour[base]
+                        .max(contour[base + 1])
+                        .max(contour[base + 2])
+                        .max(0.85 * c_lo.max(c_hi))
+                        .clamp(0., 1.);
+                    // Sustain vibrato, vocal slides, and guitar bends when the
+                    // 1/3-semitone contour confirms pitched continuity near `p`.
+                    let fused = if raw_note >= 0.16 && contour_peak >= 0.42 {
+                        raw_note.max((0.55 * raw_note + 0.45 * contour_peak).min(0.49))
+                    } else {
+                        raw_note
+                    };
+                    (fused, onset[f * 88 + p].clamp(0., 1.))
                 }));
             }
         }

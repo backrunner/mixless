@@ -1,9 +1,9 @@
 //! Mouse-aware preset text entry using the same shaped text for painting and hit testing.
 use super::*;
-use gpui::{Pixels, Point, WrappedLine};
-use std::{cell::RefCell, rc::Rc};
+use gpui::{Pixels, Point, WrappedLineLayout};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-type LineLayout = (Bounds<Pixels>, WrappedLine, usize, Pixels);
+type LineLayout = (Bounds<Pixels>, Arc<WrappedLineLayout>, usize, Pixels);
 
 fn index_at(lines: &[LineLayout], point: Point<Pixels>) -> usize {
     let line = lines.iter().min_by_key(|(bounds, _, _, _)| {

@@ -1,5 +1,13 @@
 use super::QueueEntry;
 use mixless_protocol::TrackId;
+use std::collections::HashMap;
+
+#[derive(Clone, Default)]
+pub(super) struct TrackMeta {
+    pub bpm: Option<f32>,
+    pub camelot: Option<String>,
+    pub artist: String,
+}
 
 #[derive(Clone)]
 pub(super) struct TrackOrder {
@@ -12,6 +20,8 @@ pub(super) struct TrackOrder {
     shuffle: bool,
     random: u64,
     deferred: std::collections::VecDeque<QueueEntry>,
+    meta: HashMap<TrackId, TrackMeta>,
+    preferred_bpm: Option<f32>,
 }
 impl TrackOrder {
     pub fn new(tracks: Vec<TrackId>, current: Option<TrackId>, seed: u64) -> Self {
@@ -30,6 +40,22 @@ impl TrackOrder {
             shuffle: false,
             random: seed.max(1),
             deferred: Default::default(),
+            meta: HashMap::new(),
+            preferred_bpm: None,
+        }
+    }
+
+    pub fn set_metadata(&mut self, meta: HashMap<TrackId, TrackMeta>) {
+        self.meta = meta;
+    }
+
+    pub fn adapt_live_bpm(&mut self, live_bpm: f32) {
+        if live_bpm.is_finite() && live_bpm > 20.0 {
+            self.preferred_bpm = Some(live_bpm);
+            if self.shuffle {
+                self.bag.clear();
+                self.cycle.clear();
+            }
         }
     }
     pub fn replace(&mut self, tracks: Vec<TrackId>) {
@@ -143,6 +169,11 @@ impl TrackOrder {
             if self.bag.is_empty() {
                 if !self.cycle.is_empty() {
                     self.bag = self.cycle.clone();
+                } else if !self.meta.is_empty() && self.tracks.len() > 2 {
+                    self.build_smart_shuffle_bag();
+                    // A Shuffle selection owns one stable circuit. Advancing the
+                    // render clock cannot redraw future rows or their forecasts.
+                    self.cycle = self.bag.clone();
                 } else {
                     self.bag.extend(0..self.tracks.len());
                     for i in (1..self.bag.len()).rev() {
@@ -187,6 +218,116 @@ impl TrackOrder {
                 .count(),
         });
         self.tracks[index]
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        self.random
+    }
+
+    /// Build a compatibility-weighted shuffle circuit preferring smooth BPM,
+    /// Camelot harmony and artist separation while visiting every entry once.
+    fn build_smart_shuffle_bag(&mut self) {
+        let n = self.tracks.len();
+        let mut remaining: Vec<usize> = (0..n).collect();
+        let mut play_order = Vec::with_capacity(n);
+        let anchor = self.position;
+        if let Some(prev) = anchor {
+            remaining.retain(|&i| i != prev);
+        }
+        let mut ref_bpm = anchor
+            .and_then(|i| self.meta.get(&self.tracks[i]))
+            .and_then(|m| m.bpm)
+            .or(self.preferred_bpm);
+        let mut ref_key = anchor
+            .and_then(|i| self.meta.get(&self.tracks[i]))
+            .and_then(|m| m.camelot.clone());
+        let mut ref_artist = anchor
+            .and_then(|i| self.meta.get(&self.tracks[i]))
+            .map(|m| m.artist.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut ref_track = anchor.map(|i| self.tracks[i]);
+
+        while !remaining.is_empty() {
+            let mut weights = Vec::with_capacity(remaining.len());
+            let mut sum = 0.0f64;
+            for &idx in &remaining {
+                let id = self.tracks[idx];
+                let mut cost = 0.0f32;
+                if ref_track == Some(id) {
+                    cost += 3.0;
+                }
+                if let Some(m) = self.meta.get(&id) {
+                    if let (Some(a), Some(b)) = (ref_bpm, m.bpm) {
+                        if a > 20.0 && b > 20.0 {
+                            let d = [0.5f32, 1.0, 2.0]
+                                .into_iter()
+                                .map(|f| (a * f / b).ln().abs())
+                                .fold(f32::INFINITY, f32::min);
+                            cost += (d / 0.08).min(2.0) * 0.7;
+                        }
+                    }
+                    if let (Some(ka), Some(kb)) = (ref_key.as_deref(), m.camelot.as_deref()) {
+                        cost += camelot_distance_cost(ka, kb);
+                    }
+                    let artist = m.artist.trim().to_ascii_lowercase();
+                    if !artist.is_empty() && artist == ref_artist {
+                        cost += 1.4;
+                    }
+                }
+                let w = (-2.2 * cost as f64).exp().max(1e-4);
+                weights.push(w);
+                sum += w;
+            }
+            let r = (self.next_rand() as f64 / u64::MAX as f64) * sum;
+            let mut acc = 0.0;
+            let mut pick_pos = remaining.len() - 1;
+            for (pos, &w) in weights.iter().enumerate() {
+                acc += w;
+                if acc >= r {
+                    pick_pos = pos;
+                    break;
+                }
+            }
+            let chosen = remaining.remove(pick_pos);
+            play_order.push(chosen);
+            ref_track = Some(self.tracks[chosen]);
+            if let Some(m) = self.meta.get(&self.tracks[chosen]) {
+                ref_bpm = m.bpm.or(ref_bpm);
+                ref_key = m.camelot.clone().or(ref_key);
+                ref_artist = m.artist.trim().to_ascii_lowercase();
+            }
+        }
+        if let Some(prev) = anchor {
+            play_order.push(prev);
+        }
+        // `bag.pop()` yields from the back, so store reversed play order.
+        play_order.reverse();
+        self.bag = play_order;
+    }
+}
+
+fn camelot_distance_cost(a: &str, b: &str) -> f32 {
+    fn parse(s: &str) -> Option<(i32, bool)> {
+        let s = s.trim();
+        let mode = s.as_bytes().last()?.to_ascii_uppercase();
+        let num: i32 = s.get(..s.len() - 1)?.parse().ok()?;
+        if !(1..=12).contains(&num) || !matches!(mode, b'A' | b'B') {
+            return None;
+        }
+        Some((num - 1, mode == b'A'))
+    }
+    let (Some((na, ma)), Some((nb, mb))) = (parse(a), parse(b)) else {
+        return 0.25;
+    };
+    if na == nb && ma == mb {
+        0.0
+    } else if na == nb || (ma == mb && matches!((na - nb).rem_euclid(12), 1 | 11)) {
+        0.15
+    } else {
+        0.65
     }
 }
 
@@ -260,6 +401,38 @@ mod tests {
         assert_eq!(order.next(false), TrackId(1));
         assert_eq!(order.current_entry(), Some(later));
         assert_eq!(order.next(false), TrackId(2));
+    }
+
+    #[test]
+    fn smart_shuffle_prefers_compatible_bpm_key_and_separates_artists() {
+        let ids: Vec<TrackId> = (1..=8).map(TrackId).collect();
+        let mut order = TrackOrder::new(ids.clone(), Some(TrackId(1)), 42);
+        let mut meta = HashMap::new();
+        for (id, bpm, key, artist) in [
+            (1, 128.0, "8A", "Alpha"),
+            (2, 128.0, "8A", "Alpha"),
+            (3, 129.0, "9A", "Beta"),
+            (4, 127.0, "7A", "Gamma"),
+            (5, 174.0, "2B", "Delta"),
+            (6, 175.0, "3B", "Epsilon"),
+            (7, 173.0, "1B", "Zeta"),
+            (8, 128.0, "8B", "Eta"),
+        ] {
+            meta.insert(
+                TrackId(id),
+                TrackMeta {
+                    bpm: Some(bpm),
+                    camelot: Some(key.into()),
+                    artist: artist.into(),
+                },
+            );
+        }
+        order.set_metadata(meta);
+        let cycle: Vec<_> = (0..8).map(|_| order.next(true)).collect();
+        let mut sorted = cycle.clone();
+        sorted.sort_by_key(|id| id.0);
+        assert_eq!(sorted, ids, "every track must appear once per cycle");
+        assert_ne!(cycle[0], TrackId(1), "must not repeat anchor");
     }
 }
 

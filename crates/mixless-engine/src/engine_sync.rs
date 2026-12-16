@@ -59,6 +59,48 @@ impl BeatGrid {
         (60.0 / period).clamp(20.0, 400.0) as f32
     }
 
+    /// Stable musical tempo for UI readouts. Uses the analyzed segment tempo
+    /// when available so f32 beat-timestamp rounding and micro-refined beats do
+    /// not flicker the hundredths place; falls back to a multi-beat span average
+    /// for synthetic grids without segments.
+    pub(super) fn display_bpm(&self, seconds: f64) -> f32 {
+        let (beat, period) = self.beat_at(seconds);
+        if !self.tempo.segments.is_empty() {
+            let beat = beat as f32;
+            if let Some(bpm) = self
+                .tempo
+                .segments
+                .iter()
+                .find(|s| beat >= s.start_beat && beat < s.end_beat)
+                .or_else(|| {
+                    self.tempo
+                        .segments
+                        .last()
+                        .filter(|s| beat >= s.end_beat)
+                        .or_else(|| self.tempo.segments.first().filter(|s| beat < s.start_beat))
+                })
+                .map(|s| s.bpm)
+                .filter(|b| b.is_finite() && *b > 0.0)
+            {
+                return bpm.clamp(20.0, 400.0);
+            }
+        }
+        let beats = &self.tempo.beats;
+        if beats.len() >= 3 {
+            let i = beats
+                .partition_point(|t| (*t as f64) <= seconds)
+                .saturating_sub(1)
+                .min(beats.len() - 2);
+            let lo = i.saturating_sub(2);
+            let hi = (i + 3).min(beats.len() - 1);
+            let avg = (beats[hi] as f64 - beats[lo] as f64) / (hi - lo) as f64;
+            if avg.is_finite() && avg > 0.0 {
+                return (60.0 / avg).clamp(20.0, 400.0) as f32;
+            }
+        }
+        (60.0 / period).clamp(20.0, 400.0) as f32
+    }
+
     pub(super) fn fx_clock_at(&self, seconds: f64) -> (f64, f64) {
         let (beat, period) = self.beat_at(seconds);
         let origin = self
@@ -229,12 +271,17 @@ impl Shared {
         let Some(grid) = grid.as_ref() else {
             return (0.0, 0.0, None, false);
         };
-        let (beat, period) =
-            grid.beat_at(slot.playhead_frames() / slot.src_sr.load(Ordering::Relaxed) as f64);
+        let seconds = slot.playhead_frames() / slot.src_sr.load(Ordering::Relaxed) as f64;
+        let (beat, _) = grid.beat_at(seconds);
         let bar = grid.tempo.downbeats.first().map_or(0.0, |downbeat| {
             (beat - grid.beat_at(*downbeat as f64).0) / grid.tempo.meter_num.max(1) as f64
         });
-        (beat as f32, bar as f32, Some((60.0 / period) as f32), true)
+        (
+            beat as f32,
+            bar as f32,
+            Some(grid.display_bpm(seconds)),
+            true,
+        )
     }
 
     pub(super) fn clear_sync(&self) {
@@ -702,5 +749,53 @@ mod tests {
         engine.eject(DeckId::A);
         assert!(!engine.snapshot().decks[1].synced);
         assert!(!engine.snapshot().decks[0].grid_ready);
+    }
+
+    #[test]
+    fn synced_and_solo_sounding_bpm_ignore_per_beat_timestamp_jitter() {
+        let engine = setup([60.0 / 226.75; 2], [0.0, 0.0], [48_000; 2]);
+        let bpm = 226.75f32;
+        let period = 60.0 / bpm as f64;
+        for i in 0..2 {
+            let beats: Vec<f32> = (0..320)
+                .map(|k| {
+                    let jitter = ((k % 5) as f64 - 2.0) * 0.0012;
+                    (k as f64 * period + jitter).max(0.0) as f32
+                })
+                .collect();
+            engine
+                .set_beat_grid(
+                    DeckId::from_index(i).unwrap(),
+                    TrackId(i as i64 + 1),
+                    TempoMap {
+                        global_bpm: bpm,
+                        meter_num: 4,
+                        meter_den: 4,
+                        downbeats: beats.iter().step_by(4).copied().collect(),
+                        beats,
+                        segments: vec![mixless_protocol::TempoSegment {
+                            start_beat: 0.0,
+                            end_beat: 320.0,
+                            bpm,
+                            confidence: 1.0,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            engine.shared.decks[i].set_playhead(61.0 * 48_000.0);
+        }
+        start(&engine);
+        for block in 0..120 {
+            engine.render_offline(512);
+            let s = engine.snapshot();
+            for deck in [DeckId::A, DeckId::B] {
+                let shown = format!("{:.2}", s.deck(deck).sounding_bpm);
+                assert_eq!(
+                    shown, "226.75",
+                    "block {block} {deck:?} synced BPM jittered to {shown}"
+                );
+            }
+        }
     }
 }

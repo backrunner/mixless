@@ -2493,6 +2493,42 @@
       "platform": "27.2.1",
       "capture": "Native macOS window capture at 2x; original JPEG bytes, no re-encoding, upscaling or painted UI.",
       "scope": "Production deck header with synthetic track metadata in an isolated offline native preview. Temporary preview adapter and broader method visibility only for capture; both removed from final source. 600 pt window captured; 440 pt window also inspected with an intact ellipsis and clear time/BPM spacing. No audio device or playback validation."
+    },
+    "automix-fx-activity": {
+      "file": "automix-fx/activity.png",
+      "width": 2360,
+      "height": 1166,
+      "capturedAt": "2026-12-13T19:25:25.080960+00:00",
+      "build": {
+        "version": "0.1.0",
+        "channel": "dev",
+        "revision": "v0.1.0-37-gb24c7e8-dirty",
+        "profile": "debug",
+        "built": "2026-12-13T19:23:33Z"
+      },
+      "binarySha256": "c40718e9d76c74c5259b77839825246f5f08a4b0565a37fbc39c0539e01e9fe5",
+      "sha256": "72ee34feb221d717bc5cae587fa2ccd8e0e537817dc72c20bf82939fa53fbb8a",
+      "platform": "macOS 27.2.1 (26B131)",
+      "capture": "Native macOS window capture at 2x. Original PNG bytes from screencapture.",
+      "scope": "Production toolbar, deck headers and FX rack in an isolated offline preview at 1180 pt. Synthetic snapshots show send, filter, insert and drum build activity. Temporary preview adapter removed after capture."
+    },
+    "library-order-best": {
+      "file": "library-order/best.png",
+      "width": 2880,
+      "height": 1802,
+      "capturedAt": "2026-12-17T04:00:24+08:00",
+      "build": {
+        "version": "0.1.0",
+        "channel": "dev",
+        "revision": "v0.1.0-50-gedf634f-dirty",
+        "profile": "debug",
+        "built": "2026-12-16T19:59:58Z"
+      },
+      "binarySha256": "58424f3da56b364e54364f603cca046b62f37a26e4f0830ed0afcca29da180b2",
+      "sha256": "e92916bcdba45297e2b3217d1df372ca731ca9dabc197843527540395472d815",
+      "platform": "macOS 27.3 (26C62)",
+      "capture": "Native macOS window capture at 2x. Original PNG bytes from screencapture.",
+      "scope": "Best order selected with AUTO off in the native workspace. The isolated offline library contains five synthetic tracks. Both decks are empty."
     }
   }
 }

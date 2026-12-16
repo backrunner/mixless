@@ -4,17 +4,24 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 28;
+pub const ORDER_VERSION: u32 = 49;
 
-use crate::{Planner, PlannerOptions};
+pub use crate::scheduling::OrderPriority;
+pub use mixless_protocol::SetArc;
+
+use crate::{score::audible_tonal_clash_cost, Planner, PlannerOptions};
 use mixless_protocol::TrackAnalysis;
 
 /// Rough cost of mixing `a` into `b` from tempo, key and level alone; 0 is
 /// an ideal pair, about 1 needs a native-rate handoff. It breaks ties
 /// between planned transitions and picks which pairs are worth planning.
 pub fn transition_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
+    transition_cost_with_pitch(a, b, true)
+}
+
+fn transition_cost_with_pitch(a: &TrackAnalysis, b: &TrackAnalysis, allow_shift: bool) -> f32 {
     tempo_cost(a, b)
-        + key_cost(a, b)
+        + key_cost(a, b, allow_shift)
         + energy_cost(a, b)
         + if same_recording(a, b) { 3. } else { 0. }
 }
@@ -38,8 +45,26 @@ fn planned_cost(
     rough: f32,
     energy: f32,
 ) -> f32 {
-    let plan = planner.plan_pair(a, b, &[], &[], Default::default(), Default::default());
-    let cost = audible_cost(&plan, a, b, rough, energy);
+    let plan = planner
+        .compute_choices(
+            &crate::PlanContext {
+                outgoing: a,
+                incoming: b,
+                cues_out: &[],
+                cues_in: &[],
+                offset_a: Default::default(),
+                offset_b: Default::default(),
+            },
+            false,
+        )
+        .remove(0);
+    let _scope = crate::level::evidence::Evidence::new(a, b).enter();
+    let mut cost = audible_cost(&plan, a, b, rough, energy);
+    // Apply the same repair surcharge in the initial matrix. Otherwise
+    // each round can choose a new predecessor for the same damaged line.
+    if crate::experience::vocal_fragment(&plan, b) {
+        cost += 1.;
+    }
     #[cfg(feature = "audit")]
     audit::write(
         &format!("pair-{}-{}", a.track_id.0, b.track_id.0),
@@ -61,7 +86,10 @@ pub(crate) fn audible_cost(
             // Reaching A's last stretch with no real overlap plays it out:
             // a pair that can only do that is a worse neighbour than its
             // score alone says.
-            (1. - crate::experience::merit(plan, a, b)).max(0.) + rough + energy
+            (1. - crate::experience::merit(plan, a, b)).max(0.)
+                + rough
+                + energy
+                + audible_tonal_clash_cost(plan, a, b)
         }
         _ => 1.5 + rough,
     }
@@ -110,11 +138,28 @@ pub fn best_cycle_while_cached(
     active: impl Fn() -> bool + Sync,
     cache: Option<&dyn PairCostCache>,
 ) -> Option<Vec<usize>> {
+    best_cycle_while_scheduled(
+        tracks,
+        options,
+        progress,
+        || active().then_some(OrderPriority::Inherit),
+        cache,
+    )
+}
+
+/// Check cancellation and the current host priority before each pair and
+/// each carried departure. A background search can become user-requested
+/// (or yield to playback) without restarting it or changing the search.
+pub fn best_cycle_while_scheduled(
+    tracks: &[&TrackAnalysis],
+    options: &PlannerOptions,
+    progress: impl Fn(usize, usize) + Sync,
+    active: impl Fn() -> Option<OrderPriority> + Sync,
+    cache: Option<&dyn PairCostCache>,
+) -> Option<Vec<usize>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cache = if cfg!(feature = "trace") { None } else { cache };
-    if !active() {
-        return None;
-    }
+    active()?;
     let session = crate::memo::Session::new(tracks);
     let _scope = session.enter();
     let n = tracks.len();
@@ -128,7 +173,14 @@ pub fn best_cycle_while_cached(
     } else {
         n * successors
     };
-    let chain_budget = if n <= 40 { 4 * (n + 1) } else { 0 };
+    let repair_rounds = if n <= 40 {
+        4
+    } else if n <= PLANNED_TRACKS {
+        2
+    } else {
+        0
+    };
+    let chain_budget = repair_rounds * (n + 1);
     let total = n + pair_count + order_starts(n) + chain_budget + 1;
     let done = AtomicUsize::new(0);
     let advance = || progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
@@ -141,7 +193,7 @@ pub fn best_cycle_while_cached(
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            if !active() {
+            if active().is_none() {
                 return Vec::new();
             }
             let row = tracks
@@ -149,8 +201,8 @@ pub fn best_cycle_while_cached(
                 .enumerate()
                 .map(|(j, b)| {
                     tempo_cost(a, b)
-                        + key_cost(a, b)
-                        + energy_distance(energies[i], energies[j])
+                        + key_cost(a, b, options.harmonic_key_shift)
+                        + energy_distance_arc(energies[i], energies[j], options.set_arc)
                         + if same_recording(a, b) { 3. } else { 0. }
                 })
                 .collect();
@@ -158,13 +210,11 @@ pub fn best_cycle_while_cached(
             row
         })
         .collect();
-    if !active() {
-        return None;
-    }
+    active()?;
     if n > PLANNED_TRACKS {
-        let order = order_by_with_progress(&rough, &advance);
+        let order = order_by_with_progress(&rough, Some(&energies), &advance);
         advance();
-        return active().then_some(order);
+        return active().map(|_| order);
     }
     let mut pairs = Vec::new();
     for (i, row) in rough.iter().enumerate() {
@@ -179,9 +229,7 @@ pub fn best_cycle_while_cached(
         ..options.clone()
     });
     let costs = parallel::map(pairs.len(), |k| {
-        if !active() {
-            return None;
-        }
+        let _priority = active()?.enter();
         let (i, j) = pairs[k];
         let cost = cache
             .and_then(|c| c.get(i, j))
@@ -192,7 +240,7 @@ pub fn best_cycle_while_cached(
                     tracks[i],
                     tracks[j],
                     rough[i][j],
-                    energy_distance(energies[i], energies[j]),
+                    energy_distance_arc(energies[i], energies[j], options.set_arc),
                 );
                 if cost.is_finite() && cost >= 0. {
                     if let Some(cache) = cache {
@@ -205,9 +253,7 @@ pub fn best_cycle_while_cached(
         Some(cost)
     });
     let costs: Vec<_> = costs.into_iter().collect::<Option<_>>()?;
-    if !active() {
-        return None;
-    }
+    active()?;
     let mut cost: Vec<Vec<f32>> = rough
         .iter()
         .map(|row| row.iter().map(|r| 2. + r).collect())
@@ -215,14 +261,22 @@ pub fn best_cycle_while_cached(
     for (&(i, j), c) in pairs.iter().zip(costs) {
         cost[i][j] = c;
     }
-    let order = order_by_with_progress(&cost, &advance);
+    let order = order_by_with_progress(&cost, Some(&energies), &advance);
     #[cfg(feature = "audit")]
     audit::write(
         "matrix",
         || serde_json::json!({"cost":cost,"rough":rough,"order":order,"tracks":tracks.iter().map(|t|t.track_id).collect::<Vec<_>>()}),
     );
-    let order = if n <= 40 {
-        chain::repair(tracks, options, &mut cost, order, &advance, &active)?
+    let order = if repair_rounds > 0 {
+        chain::repair(
+            tracks,
+            options,
+            &mut cost,
+            order,
+            repair_rounds,
+            &advance,
+            &active,
+        )?
     } else {
         order
     };
@@ -230,7 +284,7 @@ pub fn best_cycle_while_cached(
     while done.load(Ordering::Relaxed) < total {
         advance();
     }
-    active().then_some(order)
+    active().map(|_| order)
 }
 
 fn order_starts(n: usize) -> usize {
@@ -246,10 +300,14 @@ fn order_starts(n: usize) -> usize {
 /// transition before the one forced by closing the loop.
 #[cfg(test)]
 fn order_by(cost: &[Vec<f32>]) -> Vec<usize> {
-    order_by_with_progress(cost, &|| {})
+    order_by_with_progress(cost, None, &|| {})
 }
 
-fn order_by_with_progress(cost: &[Vec<f32>], advance: &(impl Fn() + Sync)) -> Vec<usize> {
+fn order_by_with_progress(
+    cost: &[Vec<f32>],
+    energies: Option<&[Option<f32>]>,
+    advance: &(impl Fn() + Sync),
+) -> Vec<usize> {
     let n = cost.len();
     let total = |tour: &[usize]| {
         (0..n)
@@ -272,11 +330,30 @@ fn order_by_with_progress(cost: &[Vec<f32>], advance: &(impl Fn() + Sync)) -> Ve
         }
     }
     let mut tour = best.map(|(_, t)| t).unwrap_or_default();
+    let max_edge = (0..n)
+        .map(|k| cost[tour[k]][tour[(k + 1) % n]])
+        .fold(f32::NEG_INFINITY, f32::max);
+    // Open the cycle after its worst edge; when multiple edges sit within a
+    // tight band of the worst edge, open right before the lower-energy opener
+    // so the set warms up naturally instead of starting cold on a peak track.
     let worst = (0..n)
         .max_by(|x, y| {
-            cost[tour[*x]][tour[(*x + 1) % n]]
-                .total_cmp(&cost[tour[*y]][tour[(*y + 1) % n]])
-                .then(y.cmp(x))
+            let cx = cost[tour[*x]][tour[(*x + 1) % n]];
+            let cy = cost[tour[*y]][tour[(*y + 1) % n]];
+            let near_tie =
+                max_edge.is_finite() && (max_edge - cx) <= 0.06 && (max_edge - cy) <= 0.06;
+            if near_tie {
+                if let Some(en) = energies {
+                    let ex = en[tour[(*x + 1) % n]].unwrap_or(f32::INFINITY);
+                    let ey = en[tour[(*y + 1) % n]].unwrap_or(f32::INFINITY);
+                    // Prefer the lower-energy opening track (smaller `ex` wins `max_by`).
+                    let opener = ey.total_cmp(&ex);
+                    if opener != std::cmp::Ordering::Equal {
+                        return opener;
+                    }
+                }
+            }
+            cx.total_cmp(&cy).then(y.cmp(x))
         })
         .unwrap_or(n - 1);
     tour.rotate_left((worst + 1) % n);
@@ -368,7 +445,7 @@ fn tempo_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
 
 /// Search available entry/exit regions before the final pair plan scores its
 /// actual overlap. Whole-song labels cannot veto a compatible local entrance.
-fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
+fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis, allow_shift: bool) -> f32 {
     let mut best: Option<f32> = None;
     for x in a
         .mix_regions
@@ -381,13 +458,29 @@ fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
             .filter(|r| r.kind == mixless_protocol::MixRegionKind::In)
         {
             let certainty = x.key_confidence.min(y.key_confidence).clamp(0., 1.);
-            if let Some((compatible, _)) = x
+            if let Some((compatible, shift)) = x
                 .camelot
                 .as_deref()
                 .zip(y.camelot.as_deref())
                 .and_then(|(x, y)| crate::score::match_keys(x, y, 0., 0.))
             {
-                let cost = 0.5 * (1. - compatible) * certainty + 0.25 * (1. - certainty);
+                let compatible = if allow_shift {
+                    compatible
+                } else {
+                    crate::score::applied_key_score(compatible, shift, 0.)
+                };
+                // Price the control movement independently of the sounding
+                // interval. An exact match outranks a neighbouring key even
+                // at the two-semitone limit. Keep the conservative estimate
+                // for transposed neighbours without aligned chord evidence.
+                let fit = if compatible == 1. {
+                    compatible - crate::score::shift_cost(shift)
+                } else if compatible > 0. && shift != 0. {
+                    0.5 / shift.abs().max(1.)
+                } else {
+                    compatible
+                };
+                let cost = 0.5 * (1. - fit) * certainty + 0.25 * (1. - certainty);
                 best = Some(best.map_or(cost, |old| old.min(cost)));
             }
         }
@@ -404,8 +497,43 @@ fn energy_cost(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
 }
 
 fn energy_distance(a: Option<f32>, b: Option<f32>) -> f32 {
+    energy_distance_arc(a, b, SetArc::Flow)
+}
+
+fn energy_distance_arc(a: Option<f32>, b: Option<f32>, arc: SetArc) -> f32 {
     match (a, b) {
-        (Some(x), Some(y)) => ((x - y).abs() / 6.).min(1.) * 0.6,
+        (Some(x), Some(y)) => {
+            let delta = y - x;
+            let base = (delta.abs() / 6.).min(1.) * 0.6;
+            let weight = match arc {
+                SetArc::Flow => {
+                    if delta >= 0.0 {
+                        0.85
+                    } else if delta < -1.5 {
+                        1.15
+                    } else {
+                        1.0
+                    }
+                }
+                SetArc::WarmupToPeak => {
+                    if delta >= 0.0 && delta <= 4.0 {
+                        0.68
+                    } else if delta < -1.0 {
+                        1.35
+                    } else {
+                        1.0
+                    }
+                }
+                SetArc::Wave => {
+                    if (1.0..=3.5).contains(&delta.abs()) {
+                        0.82
+                    } else {
+                        1.05
+                    }
+                }
+            };
+            (base * weight).min(0.85)
+        }
         _ => 0.,
     }
 }
@@ -443,12 +571,20 @@ mod tests {
             camelot: Some(key.into()),
             key_confidence: 1.,
         };
-        assert_eq!(key_cost(&a, &b), 0.25);
+        assert_eq!(key_cost(&a, &b, true), 0.25);
         a.mix_regions = vec![region(MixRegionKind::Out, "8B")];
         b.mix_regions = vec![region(MixRegionKind::In, "5B")];
-        assert!(key_cost(&a, &b) > 0.25);
+        assert!(key_cost(&a, &b, true) > 0.25);
+        b.mix_regions[0].camelot = Some("3B".into());
+        assert_eq!(key_cost(&a, &b, false), 0.5);
+        let exact_one = key_cost(&a, &b, true);
+        b.mix_regions[0].camelot = Some("6B".into());
+        let exact_two = key_cost(&a, &b, true);
+        b.mix_regions[0].camelot = Some("9B".into());
+        let neighbour = key_cost(&a, &b, true);
+        assert!(0. < exact_one && exact_one < exact_two && exact_two < neighbour);
         b.mix_regions[0].camelot = Some("8B".into());
-        assert_eq!(key_cost(&a, &b), 0.);
+        assert_eq!(key_cost(&a, &b, true), 0.);
     }
 
     #[test]
@@ -570,6 +706,208 @@ mod tests {
         let at = |i| order.iter().position(|x| *x == i).unwrap();
         assert_ne!((at(0) as i32 - at(1) as i32).rem_euclid(4), 1);
         assert_ne!((at(1) as i32 - at(0) as i32).rem_euclid(4), 1);
+    }
+
+    #[test]
+    fn directional_energy_arc_favors_builds_over_abrupt_drops_and_opens_low() {
+        let build = energy_distance_arc(Some(-12.0), Some(-9.0), SetArc::Flow);
+        let drop = energy_distance_arc(Some(-9.0), Some(-12.0), SetArc::Flow);
+        assert!(
+            build < drop,
+            "upward build ({build}) should cost less than equal downward drop ({drop})"
+        );
+        let warmup_build = energy_distance_arc(Some(-12.0), Some(-9.0), SetArc::WarmupToPeak);
+        let warmup_drop = energy_distance_arc(Some(-9.0), Some(-12.0), SetArc::WarmupToPeak);
+        assert!(warmup_build < build && warmup_drop > drop);
+
+        // When all cycle edges tie in cost, open right before the lowest-energy opener.
+        let flat_cost = vec![vec![0.5; 4]; 4];
+        let energies = [Some(-6.0), Some(-14.0), Some(-8.0), Some(-10.0)];
+        let tour = order_by_with_progress(&flat_cost, Some(&energies), &|| {});
+        assert_eq!(
+            tour[0], 1,
+            "lowest-energy track should open the set: {tour:?}"
+        );
+    }
+
+    #[test]
+    fn clash_cost_follows_sounding_pitch_and_independent_bass() {
+        use mixless_protocol::*;
+        let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+            1,
+            120.,
+            "8B",
+            SectionLabel::Outro,
+            16,
+            0.8,
+            0.15,
+        ));
+        let mut b = crate::stem_regressions::with_stems(crate::tests::track(
+            2,
+            120.,
+            "1B",
+            SectionLabel::Intro,
+            16,
+            0.8,
+            0.15,
+        ));
+        let line = Polyline {
+            nodes: vec![(0., 0.), (4., 8.)],
+        };
+        let mut p = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.5,
+                used_fallback: false,
+                length_bars: 4,
+            }),
+            t_out_a: 8.,
+            t_end_b: 8.,
+            clock: line.clone(),
+            outgoing_source: line.clone(),
+            incoming_source: line,
+            ..Default::default()
+        };
+        p.lanes.gain_a = Polyline::constant(0.);
+        p.lanes.gain_b = Polyline::constant(0.);
+        p.lanes.xfader = Polyline::constant(0.);
+        p.lanes.pitch_a = Polyline::constant(0.);
+        for t in [&mut a, &mut b] {
+            let mut c = [0.; 12];
+            c[if t.track_id.0 == 1 { 0 } else { 11 }] = 1.;
+            t.tonal_frames = vec![TonalFrame {
+                start_sec: 0.,
+                end_sec: 32.,
+                chroma: c,
+            }];
+            for f in &mut t.stems.as_mut().unwrap().frames {
+                f.rms = [0., 0.1, 0.];
+                f.bass_rms = Some(0.25);
+                f.vocal_activity = 0.;
+            }
+        }
+        for (mode, shift, rate) in [(true, 0., 2f32.powf(1. / 12.)), (false, 1., 1.)] {
+            p.incoming_varispeed = mode;
+            p.lanes.pitch_b = Polyline::constant(shift);
+            p.lanes.rate_b = Polyline::constant(rate);
+            assert_eq!(audible_tonal_clash_cost(&p, &a, &b), 0.);
+        }
+        p.lanes.pitch_b = Polyline::constant(0.);
+        assert!(audible_tonal_clash_cost(&p, &a, &b) > 0.);
+        for (audible, part) in [(true, 3), (false, 2)] {
+            let lanes =
+                std::array::from_fn(|i| Polyline::constant(if i == part { 1. } else { 0. }));
+            p.stem_mix = Some(StemMix {
+                outgoing: lanes.clone(),
+                incoming: lanes,
+            });
+            assert_eq!(audible_tonal_clash_cost(&p, &a, &b) > 0., audible);
+        }
+    }
+
+    #[test]
+    fn audible_tonal_clash_ignores_silent_vocal_lane_and_penalizes_sounding_clash() {
+        use mixless_protocol::{
+            MixPlan, MixPlanSummary, Polyline, SectionLabel, StemMix, StrategyId, TonalFrame,
+        };
+        let mut a = crate::stem_regressions::with_stems(crate::tests::track(
+            1,
+            120.,
+            "8B",
+            SectionLabel::Outro,
+            16,
+            0.8,
+            0.0,
+        ));
+        let mut b = crate::stem_regressions::with_stems(crate::tests::track(
+            2,
+            120.,
+            "2B",
+            SectionLabel::Intro,
+            16,
+            0.8,
+            0.0,
+        ));
+        let c_maj = [6.0, 0.2, 2.4, 0.2, 4.2, 3.0, 0.2, 5.1, 0.2, 2.5, 0.2, 1.8];
+        let fs_maj: [f32; 12] = std::array::from_fn(|i| c_maj[(i + 6) % 12]);
+        a.tonal_frames = (0..32)
+            .map(|i| TonalFrame {
+                start_sec: i as f32,
+                end_sec: (i + 1) as f32,
+                chroma: c_maj,
+            })
+            .collect();
+        b.tonal_frames = (0..32)
+            .map(|i| TonalFrame {
+                start_sec: i as f32,
+                end_sec: (i + 1) as f32,
+                chroma: fs_maj,
+            })
+            .collect();
+        for f in &mut a.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 0.0;
+            f.rms = [0.0, 0.25, 0.30];
+        }
+        for f in &mut b.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 0.0;
+            f.rms = [0.0, 0.25, 0.30];
+        }
+
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.5,
+                used_fallback: false,
+                length_bars: 4,
+            }),
+            t_in_a: 0.,
+            t_out_a: 8.,
+            t_in_b: 0.,
+            t_end_b: 8.,
+            clock: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            outgoing_source: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0., 0.), (4., 8.)],
+            },
+            ..Default::default()
+        };
+        plan.lanes.xfader = Polyline::constant(0.);
+        plan.lanes.gain_a = Polyline::constant(0.);
+        plan.lanes.gain_b = Polyline::constant(0.);
+
+        // Drum-only overlap with silent vocal stem left at 1.0 and tonal stems muted on A:
+        plan.stem_mix = Some(StemMix {
+            outgoing: [
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(0.),
+                Polyline::constant(0.),
+            ],
+            incoming: [
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+                Polyline::constant(1.),
+            ],
+        });
+        assert_eq!(
+            audible_tonal_clash_cost(&plan, &a, &b),
+            0.,
+            "silent vocal stem with muted instruments/bass must not be penalized"
+        );
+
+        // Now turn outgoing Instruments on simultaneously with incoming Instruments:
+        plan.stem_mix.as_mut().unwrap().outgoing[2] = Polyline::constant(1.);
+        assert!(
+            audible_tonal_clash_cost(&plan, &a, &b) > 0.05,
+            "simultaneous sounding tritone instruments must be penalized"
+        );
     }
 }
 

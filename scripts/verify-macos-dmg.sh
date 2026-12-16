@@ -1,12 +1,27 @@
 #!/bin/bash
-# Mount a built DMG read-only and check the install layout.
+# Mount a built DMG read-only and check the install layout, runtime and model path.
 # Usage: scripts/verify-macos-dmg.sh <file.dmg> [standard|bundled]
+# Optional env for `standard`:
+#   MIXLESS_VERIFY_MODEL_DIR=<dir>          serve already-verified models over local loopback HTTP
+#   MIXLESS_VERIFY_SKIP_MODEL_DOWNLOAD=1    skip the Apple Silicon standard download/inference smoke
 set -euo pipefail
 
 dmg="${1:?usage: verify-macos-dmg.sh <file.dmg>}"
 variant="${2:-standard}"
 mount="$(mktemp -d "${TMPDIR:-/tmp}/mixless-dmg-mount.XXXXXX")"
-cleanup() { hdiutil detach "${mount}" -quiet 2>/dev/null || true; rm -rf "${mount}"; }
+work=""
+server_pid=""
+cleanup() {
+  if [[ -n "${server_pid}" ]]; then
+    kill "${server_pid}" 2>/dev/null || true
+    wait "${server_pid}" 2>/dev/null || true
+  fi
+  hdiutil detach "${mount}" -quiet 2>/dev/null || true
+  rm -rf "${mount}"
+  if [[ -n "${work}" ]]; then
+    rm -rf "${work}"
+  fi
+}
 trap cleanup EXIT
 
 hdiutil attach "${dmg}" -readonly -nobrowse -noautoopen -mountpoint "${mount}" >/dev/null
@@ -21,6 +36,7 @@ plutil -lint "${mount}/Mixless.app/Contents/Info.plist" >/dev/null || fail "Info
 # The updater runs this exact check before installing; keep the pipeline
 # honest so a detritus xattr can never ship again.
 codesign --verify --deep --strict "${mount}/Mixless.app" || fail "app fails strict codesign"
+cargo run --locked -p mixless-tools -- verify-inference-runtime "${mount}/Mixless.app"
 python3 - "${mount}/Mixless.app" <<'PY'
 from pathlib import Path
 import json
@@ -55,16 +71,67 @@ for architecture in architectures:
     ))
     assert build["version"] == info["CFBundleShortVersionString"], build
 resources = app / "Contents/Resources"
-for name in ("FFmpeg-COPYING.LGPLv2.1.txt", "FFmpeg-LICENSE.md.txt", "FFmpeg-BUILD.md"):
+assert (resources / "THIRD_PARTY_NOTICES.md").stat().st_size > 0
+for name in (
+    "FFmpeg-COPYING.LGPLv2.1.txt",
+    "FFmpeg-LICENSE.md.txt",
+    "FFmpeg-BUILD.md",
+    "BS-RoFormer-LICENSE.txt",
+    "MSST-LICENSE.txt",
+    "ONNX-Runtime-1.29-ThirdPartyNotices.txt",
+):
     assert (resources / "Licenses" / name).stat().st_size > 0, name
 with tarfile.open(resources / "Sources/ffmpeg-9.0.2-source.tar.gz") as archive:
     for name in ("COPYING.LGPLv2.1", "configure", "libavcodec/aacenc.c"):
         assert archive.getmember(f"ffmpeg-9.0.2/{name}").size > 0, name
-print("verify-macos-dmg: both architectures start with the macOS 12 target; built-in audio and sources OK")
+print("verify-macos-dmg: both architectures start with the macOS 12 target; built-in audio, runtime and notices OK")
 PY
 models="${mount}/Mixless.app/Contents/Resources/models"
 case "${variant}" in
-  standard) [ ! -e "${models}" ] || fail "standard installer contains models" ;;
+  standard)
+    [ ! -e "${models}" ] || fail "standard installer contains models"
+    if MIXLESS_MODELS_OFFLINE=1 "${mount}/Mixless.app/Contents/MacOS/mixless" --check-bundled-models >/dev/null 2>&1; then
+      fail "standard installer unexpectedly passed --check-bundled-models"
+    fi
+    if [[ "$(uname -m)" == "arm64" && "${MIXLESS_VERIFY_SKIP_MODEL_DOWNLOAD:-0}" != "1" ]]; then
+      work="$(mktemp -d "${TMPDIR:-/tmp}/mixless-standard-models.XXXXXX")"
+      if [[ -n "${MIXLESS_VERIFY_MODEL_DIR:-}" ]]; then
+        cargo run --locked -p mixless-tools -- verify-models "${MIXLESS_VERIFY_MODEL_DIR}"
+        port_file="${work}/server.port"
+        python3 - "${MIXLESS_VERIFY_MODEL_DIR}" "${port_file}" <<'PY' &
+import http.server
+import socketserver
+import sys
+
+directory, port_file = sys.argv[1], sys.argv[2]
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=directory, **kwargs)
+    def log_message(self, format, *args):
+        pass
+
+with socketserver.TCPServer(("127.0.0.1", 0), QuietHandler) as httpd:
+    with open(port_file, "w", encoding="utf-8") as f:
+        f.write(str(httpd.server_address[1]))
+    httpd.serve_forever()
+PY
+        server_pid=$!
+        for _ in $(seq 1 50); do
+          [[ -s "${port_file}" ]] && break
+          sleep 0.1
+        done
+        [[ -s "${port_file}" ]] || fail "local verification model server did not start"
+        port="$(cat "${port_file}")"
+        MIXLESS_DATA_DIR="${work}/data" \
+          MIXLESS_MODEL_BASE_URL="http://127.0.0.1:${port}" \
+          "${mount}/Mixless.app/Contents/MacOS/mixless" --check-model-download
+      else
+        MIXLESS_DATA_DIR="${work}/data" \
+          "${mount}/Mixless.app/Contents/MacOS/mixless" --check-model-download
+      fi
+      cargo run --locked -p mixless-tools -- verify-models "${work}/data/models"
+    fi
+    ;;
   bundled)
     cargo run --locked -p mixless-tools -- verify-models "${models}"
     [ "$(uname -m)" = "arm64" ] || fail "bundled model inference check requires Apple Silicon"

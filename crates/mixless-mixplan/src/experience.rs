@@ -2,10 +2,11 @@
 use mixless_protocol::MixPlan;
 mod continuity;
 mod entry;
+pub(crate) use entry::ArrivalFloor;
 pub(crate) mod signal;
 pub(crate) use continuity::{continuity, minimum_bar_foreground_retention};
-pub(crate) use entry::arrival_debt;
 pub use entry::established_entry;
+pub(crate) use entry::{arrival_debt, vocal_fragment};
 pub(crate) use signal::Evidence;
 #[cfg(all(test, feature = "trace"))]
 pub(crate) use signal::Scope;
@@ -18,11 +19,14 @@ pub(crate) fn terminal_handoff(
     a: &mixless_protocol::TrackAnalysis,
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
-    let (exit, overlap) = continuity(p, a, b).map_or_else(
-        || (p.t_out_a, overlap_bars(p, a, b)),
-        |c| (c.last_out_sec, c.overlap_bars),
+    let (exit, overlap, sung_takeover) = continuity(p, a, b).map_or_else(
+        || (p.t_out_a, overlap_bars(p, a, b), false),
+        |c| (c.last_out_sec, c.overlap_bars, c.sung_takeover),
     );
-    exit >= (a.duration_sec * 0.92).min(a.duration_sec - 8.) && overlap < 4.
+    let audible_end = crate::regime::audible_end_and_usual(a)
+        .0
+        .min(a.duration_sec);
+    !sung_takeover && exit >= (audible_end * 0.92).min(audible_end - 8.) && overlap < 4.
 }
 
 /// Order repair must see a missing foreground even when occasional attacks
@@ -35,6 +39,10 @@ pub(crate) fn needs_repair(
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
     terminal_handoff(p, a, b)
+        || p.summary.as_ref().is_some_and(|s| {
+            (s.length_bars as f32 - p.incoming_start_bar) < 2.
+                && s.strategy == mixless_protocol::StrategyId::DryCut
+        })
         || continuity(p, a, b).is_some_and(|c| {
             c.longest_foreground_gap_bars >= 1.
                 || (c.foreground_gap_bars >= 1.
@@ -72,10 +80,17 @@ pub(crate) fn merit(
     let Some(s) = &p.summary else {
         return f32::NEG_INFINITY;
     };
+    let active_bars = (s.length_bars as f32 - p.incoming_start_bar).max(0.);
     s.score
-        - if terminal_handoff(p, a, b) { 0.15 } else { 0. }
-        - if s.length_bars < 2 && s.strategy == mixless_protocol::StrategyId::DryCut {
-            0.1
+        - if terminal_handoff(p, a, b) { 0.22 } else { 0. }
+        - if p.lanes.loop_a.is_some() { 0.04 } else { 0. }
+        - if active_bars < 2. && s.strategy == mixless_protocol::StrategyId::DryCut {
+            0.20 + 0.35 * crate::naturalness::discontinuity_cost(p, a, b)
+        } else if active_bars < 2.
+            && p.transition_mode == Some(mixless_protocol::TransitionMode::PhraseBridge)
+            && s.strategy != mixless_protocol::StrategyId::DropCut
+        {
+            0.10 + 0.25 * crate::naturalness::discontinuity_cost(p, a, b)
         } else {
             0.
         }
@@ -155,7 +170,28 @@ pub(crate) fn overlap_with_reference(
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     let [ra, rb] = reference;
     let mut audible = 0.;
-    for i in 0..(n * 8.) as usize {
+    // A deck has exactly zero power on the flat, fully closed part of
+    // the fader curve. Retain both interpolation brackets at its edges.
+    let span = &p.lanes.xfader.nodes;
+    let mut first = 0;
+    let mut last = (n * 8.) as usize;
+    if span.len() >= 2 {
+        if span[0].1 == -1. {
+            let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+            first = (edge * 8.).floor() as usize;
+        }
+        if span[span.len() - 1].1 == 1. {
+            let edge = span
+                .iter()
+                .rev()
+                .take_while(|v| v.1 == 1.)
+                .last()
+                .unwrap()
+                .0;
+            last = last.min((edge * 8.).ceil() as usize);
+        }
+    }
+    for i in first..last {
         let u = (i as f32 + 0.5) / 8.;
         let heard = crate::level::deck_power(p, a, b, u);
         let normalized = [heard[0] / ra, heard[1] / rb];

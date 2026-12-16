@@ -107,8 +107,8 @@ pub(super) fn paint_sampled(
     let first = (origin * scale).floor() as i32;
     let end = ((origin + span) * scale).ceil() as i32;
     let cpp = (fpp * columns / frames * (step as f64 / scale as f64)) as f32;
-    {
-        window.paint_layer(bounds, |window| {
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        window.paint_layer(|window| {
             for pixel in (first..end).step_by(step) {
                 let start = (pixel as f32 / scale).max(origin);
                 let end = ((pixel + step as i32) as f32 / scale).min(origin + span);
@@ -130,5 +130,5 @@ pub(super) fn paint_sampled(
                 );
             }
         });
-    }
+    });
 }

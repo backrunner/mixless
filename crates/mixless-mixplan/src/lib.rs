@@ -7,7 +7,7 @@ mod instant;
 mod progression;
 #[cfg(test)]
 mod stem_regressions;
-pub use handoff::short_handoff;
+pub use handoff::{quick_mix_out, short_handoff};
 pub use performance::{performance_moves, LiveMoves, PerformanceLane, PerformanceMove};
 mod arrangement;
 mod bridge;
@@ -19,6 +19,7 @@ pub mod constraints;
 mod continuity;
 mod cursor;
 mod drops;
+mod drum_build;
 mod duration;
 mod energy;
 mod experience;
@@ -32,7 +33,9 @@ mod lookahead;
 mod melody;
 mod melody_release;
 mod memo;
+pub use memo::plan_buffer_bytes;
 mod musical;
+mod naturalness;
 pub mod order;
 mod part_routing;
 pub mod performance;
@@ -40,6 +43,7 @@ mod phrasing;
 mod pitch_recovery;
 mod policy;
 mod recovery;
+mod regime;
 mod rhythm;
 mod ride;
 mod scheduling;
@@ -49,6 +53,7 @@ mod send_fx;
 mod smooth;
 mod spectrum;
 mod stem_mix;
+mod tempo_masking;
 mod tempo_recovery;
 mod varispeed;
 mod vocals;
@@ -76,7 +81,7 @@ pub const STRATEGIES: [StrategyId; 9] = [
 #[derive(Debug, Clone)]
 pub struct PlannerOptions {
     /// Match the inaudible incoming deck to the sounding outgoing key, then
-    /// hold it. Search the nearest match within `score::MAX_KEY_SHIFT`.
+    /// hold it. Prefer the same key, then a compatible key within `score::MAX_KEY_SHIFT`.
     pub harmonic_key_shift: bool,
     /// Audition-oriented policy. False preserves the original catalog golden tables.
     pub smooth: bool,
@@ -94,6 +99,11 @@ pub struct PlannerOptions {
     pub stem_playback: bool,
     /// Automatic headline accents require Active; explicit strategies remain available.
     pub live_moves: LiveMoves,
+    /// Recently chosen strategies in the current set (most recent last), used to
+    /// vary transitions musically without repeating headline accents back-to-back.
+    pub recent_strategies: Vec<StrategyId>,
+    /// Directional set energy progression for Best playlist ordering.
+    pub set_arc: order::SetArc,
 }
 impl Default for PlannerOptions {
     fn default() -> Self {
@@ -107,6 +117,8 @@ impl Default for PlannerOptions {
             outgoing_entry_sec: 0.0,
             stem_playback: false,
             live_moves: LiveMoves::Subtle,
+            recent_strategies: Vec::new(),
+            set_arc: order::SetArc::Flow,
         }
     }
 }
@@ -183,46 +195,128 @@ impl Planner {
     }
 
     pub fn plan_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        Self::for_playback(self.standalone(ctx))
+    }
+
+    // Preparation can deduct a tempo cost from a zero-score blend. Keep
+    // signed margins throughout search, lookahead and Best ordering. Only
+    // the exported summary must fit the engine's unit interval.
+    fn for_playback(mut plan: MixPlan) -> MixPlan {
+        if let Some(summary) = &mut plan.summary {
+            if summary.score.is_finite() {
+                summary.score = summary.score.clamp(0., 1.);
+            }
+        }
+        plan
+    }
+
+    // At the end of a set there is no departure forecast, but the same
+    // entrance shortlist can still offer a better sounding key. Keep the
+    // original winner on ties, including missing pitch evidence.
+    fn standalone(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        if !self.options.harmonic_key_shift
+            || !self.options.smooth
+            || self.options.strategy.is_some()
+            || ctx.outgoing.tonal_frames.is_empty()
+            || ctx.incoming.tonal_frames.is_empty()
+        {
+            return self.ranked_next(ctx);
+        }
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
+        let candidates = self.plan_choices(ctx, true);
+        let priority = score::entrance_priority(ctx, &candidates);
+        candidates
+            .into_iter()
+            .rev()
+            .max_by_key(priority)
+            .expect("planner always returns a plan or a failure")
+    }
+
+    fn ranked_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
         self.plan_choices(ctx, false).remove(0)
     }
 
     fn plan_choices(&self, ctx: &PlanContext<'_>, collect: bool) -> Vec<MixPlan> {
         memo::plans(ctx, &self.options, collect, || {
-            with_evidence(ctx, self.options.stem_playback, || {
-                let mut choices = Vec::new();
-                let plan = self.plan_next_base(ctx, collect.then_some(&mut choices), false);
-                choices.retain(|p| {
-                    p.t_in_b != plan.t_in_b
-                        || p.t_out_a != plan.t_out_a
-                        || p.t_end_b != plan.t_end_b
-                });
-                choices.insert(0, plan);
-                choices
-                    .into_iter()
-                    .map(|p| self.finish_plan(ctx, p))
-                    .collect()
-            })
+            self.compute_choices(ctx, collect)
+        })
+    }
+
+    // The cold cost matrix already visits every directed pair at most once.
+    // Its caller holds the playlist session for shared source measurements.
+    // Keep the numeric cost there and avoid cloning the full automation into
+    // the memo reserved for the later lookahead and repair searches.
+    fn compute_choices(&self, ctx: &PlanContext<'_>, collect: bool) -> Vec<MixPlan> {
+        with_evidence(ctx, self.options.stem_playback, || {
+            let mut choices = Vec::new();
+            let plan = self.plan_next_base(ctx, collect.then_some(&mut choices), false);
+            choices.retain(|p| {
+                p.t_in_b != plan.t_in_b || p.t_out_a != plan.t_out_a || p.t_end_b != plan.t_end_b
+            });
+            choices.insert(0, plan);
+            let mut results = Vec::with_capacity(choices.len());
+            for p in choices {
+                self.finish_choices(ctx, p, collect, &mut results);
+            }
+            results
         })
     }
 
     /// Called only after the complete bounded policy failed. Keep its cache
     /// separate by not writing supplemental results into bounded plan memo.
     fn expanded_plan(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
         with_evidence(ctx, self.options.stem_playback, || {
             self.finish_plan(ctx, self.plan_next_base(ctx, None, true))
         })
     }
 
-    fn finish_plan(&self, ctx: &PlanContext<'_>, mut plan: MixPlan) -> MixPlan {
+    fn finish_plan(&self, ctx: &PlanContext<'_>, plan: MixPlan) -> MixPlan {
+        let mut results = Vec::with_capacity(1);
+        self.finish_choices(ctx, plan, false, &mut results);
+        results.pop().unwrap()
+    }
+
+    fn finish_choices(
+        &self,
+        ctx: &PlanContext<'_>,
+        mut plan: MixPlan,
+        collect: bool,
+        results: &mut Vec<MixPlan>,
+    ) {
         stem_mix::arrange(ctx, &mut plan, self.options.stem_playback);
         eq::arrange(ctx, &mut plan);
         send_fx::arrange(ctx, &mut plan);
-        melody_release::arrange(&mut plan, ctx);
-        // Every path ends here, so every lane is clamped to the range the
-        // engine accepts before the plan is handed out.
-        level::sanitize(&mut plan);
-        plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
-        plan
+        let tuning = score::tuning(&plan, ctx);
+        // Prefer the original tuning on ties. Only lookahead needs the
+        // second route, and only when no tonal parts meet in this exchange.
+        let alternative = (collect && tuning == score::Tuning::Either).then(|| plan.clone());
+        let restore = |plan: &mut MixPlan| {
+            plan.lanes.pitch_b = mixless_protocol::Polyline::constant(ctx.offset_b.pitch_semitones);
+            plan.incoming_offset_end.pitch_semitones = ctx.offset_b.pitch_semitones;
+        };
+        if tuning != score::Tuning::Planned {
+            restore(&mut plan);
+        }
+        for mut plan in std::iter::once(plan).chain(alternative) {
+            // A competing lead can be attenuated only after its sounding
+            // pitch is known. Retain that checked envelope and reassess the
+            // remaining overlap without applying the attenuation twice.
+            if melody_release::arrange(&mut plan, ctx)
+                && score::tuning(&plan, ctx) == score::Tuning::Original
+            {
+                restore(&mut plan);
+            }
+            // Every path ends here, so every lane is clamped to the range the
+            // engine accepts before the plan is handed out.
+            level::sanitize(&mut plan);
+            plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
+            results.push(plan);
+        }
     }
 
     fn plan_next_base(
@@ -451,7 +545,7 @@ impl Planner {
             ratio,
             rate_a,
             rate_b,
-            key_score,
+            key_score: score::applied_key_score(key_score, proposed_shift, shift_b),
             shift_b,
             offset_a: ctx.offset_a,
             offset_b: ctx.offset_b,

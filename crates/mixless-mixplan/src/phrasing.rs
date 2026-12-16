@@ -73,14 +73,43 @@ pub(crate) fn vocal_release(t: &TrackAnalysis, sec: f32) -> bool {
     })
 }
 
+fn outer_section_boundary(t: &TrackAnalysis, sec: f32) -> bool {
+    let g = Grid(t);
+    let opening = t
+        .sections
+        .iter()
+        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        .is_some_and(|s| {
+            let d0 = g.sec(g.ceil_bar(s.start_sec));
+            (sec - s.start_sec).abs() < 0.08
+                || (sec - g.sec(g.beat(s.start_sec))).abs() < 0.08
+                || (d0 < s.end_sec - 0.08 && (sec - d0).abs() < 0.08)
+        });
+    let closing = t
+        .sections
+        .iter()
+        .rev()
+        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        .is_some_and(|s| {
+            let d1 = g.sec(g.floor_bar(s.end_sec));
+            (sec - s.end_sec).abs() < 0.08 || (d1 > s.start_sec + 0.08 && (sec - d1).abs() < 0.08)
+        });
+    opening || closing
+}
+
 pub(crate) fn boundary_quality(t: &TrackAnalysis, sec: f32) -> f32 {
     if !t.phrase_boundaries.is_empty() {
-        return t
+        let recorded = t
             .phrase_boundaries
             .iter()
             .filter(|p| (p.time_sec - sec).abs() < 0.08)
             .map(|p| (p.confidence + p.novelty.min(1.) * 0.1).min(1.))
             .fold(0., f32::max);
+        return if outer_section_boundary(t, sec) {
+            recorded.max(0.65)
+        } else {
+            recorded
+        };
     }
     // Legacy/hand-annotated analyses: infer metrical phrases relative to a
     // section's first downbeat, never from the bar feature's array index.
@@ -171,7 +200,7 @@ fn search_points(
         .bars
         .iter()
         .rev()
-        .find(|b| b.rms > 0.001)
+        .find(|b| b.rms > 0.001 && b.section != mixless_protocol::SectionLabel::Silence)
         .map_or(t.duration_sec, |b| b.end_sec.min(t.duration_sec));
     let mut result: Vec<_> = t
         .phrase_boundaries
@@ -179,6 +208,22 @@ fn search_points(
         .filter(|p| p.confidence >= 0.5)
         .map(|p| g.beat(p.time_sec))
         .collect();
+    if out {
+        if let Some(s) = t
+            .sections
+            .iter()
+            .rev()
+            .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        {
+            result.push(g.beat(s.end_sec));
+        }
+    } else if let Some(s) = t
+        .sections
+        .iter()
+        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+    {
+        result.push(g.beat(s.start_sec));
+    }
     let kind = if out {
         mixless_protocol::MixRegionKind::Out
     } else {
@@ -596,5 +641,55 @@ mod entry_tests {
         t.sections[0].label = mixless_protocol::SectionLabel::Intro;
         t.stems = None;
         assert!(!layer_entry(&t, 2.));
+    }
+
+    #[test]
+    fn outer_non_silence_sections_keep_boundary_quality_without_padding_silence() {
+        use mixless_protocol::{PhraseBoundary, Section, SectionLabel as S};
+        for bpm in [90., 128., 175.] {
+            let mut t = crate::stem_regressions::with_stems(crate::tests::track(
+                1,
+                bpm,
+                "5B",
+                S::Intro,
+                32,
+                0.6,
+                0.0,
+            ));
+            let bar = 240. / bpm;
+            t.sections = vec![
+                Section {
+                    start_sec: 0.,
+                    end_sec: 8. * bar,
+                    label: S::Intro,
+                },
+                Section {
+                    start_sec: 8. * bar,
+                    end_sec: 24. * bar,
+                    label: S::Drop,
+                },
+                Section {
+                    start_sec: 24. * bar,
+                    end_sec: 32. * bar,
+                    label: S::Outro,
+                },
+            ];
+            t.phrase_boundaries = vec![
+                PhraseBoundary {
+                    time_sec: 8. * bar,
+                    confidence: 0.8,
+                    novelty: 0.5,
+                },
+                PhraseBoundary {
+                    time_sec: 24. * bar,
+                    confidence: 0.8,
+                    novelty: 0.5,
+                },
+            ];
+            assert!(boundary_quality(&t, 0.) >= 0.65);
+            assert!(boundary_quality(&t, 32. * bar) >= 0.65);
+            assert_eq!(boundary_quality(&t, 4. * bar), 0.);
+            assert!(layer_entry(&t, bar));
+        }
     }
 }

@@ -17,11 +17,11 @@ impl OrderMode {
             Self::Best => "BEST",
         }
     }
-    pub fn next(self) -> Self {
-        match self {
-            Self::Order => Self::Shuffle,
-            Self::Shuffle => Self::Best,
-            Self::Best => Self::Order,
+    pub fn available(automix_active: bool) -> &'static [Self] {
+        if automix_active {
+            &[Self::Order, Self::Shuffle, Self::Best]
+        } else {
+            &[Self::Order, Self::Best]
         }
     }
 }

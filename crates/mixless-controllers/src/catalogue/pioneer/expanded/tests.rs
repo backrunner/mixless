@@ -88,11 +88,10 @@ fn wego_generations_keep_mixer_channels_and_two_band_eq_distinct() {
             route(&mut r, &p, &[0x96, 0x55, 127])[0].target,
             MidiTarget::Pfl { deck: DeckId::B }
         );
-        assert!(
-            !p.bindings
-                .iter()
-                .any(|b| b.target == MidiTarget::Master && b.sets_layer.is_none())
-        );
+        assert!(!p
+            .bindings
+            .iter()
+            .any(|b| b.target == MidiTarget::Master && b.sets_layer.is_none()));
     }
     let p = preset("DDJ-WeGO4");
     assert!(!p.bindings.iter().any(|b| matches!(

@@ -58,7 +58,9 @@ pub enum LibraryError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("audio metadata: {0}")]
-    Metadata(#[from] lofty::error::LoftyError),
+    MetadataParse(#[from] lofty::error::FileParseError),
+    #[error("audio metadata: {0}")]
+    MetadataEncode(#[from] lofty::error::FileEncodingError),
     #[error("sql: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("not found")]
@@ -491,7 +493,10 @@ impl Library {
             params![id.0, hash])? != 1 {
             return Err(LibraryError::NotFound);
         }
-        tx.execute("DELETE FROM track_analysis WHERE track_id=?1", [id.0])?;
+        tx.execute(
+            "DELETE FROM track_analysis WHERE track_id=?1 AND content_hash!=?2",
+            params![id.0, hash],
+        )?;
         tx.commit()?;
         Ok(())
     }

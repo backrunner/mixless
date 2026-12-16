@@ -71,7 +71,7 @@ fn automix_gain_measures_correlated_sum_and_leaves_cancellation_alone() {
 }
 
 #[test]
-fn automix_gain_preserves_plan_and_master_edits_cancel_only_compensation() {
+fn automix_gain_preserves_plan_and_compensation_across_master_edits() {
     let mut original = String::new();
     let engine = fixture_plan(true, None, true, DeckId::B, |p| {
         original = format!("{p:?}");
@@ -81,19 +81,30 @@ fn automix_gain_preserves_plan_and_master_edits_cancel_only_compensation() {
     assert_eq!(outgoing, DeckId::B);
     assert_eq!(format!("{plan:?}"), original);
     engine.render_offline(4 * SR as usize);
-    assert!(engine.snapshot().decks[0].automix_gain_db > 0.);
-    engine.dispatch(Command::SetMasterGain { db: -2. }).unwrap();
-    engine.render_offline(SR as usize);
-    let snapshot = engine.snapshot();
-    assert!(snapshot.automix_on);
-    assert!(snapshot.decks.iter().all(|d| d.automix_gain_db == 0.));
-    assert_eq!(
-        format!(
-            "{:?}",
-            engine.automix_plan(snapshot.automix_plan_id).unwrap().1
-        ),
-        original
-    );
+    let before = engine.snapshot().decks[0].automix_gain_db;
+    assert!(before > 0.);
+    let mut chain = mixless_protocol::MasterChainSettings::default();
+    chain.eq_enabled = true;
+    chain.eq[2].gain_db = 1.5;
+    for cmd in [
+        Command::SetMaster { value: 0.35 },
+        Command::SetMasterGain { db: -2. },
+        Command::SetMasterChain { settings: chain },
+    ] {
+        engine.dispatch(cmd).unwrap();
+        engine.render_offline(SR as usize / 4);
+        let snapshot = engine.snapshot();
+        assert!(snapshot.automix_on);
+        assert!(!snapshot.automix_modified);
+        assert!(snapshot.decks[0].automix_gain_db > 0.);
+        assert_eq!(
+            format!(
+                "{:?}",
+                engine.automix_plan(snapshot.automix_plan_id).unwrap().1
+            ),
+            original
+        );
+    }
 }
 
 #[test]
@@ -140,18 +151,38 @@ fn observed_playback_is_sample_identical_with_stems_pitch_filters_fx_and_master(
 }
 
 #[test]
-fn prepared_gain_is_invalidated_by_changes_before_publication() {
+fn prepared_gain_survives_master_edits_but_invalidates_on_deck_signal_changes() {
     let engine = fixture(true, None, true, DeckId::A);
+    engine.dispatch(Command::SetMaster { value: 0.0 }).unwrap();
     let plan = engine
         .automix_plan(engine.snapshot().automix_plan_id)
         .unwrap()
         .1;
     let prepared = engine.prepare_plan_on((*plan).clone(), DeckId::A).unwrap();
     engine.dispatch(Command::SetMasterGain { db: -3. }).unwrap();
+    engine.dispatch(Command::SetMaster { value: 0.7 }).unwrap();
     engine.commit_plan(prepared).unwrap();
     engine.render_offline(4 * SR as usize);
     let snap = engine.snapshot();
-    assert!(snap.automix_on);
+    assert!(snap.automix_on && !snap.automix_modified);
+    assert!(snap.decks[1].automix_gain_db > 0.);
+
+    let engine = fixture(true, None, true, DeckId::A);
+    let plan = engine
+        .automix_plan(engine.snapshot().automix_plan_id)
+        .unwrap()
+        .1;
+    let prepared = engine.prepare_plan_on((*plan).clone(), DeckId::A).unwrap();
+    engine
+        .dispatch(Command::SetDeckLimiterGain {
+            deck: DeckId::A,
+            db: -3.,
+        })
+        .unwrap();
+    engine.commit_plan(prepared).unwrap();
+    engine.render_offline(4 * SR as usize);
+    let snap = engine.snapshot();
+    assert!(snap.automix_on && !snap.automix_modified);
     assert!(snap.decks.iter().all(|d| d.automix_gain_db == 0.));
 }
 

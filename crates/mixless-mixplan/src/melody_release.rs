@@ -4,6 +4,7 @@
 //! crossfade. Retain the tail and reveal the new bed while the opposing tonal
 //! parts are closed. Source clocks and the other six parts stay fixed; this
 //! does not create new overlap between unrelated keys.
+mod counterline;
 use crate::PlanContext;
 use mixless_protocol::{MixPlan, TransitionMode};
 
@@ -26,8 +27,9 @@ fn parts(p: &MixPlan, u: f32) -> [[f32; 4]; 2] {
     })
 }
 
-pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
-    let Some(s) = &p.summary else { return };
+/// Returns whether a pitch-dependent counterline attenuation was applied.
+pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) -> bool {
+    let Some(s) = &p.summary else { return false };
     if s.length_bars < 4
         || p.transition_mode != Some(TransitionMode::BeatBlend)
         || !p.requires_stems
@@ -43,7 +45,7 @@ pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
         || p.insert_a.is_some()
         || p.send_fx.is_some()
     {
-        return;
+        return false;
     }
     if let Some(candidate) = refine(p) {
         if crate::foreground::preserved(&candidate, ctx) {
@@ -56,6 +58,7 @@ pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>) {
     for deck in 0..2 {
         search(p, ctx, deck);
     }
+    counterline::arrange(p, ctx)
 }
 
 fn refine(p: &MixPlan) -> Option<MixPlan> {

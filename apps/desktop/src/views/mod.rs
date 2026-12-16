@@ -3,6 +3,7 @@ mod audio;
 mod automix;
 #[cfg(debug_assertions)]
 pub(crate) use automix::preview::run as preview_automix;
+pub(crate) mod cached;
 pub mod deck;
 mod ellipsized_text;
 pub mod library;
@@ -28,6 +29,7 @@ impl gpui::Render for TextTip {
             .py_1()
             .rounded(px(4.))
             .bg(theme::PANEL_RAISED)
+            .font_family(theme::FONT_UI)
             .text_size(px(11.))
             .text_color(theme::TEXT)
             .whitespace_normal()

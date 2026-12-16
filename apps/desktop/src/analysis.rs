@@ -49,34 +49,39 @@ pub struct PreparedTrack {
     pub wave: Arc<mixless_protocol::Waveform>,
     // Cached stream-hash of `analysis` JSON; invalidated automatically whenever
     // a new `PreparedTrack` is constructed (reanalysis or stem enhancement).
-    pub(crate) evidence_hash: Arc<OnceLock<u64>>,
+    pub(crate) evidence_hash: Arc<OnceLock<Result<[u8; 32], String>>>,
 }
 
 impl PreparedTrack {
-    pub(crate) fn evidence_hash(&self) -> Result<u64, String> {
-        if let Some(&hash) = self.evidence_hash.get() {
-            return Ok(hash);
-        }
-        let hash = hash_analysis(&self.analysis)?;
-        Ok(*self.evidence_hash.get_or_init(|| hash))
+    pub(crate) fn evidence_hash(&self) -> Result<[u8; 32], String> {
+        self.evidence_hash
+            .get_or_init(|| hash_analysis(&self.analysis))
+            .clone()
     }
 }
 
-pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<u64, String> {
-    use std::hash::Hasher;
-    struct Sink(std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for Sink {
+// Playback, directional pair costs and complete orders share a single
+// stable digest of immutable analysis data. Buffer the serializer's small
+// writes without retaining the full JSON payload.
+pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    struct Sink(Sha256);
+    impl Write for Sink {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.write(data);
+            self.0.update(data);
             Ok(data.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut sink = Sink(Default::default());
-    serde_json::to_writer(&mut sink, analysis).map_err(|e| e.to_string())?;
-    Ok(sink.0.finish())
+    let mut sink = Sink(Sha256::new());
+    let mut writer = std::io::BufWriter::new(&mut sink);
+    serde_json::to_writer(&mut writer, analysis).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(sink.0.finalize().into())
 }
 
 #[derive(Default)]
@@ -222,6 +227,12 @@ impl AnalysisJobs {
             .cloned()
     }
 
+    pub fn playback_hash_matches(&self, deck: DeckId, hash: &str) -> bool {
+        self.playback_revision.lock().expect("source revision")[deck.index()]
+            .as_ref()
+            .is_some_and(|(_, current)| current == hash)
+    }
+
     pub fn forget(&self, id: TrackId) {
         self.epoch(id).fetch_add(1, Ordering::AcqRel);
         self.prepared
@@ -275,7 +286,8 @@ pub fn schedule(core: &std::sync::Arc<AppCore>, tracks: &[Track]) {
                         break;
                     };
                     let Some(core) = core.upgrade() else { break };
-                    if prepare(&core, id).is_ok() {
+                    if let Ok(prepared) = prepare(&core, id) {
+                        let _ = reanalysis::update_loaded(&core, &prepared, true);
                         deep::schedule(&core, id);
                         crate::automix::refresh_previews(&core);
                     }
@@ -432,7 +444,6 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     } else {
         None
     };
-    let refresh_cues = cached.is_none();
     let cached_wave = core.library.load_waveform(id).ok().flatten();
     let (analysis, wave) = if let (Some(analysis), Some(wave)) = (&cached, &cached_wave) {
         (analysis.clone(), Arc::new(wave.clone()))
@@ -468,11 +479,13 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     if track.content_hash != hash || !track.analyzed {
         return Err("Track revision changed during analysis".into());
     }
-    if refresh_cues
-        || !core
-            .library
-            .automatic_cues_current(id)
-            .map_err(|e| e.to_string())?
+    // Automatic cues are versioned independently of ANALYSIS_VERSION. Reanalyzing
+    // for a newer analysis version must never overwrite user cues or resurrect
+    // cleared cue slots once automatic cues have been generated for this track.
+    if !core
+        .library
+        .automatic_cues_current(id)
+        .map_err(|e| e.to_string())?
     {
         core.library
             .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
@@ -480,19 +493,46 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     }
     core.library.write_track_metadata_if_possible(id);
     let track = core.library.get_track(id).map_err(|e| e.to_string())?;
+    if track.content_hash != hash {
+        // Tag writeback verified the audio stream is unchanged; keep loaded deck
+        // revisions in sync so in-flight loads and reanalysis refreshes still match.
+        let mut revisions = core
+            .analysis
+            .playback_revision
+            .lock()
+            .expect("source revision");
+        for slot in revisions.iter_mut().flatten() {
+            if slot.1 == hash {
+                slot.1 = track.content_hash.clone();
+            }
+        }
+    }
     let prepared = PreparedTrack {
         track,
         analysis: Arc::new(analysis),
         wave,
         evidence_hash: Arc::new(OnceLock::new()),
     };
+    replace_cached(core, &prepared);
+    Ok(prepared)
+}
+
+fn replace_cached(core: &AppCore, prepared: &PreparedTrack) {
+    // A sequential forecast followed by staging from the top evicts every
+    // upcoming entry if the working set wraps the FIFO. Keep a typical set
+    // of analysis + waveform data, never PCM. The dense features scale with
+    // duration, so budget long recordings separately from the track count.
+    const TRACK_LIMIT: usize = 32;
+    const SECONDS_LIMIT: f32 = 2. * 60. * 60.;
     let mut cache = core.analysis.prepared.lock().expect("prepared cache");
-    cache.retain(|p| p.track.id != id);
+    cache.retain(|p| p.track.id != prepared.track.id);
     cache.push_back(prepared.clone());
-    while cache.len() > 8 {
+    while cache.len() > 1
+        && (cache.len() > TRACK_LIMIT
+            || cache.iter().map(|p| p.analysis.duration_sec).sum::<f32>() > SECONDS_LIMIT)
+    {
         cache.pop_front();
     }
-    Ok(prepared)
 }
 
 /// Verify the decoded revision before the short publication lock. Cancelling
@@ -642,6 +682,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forecast_cache_is_bounded_by_track_count_and_audio_duration() {
+        let (_dir, core, tracks) = crate::automix::tests::fixture();
+        let mut p = prepare(&core, tracks[0]).unwrap();
+        Arc::make_mut(&mut p.analysis).duration_sec = 180.;
+        for i in 1..=33 {
+            p.track.id = TrackId(i);
+            replace_cached(&core, &p);
+        }
+        let cached = |id| {
+            core.analysis
+                .cached_prepared(TrackId(id), &p.track.content_hash)
+        };
+        assert!(cached(1).is_none());
+        assert!(cached(2).is_some());
+        assert!(cached(33).is_some());
+        Arc::make_mut(&mut p.analysis).duration_sec = 7200.;
+        replace_cached(&core, &p);
+        assert!(cached(32).is_none());
+        assert_eq!(cached(33).unwrap().analysis.duration_sec, 7200.);
+        core.analysis.forget(p.track.id);
+        assert!(cached(33).is_none());
+    }
+
+    #[test]
     fn preparation_waits_for_work_but_not_terminal_failures() {
         let (_dir, core, tracks) = crate::automix::tests::fixture();
         let id = tracks[0];
@@ -739,6 +803,51 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|c| c.index != index)
+        );
+    }
+
+    #[test]
+    fn analysis_version_reanalysis_keeps_manual_cues_cleared_slots_and_sample_rate() {
+        let (_dir, core, tracks) = crate::automix::tests::fixture();
+        let id = tracks[0];
+        let hash = core.library.get_track(id).unwrap().content_hash;
+        let auto_index = core.library.cues(id).unwrap()[0].index;
+        core.library.clear_cue(id, auto_index).unwrap();
+        core.library
+            .set_cue(id, 5, 96_000, mixless_protocol::CueKind::In, true)
+            .unwrap();
+        // Simulate an older ANALYSIS_VERSION in SQLite: prepare must reanalyze
+        // the audio without dropping the user's cue or recreating cleared slots.
+        let mut stale = (*prepare(&core, id).unwrap().analysis).clone();
+        stale.track_id = id;
+        core.library
+            .save_analysis(&stale, &hash, mixless_analyze::ANALYSIS_VERSION - 1)
+            .unwrap();
+        core.analysis.forget(id);
+
+        // Even while begin_analysis marks the track unanalyzed for the same
+        // file hash, cue_sample_rate stays available so saved cues stay visible.
+        core.library.begin_analysis(id, &hash).unwrap();
+        assert_eq!(core.library.cue_sample_rate(id).unwrap(), Some(48_000));
+
+        prepare(&core, id).unwrap();
+        assert!(
+            core.library
+                .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
+                .unwrap()
+                .is_some()
+        );
+        let cues = core.library.cues(id).unwrap();
+        assert!(
+            cues.iter().any(|c| c.index == 5
+                && c.frame == 96_000
+                && c.kind == mixless_protocol::CueKind::In
+                && c.user_set),
+            "manual cue lost during reanalysis: {cues:?}"
+        );
+        assert!(
+            cues.iter().all(|c| c.index != auto_index),
+            "cleared slot was recreated on ANALYSIS_VERSION bump: {cues:?}"
         );
     }
 

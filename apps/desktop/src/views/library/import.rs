@@ -34,7 +34,7 @@ impl UiState {
                     .text_color(theme::MUTED),
             )
             .on_click(move |_ev, window, cx| {
-                window.blur();
+                window.blur(cx);
                 close_state.update(cx, |s, cx| {
                     s.show_import_modal = false;
                     cx.notify();
@@ -65,7 +65,7 @@ impl UiState {
                     spotify_state.update(cx, |s, cx| {
                         if !s.url.trim().is_empty() {
                             s.import_spotify(s.url.trim().to_string());
-                            s.keyboard_focus.focus(window);
+                            s.keyboard_focus.focus(window, cx);
                             cx.notify();
                         }
                     });
@@ -88,7 +88,7 @@ impl UiState {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, window, cx| {
-                    s.keyboard_focus.focus(window);
+                    s.keyboard_focus.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -201,7 +201,7 @@ impl UiState {
                 .justify_center()
                 .bg(gpui::rgba(0x000000b8))
                 .on_click(move |_ev, window, cx| {
-                    window.blur();
+                    window.blur(cx);
                     dismiss_state.update(cx, |s, cx| {
                         s.show_import_modal = false;
                         cx.notify();

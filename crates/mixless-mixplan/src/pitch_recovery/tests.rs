@@ -43,6 +43,7 @@ fn source() -> TrackAnalysis {
                 drum_low_onset: 0.,
                 vocal_activity: 0.,
                 note_chroma: [0.; 12],
+                ..Default::default()
             })
             .collect(),
     });

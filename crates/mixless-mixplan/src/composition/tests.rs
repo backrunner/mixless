@@ -1,4 +1,6 @@
 use super::*;
+mod early_exchange;
+mod harmonic_exchange;
 
 #[test]
 fn distinct_rests_survive_dense_placements_in_one_breath() {
@@ -1111,12 +1113,13 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
                         reference,
                         16.,
                         manual,
-                        &voices,
+                        &[&voices[0], &voices[1]],
                         0.,
                         6.,
-                        samples.as_deref(),
+                        || samples.as_deref(),
                         &duration_reward,
                         parallel,
+                        None,
                     )
                     .into_iter()
                     .map(|c| {
@@ -1136,3 +1139,116 @@ fn seed_workers_keep_every_ordered_shape_and_exact_cost() {
         assert!(count > 10, "exercise distinct viable schedules");
     });
 }
+
+#[test]
+fn short_blend_deficit_preserves_pruning_lower_bound_and_exempts_manual_or_four_bar_overlaps() {
+    for n in [4., 8., 16.] {
+        // Counterexamples: >=4 audible bars or manual cues incur zero deficit.
+        assert_eq!(short_blend_deficit(4.0, n, false), 0.0);
+        assert_eq!(short_blend_deficit(8.0, n, false), 0.0);
+        assert_eq!(short_blend_deficit(1.5, n, true), 0.0);
+
+        // Positive cases: <4 audible bars incurs nonnegative deficit, monotonically
+        // non-increasing in audible bars so `upper >= overlap` => `deficit(upper) <= deficit(overlap)`.
+        assert!(short_blend_deficit(1.5, n, false) > short_blend_deficit(3.0, n, false));
+        assert!(short_blend_deficit(3.0, n, false) > 0.0);
+        for step in 0..=40 {
+            let overlap = step as f32 * 0.1;
+            for extra in 0..=20 {
+                let upper = overlap + extra as f32 * 0.1;
+                assert!(
+                    short_blend_deficit(upper, n, false)
+                        <= short_blend_deficit(overlap, n, false) + 1e-7
+                );
+            }
+        }
+    }
+    assert_eq!(short_blend_deficit(1.0, 2.0, false), 0.0);
+}
+
+#[cfg(not(feature = "trace"))]
+mod source_reuse;
+
+#[test]
+fn projected_controls_match_curve_sampling_on_and_between_knots() {
+    use crate::level::{self, routed};
+    let (a, b, plan) = fixture(1.);
+    let context = ctx(&a, &b);
+    let frames = evidence::frames(&plan, &context).unwrap();
+    let prepared = render::Prepared::new(&plan, &context, &frames, 16.);
+    let mut buffers = render::Scratch::default();
+    for start in [1., 1.09375, 2.0f32.next_down(), 3.12345] {
+        let mut p = plan.clone();
+        let mut shape = [[Fade { start: 5., end: 9. }; 4]; 2];
+        shape[1][1] = Fade { start: 0., end: 1. };
+        shape[0][1] = Fade {
+            start: 9.,
+            end: 10.,
+        };
+        shape[1][0] = Fade { start, end: 5. };
+        shape[0][0] = Fade { start: 4., end: 4. };
+        render::apply_prepared_compact(&mut p, &frames, &shape, &prepared, &mut buffers).unwrap();
+        let rows = &buffers.projection;
+        assert!(rows.get(0.).is_none() && rows.get(16.).is_none());
+        assert!(rows.get(0.375).is_some());
+        assert!(rows.get(0.375f32.next_up()).is_none());
+        let measure = || {
+            let samples = (0..=16 * 32)
+                .rev()
+                .flat_map(|i| {
+                    let u = i as f32 / 32.;
+                    [u, u.next_up()]
+                })
+                .map(|u| {
+                    let power = level::deck_power(&p, &a, &b, u);
+                    let fg = level::foreground_power(&p, &a, &b, u).unwrap();
+                    (
+                        power.map(f32::to_bits),
+                        fg.0.map(f32::to_bits),
+                        fg.1.map(f32::to_bits),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (samples, crate::experience::arrival_debt(&p, &b).to_bits())
+        };
+        let expected = measure();
+        let projected = routed::with_projection(
+            &p,
+            &a,
+            &b,
+            Some(routed::SourceGrid::new(&p, &a, &b)),
+            Some(rows.clone()),
+            || {
+                assert!(routed::projection(&p.clone()).is_none());
+                let result = measure();
+                routed::with_plan(&p, &a, &b, || assert!(routed::projection(&p).is_none()));
+                assert!(routed::projection(&p).is_some());
+                result
+            },
+        );
+        assert!(routed::projection(&p).is_none());
+        for (i, (expected, got)) in expected.0.iter().zip(&projected.0).enumerate() {
+            assert_eq!(expected, got, "fade {start} sample {i}");
+        }
+        assert_eq!(expected.1, projected.1);
+    }
+}
+
+#[test]
+fn an_unresolved_vocal_window_never_reaches_the_clock() {
+    let (a, b, mut p) = fixture(1.);
+    let context = ctx(&a, &b);
+    let frames = evidence::frames(&p, &context).unwrap();
+    let prepared = render::Prepared::new(&p, &context, &frames, 16.);
+    let mut buffers = render::Scratch::default();
+    let mut shape = [[Fade { start: 3., end: 4. }; 4]; 2];
+    shape[1][0] = Fade {
+        start: f32::INFINITY,
+        end: f32::INFINITY,
+    };
+    assert!(
+        render::apply_prepared_compact(&mut p, &frames, &shape, &prepared, &mut buffers).is_none()
+    );
+    assert!(render::apply_prepared(&mut p, &frames, &shape, &prepared, &mut buffers).is_none());
+}
+mod screening_tests;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Error, StorageFormat, storage::RATE};
+use crate::{storage::RATE, Error, StorageFormat};
 use std::path::Path;
 
 #[test]
@@ -142,10 +142,9 @@ fn flac_block_boundaries_retain_full_scale_stereo_pcm() {
         let path = dir.path().join("blocks.flac");
         let gain = write(&path, &pcm, StorageFormat::Flac, &|| true).unwrap();
         let decoded = read(&path, StorageFormat::Flac, frames as u64, gain, &|| true).unwrap();
-        assert!(
-            pcm.iter()
-                .zip(decoded)
-                .all(|(a, b)| (a - b).abs() <= gain / 16777216.)
-        );
+        assert!(pcm
+            .iter()
+            .zip(decoded)
+            .all(|(a, b)| (a - b).abs() <= gain / 16777216.));
     }
 }

@@ -15,6 +15,7 @@ struct TrackPeaksInner {
     ranges: OnceLock<Windows>,
     units: OnceLock<Windows>,
     major: OnceLock<Windows>,
+    suspensions: OnceLock<Windows>,
 }
 
 /// Immutable per-track peak evidence safe to share across workers within a
@@ -29,6 +30,7 @@ impl TrackPeaks {
             ranges: OnceLock::new(),
             units: OnceLock::new(),
             major: OnceLock::new(),
+            suspensions: OnceLock::new(),
         }))
     }
 }
@@ -123,6 +125,20 @@ pub(super) fn cached_major_peaks(
     compute: fn(&TrackAnalysis) -> Windows,
 ) -> Windows {
     with_track(t, |p| p.major.get_or_init(|| compute(t)).clone()).unwrap_or_else(|| compute(t))
+}
+
+pub(super) fn cached_drop_suspension(
+    t: &TrackAnalysis,
+    sec: f32,
+    compute: fn(&TrackAnalysis) -> Windows,
+) -> Option<Option<(f32, f32)>> {
+    with_track(t, |p| {
+        p.suspensions
+            .get_or_init(|| compute(t))
+            .iter()
+            .copied()
+            .find(|&(start, end)| sec >= start - 0.05 && sec < end - 0.05)
+    })
 }
 
 /// Sustained, two-sided arrangement retreat with a surviving rhythmic or tonal

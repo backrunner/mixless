@@ -13,6 +13,10 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../resources/icons/repeat.svg"),
     ),
     (
+        "icons/restore.svg",
+        include_bytes!("../resources/icons/restore.svg"),
+    ),
+    (
         "icons/shuffle.svg",
         include_bytes!("../resources/icons/shuffle.svg"),
     ),

@@ -2,20 +2,22 @@
 //! Keep the existing native/held alternatives through musical ranking. Only
 //! their future forecasts may be deduplicated, by exact carried state.
 use super::carried_offset;
-use crate::PlanContext;
+use crate::{score::Alignment, PlanContext};
 use mixless_protocol::MixPlan;
 
 pub(super) fn choose(
     ctx: &PlanContext<'_>,
+    harmonic: bool,
     mut candidates: Vec<MixPlan>,
     alternatives: [MixPlan; 2],
     mut prepare: impl FnMut(&mut MixPlan),
-    forecast: impl Fn(&MixPlan) -> f32 + Sync,
+    forecast: impl Fn(&MixPlan) -> Option<f32> + Sync,
 ) -> MixPlan {
     candidates.extend(alternatives);
     for p in &mut candidates {
         prepare(p);
     }
+    let priority = harmonic.then(|| crate::score::entrance_priority(ctx, &candidates));
     let mut best = candidates.remove(0);
     let current = |p: &MixPlan| {
         crate::order::audible_cost(p, ctx.outgoing, ctx.incoming, 0., 0.) + carried_offset(p, ctx)
@@ -28,19 +30,27 @@ pub(super) fn choose(
             p.incoming_offset_end.pitch_semitones.to_bits(),
         ]
     };
+    let alignment = |p: &MixPlan| {
+        priority
+            .as_ref()
+            .map_or(Alignment::Unconfirmed, |rank| rank(p))
+    };
     let best_current = current(&best);
+    let mut best_fit = alignment(&best);
     let best_key = key(&best);
-    let metas: Vec<(f32, [u32; 4])> = candidates.iter().map(|p| (current(p), key(p))).collect();
+    let metas: Vec<_> = candidates
+        .iter()
+        .map(|p| (current(p), key(p), alignment(p)))
+        .collect();
     // Equal carried state implies an identical departure forecast. If every
     // alternative already costs at least as much now, none can improve the
     // result after adding that same nonnegative future cost. This also avoids
     // forecasting a sole route merely because it has duplicate representations.
     if best.failure_reason.is_none()
         && best_current.is_finite()
-        && candidates
-            .iter()
-            .zip(&metas)
-            .all(|(p, &(c, k))| p.failure_reason.is_some() || (k == best_key && c >= best_current))
+        && candidates.iter().zip(&metas).all(|(p, &(c, k, fit))| {
+            p.failure_reason.is_some() || (k == best_key && c >= best_current && fit <= best_fit)
+        })
     {
         return best;
     }
@@ -51,15 +61,18 @@ pub(super) fn choose(
         } else {
             let future = forecast(&best);
             forecasts.push((best_key, future));
-            best_current + 0.5 * future
+            if harmonic && future.is_none() {
+                best_fit = Alignment::Unavailable;
+            }
+            best_current + 0.5 * future.unwrap_or(1.5)
         };
         // The first complete cost bounds useful forecasts. Remaining
         // departures are independent; compute each distinct carried state
         // once, then retain the original pruning, reduction and tie order.
         // Speculation is bounded by the existing entrance shortlist.
         let mut pending = Vec::new();
-        for (p, &(c, k)) in candidates.iter().zip(&metas) {
-            if p.failure_reason.is_some() || c >= best_cost {
+        for (p, &(c, k, fit)) in candidates.iter().zip(&metas) {
+            if p.failure_reason.is_some() || fit < best_fit || (fit == best_fit && c >= best_cost) {
                 continue;
             }
             if !forecasts.iter().any(|(old, _)| *old == k)
@@ -74,8 +87,11 @@ pub(super) fn choose(
         } else {
             crate::order::parallel::map(pending.len(), compute)
         });
-        for (candidate, (cost, k)) in candidates.into_iter().zip(metas) {
-            if cost >= best_cost || candidate.failure_reason.is_some() {
+        for (candidate, (cost, k, fit)) in candidates.into_iter().zip(metas) {
+            if candidate.failure_reason.is_some()
+                || fit < best_fit
+                || (fit == best_fit && cost >= best_cost)
+            {
                 continue;
             }
             let future = forecasts
@@ -83,9 +99,17 @@ pub(super) fn choose(
                 .find(|(old, _)| *old == k)
                 .expect("eligible departure was forecast")
                 .1;
-            let cost = cost + 0.5 * future;
-            if cost < best_cost - 0.0001 {
+            // A key match cannot strand the next deck. Compare musical
+            // costs within each reachable tier, retaining stable ties.
+            let fit = if harmonic && future.is_none() {
+                Alignment::Unavailable
+            } else {
+                fit
+            };
+            let cost = cost + 0.5 * future.unwrap_or(1.5);
+            if fit > best_fit || (fit == best_fit && cost < best_cost - 0.0001) {
                 best = candidate;
+                best_fit = fit;
                 best_cost = cost;
             }
         }

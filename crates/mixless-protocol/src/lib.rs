@@ -34,8 +34,9 @@ pub use models::{
     ModelArtifact, STEM_MODELS, STEM_NOTES, STEM_SEPARATOR, STEM_SEPARATORS, STEM_SEPARATOR_HASH,
 };
 pub use phrases::{
-    drop_suspension, main_peak, major_peaks, peak_ranges, peak_units, percussion_release,
-    relative_recoveries, released_peak, PeakEvidence, PeakScope, TrackPeaks,
+    automatic_mix_points, drop_suspension, main_peak, major_peaks, peak_ranges, peak_units,
+    percussion_release, relative_recoveries, released_peak, MixCuePoints, PeakEvidence, PeakScope,
+    TrackPeaks,
 };
 pub use snapshot::*;
 pub use stems::*;

@@ -236,12 +236,12 @@ fn request_budgets_scale_without_unbounded_allocation() {
     let small = Limits::for_tracks(2);
     let large = Limits::for_tracks(29);
     assert_eq!(small.entries, 256);
-    assert_eq!(small.bytes, 64 * 1024 * 1024);
+    assert_eq!(small.bytes, 16 * 1024 * 1024);
     assert!(large.entries >= 29 * 28);
     assert!(large.bytes > small.bytes);
     let huge = Limits::for_tracks(usize::MAX);
     assert_eq!(huge.entries, 8192);
-    assert_eq!(huge.bytes, 512 * 1024 * 1024);
+    assert_eq!(huge.bytes, 64 * 1024 * 1024);
 }
 
 #[test]
@@ -263,4 +263,108 @@ fn per_track_caches_are_isolated_from_foreign_and_edited_analyses() {
     let session = Session::new(&[&a]);
     let _scope = session.enter();
     assert_eq!(bar_floor(&a, |_| 0.789), 0.789);
+}
+
+#[cfg(not(feature = "trace"))]
+#[test]
+fn schedules_belong_only_to_the_same_generated_blend() {
+    use crate::score::Tonality;
+    let (a, b) = (track(1), track(2));
+    let mut ctx = context(&a, &b);
+    let mut plan = MixPlan {
+        handoff_bar: Some(4.),
+        ..Default::default()
+    };
+    let grid = [16., 48., 0., 8., 1.];
+    let make = |ctx: &PlanContext<'_>, plan: &MixPlan| {
+        Blend::new(ctx, plan, grid, false, Tonality::Compatible, 1.).unwrap()
+    };
+    {
+        let session = Session::new(&[&a, &b]);
+        let _scope = session.enter();
+        make(&ctx, &plan).remember(Default::default());
+        assert!(make(&ctx, &plan).lookup().is_some());
+        assert!(
+            Blend::new(&ctx, &plan, grid, false, Tonality::Compatible, 0.5)
+                .unwrap()
+                .lookup()
+                .is_none()
+        );
+        plan.incoming_varispeed = true;
+        assert!(Blend::new(&ctx, &plan, grid, false, Tonality::Compatible, 1.).is_none());
+        plan.incoming_varispeed = false;
+        assert!(
+            Blend::new(&ctx, &plan, grid, true, Tonality::Compatible, 1.)
+                .unwrap()
+                .lookup()
+                .is_none()
+        );
+        assert!(Blend::new(&ctx, &plan, grid, false, Tonality::Conflict, 1.)
+            .unwrap()
+            .lookup()
+            .is_none());
+        for i in 0..grid.len() {
+            let mut other = grid;
+            other[i] += 0.25;
+            assert!(
+                Blend::new(&ctx, &plan, other, false, Tonality::Compatible, 1.)
+                    .unwrap()
+                    .lookup()
+                    .is_none()
+            );
+        }
+        ctx.offset_a.rate = 1.01;
+        assert!(make(&ctx, &plan).lookup().is_none());
+        ctx.offset_a = Default::default();
+        plan.incoming_offset_end.pitch_semitones = 1.;
+        assert!(make(&ctx, &plan).lookup().is_none());
+        plan.incoming_offset_end = Default::default();
+        plan.handoff_bar = Some(5.);
+        assert!(make(&ctx, &plan).lookup().is_none());
+        plan.handoff_bar = Some(4.);
+    }
+    let session = Session::new(&[&a, &b]);
+    let _scope = session.enter();
+    assert!(make(&ctx, &plan).lookup().is_none());
+    ctx.cues_in = &[Cue {
+        index: 0,
+        kind: CueKind::In,
+        user_set: true,
+        frame: 123,
+    }];
+    assert!(Blend::new(&ctx, &plan, grid, false, Tonality::Compatible, 1.).is_none());
+}
+
+#[test]
+#[cfg(not(feature = "trace"))]
+fn groove_evidence_is_bound_to_the_exact_interval_and_session() {
+    use crate::memo::{groove, Session};
+    let t = crate::tests::track(
+        1,
+        120.,
+        "8A",
+        mixless_protocol::SectionLabel::Intro,
+        16,
+        0.7,
+        0.4,
+    );
+    let other = t.clone();
+    let range = (1., 8.);
+    let value = Some(([0.; 12], 0.5));
+    {
+        let session = Session::new(&[&t, &other]);
+        let _scope = session.enter();
+        assert_eq!(groove(&t, range, |_, _, _| value), value);
+        assert_eq!(groove(&t, range, |_, _, _| panic!("miss")), value);
+        assert_eq!(groove(&t, (1., 8f32.next_up()), |_, _, _| None), None);
+        assert_eq!(groove(&t, (1f32.next_down(), 8.), |_, _, _| None), None);
+        assert_eq!(groove(&other, range, |_, _, _| None), None);
+        assert_eq!(
+            groove(&other, range, |_, _, _| panic!("missing evidence lost")),
+            None
+        );
+    }
+    let session = Session::new(&[&t]);
+    let _scope = session.enter();
+    assert_eq!(groove(&t, range, |_, _, _| None), None);
 }

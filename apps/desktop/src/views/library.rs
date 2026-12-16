@@ -467,7 +467,7 @@ impl UiState {
                                     .text_color(theme::MUTED)
                                     .child(dur),
                             )
-                            .children(status::stem_badge(stem_statuses.get(&t.id)))
+                            .children(status::stem_badge(t.id, stem_statuses.get(&t.id)))
                             .children([false, true].map(|after| {
                                 drag::drop_target(
                                     track_state.clone(),
@@ -528,7 +528,7 @@ impl UiState {
                     rows
                 },
             )
-            .track_scroll(self.track_scroll.clone())
+            .track_scroll(&self.track_scroll)
             .on_drop(move |drag: &TrackDrag, _, cx| {
                 // Rows consume their own drops; unused space below the rows
                 // appends to the list without requiring a tiny final target.

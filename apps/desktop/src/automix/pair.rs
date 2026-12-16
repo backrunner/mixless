@@ -45,6 +45,7 @@ pub(super) fn scheduled_pair(
         following,
         None,
         stem_playback,
+        &core.mix_preparation.recent_strategies(),
     )
 }
 
@@ -60,6 +61,7 @@ pub(super) fn scheduled_pair_with_following(
     following: Option<TrackId>,
     following_prepared: Option<&crate::analysis::PreparedTrack>,
     stem_playback: bool,
+    recent_strategies: &[mixless_protocol::StrategyId],
 ) -> Result<ScheduledPair, String> {
     // Track-level IN/OUT markers constrain the corresponding side only.
     let ca: Vec<_> = core
@@ -111,7 +113,10 @@ pub(super) fn scheduled_pair_with_following(
                     .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
                     .ok()
                     .flatten();
-                let hash = loaded.as_ref().map(evidence_key).transpose()?;
+                let hash = loaded
+                    .as_ref()
+                    .map(crate::analysis::hash_analysis)
+                    .transpose()?;
                 (loaded.map(FollowingAnalysis::Owned), hash)
             }
         } else {
@@ -125,7 +130,7 @@ pub(super) fn scheduled_pair_with_following(
         .unwrap_or_default();
     let live_moves = core.settings.get().live_moves;
     let key = format!(
-        "{}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{}",
+        "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{:?}:{}",
         entry.to_bits(),
         a.evidence_hash()?,
         b.evidence_hash()?,
@@ -141,18 +146,13 @@ pub(super) fn scheduled_pair_with_following(
         following_hash,
         stem_playback,
         live_moves,
+        recent_strategies,
         serde_json::to_string(&following_cues).map_err(|e| e.to_string())?,
     );
     if let Some(pair) = core.mix_preparation.scheduled(&key, earliest) {
         return Ok(pair);
     }
-    let cached = core
-        .mix_preparation
-        .plans
-        .lock()
-        .expect("plans")
-        .get(&key)
-        .cloned();
+    let cached = core.mix_preparation.plans.lock().expect("plans").get(&key);
     let base = cached.unwrap_or_else(|| {
         let plan = choose_plan(
             a,
@@ -168,25 +168,16 @@ pub(super) fn scheduled_pair_with_following(
             &following_cues,
             stem_playback,
             live_moves,
+            recent_strategies,
         );
-        let mut plans = core.mix_preparation.plans.lock().expect("plans");
-        let mut order = core.mix_preparation.order.lock().expect("plan order");
-        if !plans.contains_key(&key) {
-            order.push_back(key.clone());
-        }
-        plans.insert(key.clone(), plan.clone());
-        while order.len() > 256 {
-            if let Some(old) = order.pop_front() {
-                plans.remove(&old);
-            }
-        }
-        plan
+        core.mix_preparation
+            .plans
+            .lock()
+            .expect("plans")
+            .insert(&key, plan)
     });
     if base.failure_reason.is_none() && base.t_in_a >= earliest {
-        return Ok(ScheduledPair {
-            key,
-            plan: Arc::new(base),
-        });
+        return Ok(ScheduledPair { key, plan: base });
     }
     let plan = choose_plan(
         a,
@@ -202,6 +193,7 @@ pub(super) fn scheduled_pair_with_following(
         &following_cues,
         stem_playback,
         live_moves,
+        recent_strategies,
     );
     if let Some(error) = &plan.failure_reason {
         return Err(error.clone());
@@ -226,6 +218,7 @@ fn choose_plan(
     following_cues: &[mixless_protocol::Cue],
     stem_playback: bool,
     live_moves: mixless_protocol::LiveMoves,
+    recent_strategies: &[mixless_protocol::StrategyId],
 ) -> mixless_protocol::MixPlan {
     let planner = mixless_mixplan::Planner::with_options(mixless_mixplan::PlannerOptions {
         harmonic_key_shift: true,
@@ -233,6 +226,7 @@ fn choose_plan(
         outgoing_entry_sec: entry,
         stem_playback,
         live_moves,
+        recent_strategies: recent_strategies.to_vec(),
         ..Default::default()
     });
     let mut best: Option<mixless_protocol::MixPlan> = None;
@@ -278,26 +272,6 @@ fn choose_plan(
         }
     }
     best.unwrap()
-}
-
-// Key actual evidence, not a global analysis counter: an unrelated background
-// completion must not discard this set's decisions. Stream into a hash so full
-// moment/stem payloads are not retained or copied into the plan cache key.
-fn evidence_key(analysis: &mixless_protocol::TrackAnalysis) -> Result<u64, String> {
-    use std::hash::Hasher;
-    struct Sink(std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for Sink {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.write(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut sink = Sink(Default::default());
-    serde_json::to_writer(&mut sink, analysis).map_err(|e| e.to_string())?;
-    Ok(sink.0.finish())
 }
 
 #[cfg(test)]

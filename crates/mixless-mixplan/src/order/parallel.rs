@@ -73,9 +73,14 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     pool.get_or_init(|| {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         rayon::ThreadPoolBuilder::new()
-            // Keep the existing background search capacity. Only a small
-            // reserve can run alongside it when playback needs a plan now.
-            .num_threads(if playback { workers.min(4) } else { workers })
+            // Independent entrance and departure forecasts can use more
+            // than four cores on larger hosts. Bound playback fan-out so a
+            // simultaneous background search still leaves scheduling room.
+            .num_threads(if playback {
+                workers.min(workers.div_ceil(2).clamp(4, 10))
+            } else {
+                workers
+            })
             .thread_name(move |i| {
                 if playback {
                     format!("mixless-playback-plan-{i}")

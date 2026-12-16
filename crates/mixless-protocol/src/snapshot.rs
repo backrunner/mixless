@@ -2,6 +2,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{default_fx, CueKind, DeckId, FxSlot, FxState, StemKind, TrackId, XfCurve};
 
+/// Active AutoMix routing, indexed by physical deck. These are control states,
+/// not audio meters. The insert index refers to the existing deck FX rack.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomixFx {
+    pub send: Option<crate::FxKind>,
+    pub insert: Option<usize>,
+    pub filter: bool,
+    pub drum_build: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeckSnapshot {
     #[serde(default)]
@@ -251,6 +262,11 @@ pub struct EngineSnapshot {
     /// A user gesture has taken control of one or more planned lanes.
     #[serde(default)]
     pub automix_modified: bool,
+    #[serde(default)]
+    pub automix_fx: [AutomixFx; 2],
+    /// A shared return still held after its last automated send closed.
+    #[serde(default)]
+    pub automix_fx_tail: Option<crate::FxKind>,
     pub xrun_count: u64,
     pub device_name: String,
 }
@@ -281,6 +297,8 @@ impl Default for EngineSnapshot {
             automix_progress: 0.0,
             automix_plan_id: 0,
             automix_modified: false,
+            automix_fx: Default::default(),
+            automix_fx_tail: None,
             xrun_count: 0,
             device_name: "System Default".into(),
         }

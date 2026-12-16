@@ -44,23 +44,31 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
         .collect();
     let mut bins = vec![Complex::new(0., 0.); SIZE];
     let mut scratch = vec![Complex::new(0., 0.); fft.get_inplace_scratch_len()];
-    let mut magnitudes = vec![0f32; SIZE / 2];
+    let mut mag0 = vec![0f32; SIZE / 2];
+    let mut mag1 = vec![0f32; SIZE / 2];
+    let mut mag_prefix = vec![0f64; SIZE / 2 + 1];
     let mut frames = Vec::new();
     let mut tuning = [0f32; 2];
-    for start in (0..mono.len().saturating_sub(SIZE)).step_by(STEP) {
-        for n in 0..SIZE {
-            bins[n] = Complex::new(mono[start + n] * window[n], 0.);
-        }
-        fft.process_with_scratch(&mut bins, &mut scratch);
-        for (mag, bin) in magnitudes.iter_mut().zip(&bins) {
-            *mag = bin.norm();
-        }
+    // Bins 12..16 cover C1 through E1. Require a matching peak within
+    // half a semitone on the previous hop, so a passing kick sweep cannot
+    // introduce a sub-bass pitch from just one window.
+    let mut previous_sub = [f32::NAN; 4];
+    let peak_limit = (3500. * SIZE as f32 / SR) as usize;
+    let mut extract = |start: usize, magnitudes: &[f32]| {
         let max = magnitudes.iter().copied().fold(0., f32::max);
+        let last_sub = std::mem::replace(&mut previous_sub, [f32::NAN; 4]);
         if max < 1e-5 {
-            continue;
+            return;
+        }
+        let mut acc = 0f64;
+        mag_prefix[0] = 0.;
+        let prefix_hi = (peak_limit + (peak_limit / 8).max(8)).min(magnitudes.len());
+        for (i, &m) in magnitudes[..prefix_hi].iter().enumerate() {
+            acc += m as f64;
+            mag_prefix[i + 1] = acc;
         }
         let mut peaks = Vec::new();
-        for k in 16..(3500. * SIZE as f32 / SR) as usize {
+        for k in 12..peak_limit {
             let mag = magnitudes[k];
             if mag < max * 0.008 || mag <= magnitudes[k - 1] || mag <= magnitudes[k + 1] {
                 continue;
@@ -75,17 +83,22 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
             let note = 69. + 12. * (hz / 440.).log2();
             // Broad local spectral envelope, excluding the peak's main lobe.
             let radius = (k / 8).max(8);
-            let mut envelope = 0.;
-            let mut count = 0;
-            for i in k.saturating_sub(radius)..(k + radius).min(magnitudes.len()) {
-                if i.abs_diff(k) > 2 {
-                    envelope += magnitudes[i];
-                    count += 1;
-                }
-            }
+            let lo = k.saturating_sub(radius);
+            let hi = (k + radius).min(magnitudes.len());
+            let lobe_lo = k.saturating_sub(2).max(lo);
+            let lobe_hi = (k + 3).min(hi);
+            let envelope = ((mag_prefix[hi] - mag_prefix[lo])
+                - (mag_prefix[lobe_hi] - mag_prefix[lobe_lo])) as f32;
+            let count = (hi - lo) - (lobe_hi - lobe_lo);
             let prominence = (mag / (envelope / count.max(1) as f32).max(max * 0.003)).min(12.);
             if prominence < 2. {
                 continue;
+            }
+            if k < 16 {
+                previous_sub[k - 12] = note;
+                if !last_sub.iter().any(|prev| (prev - note).abs() < 0.5) {
+                    continue;
+                }
             }
             let weight = (mag / max).sqrt() * prominence.sqrt();
             peaks.push((note, weight));
@@ -94,7 +107,7 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
         peaks.truncate(60);
         let sum = peaks.iter().map(|p| p.1).sum::<f32>();
         if sum < 1e-6 {
-            continue;
+            return;
         }
         for (note, weight) in &mut peaks {
             *weight /= sum;
@@ -103,8 +116,55 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
             tuning[1] += angle.sin() * *weight;
         }
         frames.push(((start + SIZE / 2) as f32 / SR, peaks));
+    };
+    let limit = mono.len().saturating_sub(SIZE);
+    let mut start = 0usize;
+    while start < limit {
+        let next = start + STEP;
+        if next < limit {
+            let s0 = &mono[start..start + SIZE];
+            let s1 = &mono[next..next + SIZE];
+            for n in 0..SIZE {
+                let w = window[n];
+                bins[n] = Complex::new(s0[n] * w, s1[n] * w);
+            }
+            fft.process_with_scratch(&mut bins, &mut scratch);
+            mag0[0] = bins[0].re.abs();
+            mag1[0] = bins[0].im.abs();
+            for k in 1..SIZE / 2 {
+                let a = bins[k];
+                let b = bins[SIZE - k].conj();
+                let x_re = 0.5 * (a.re + b.re);
+                let x_im = 0.5 * (a.im + b.im);
+                let y_re = 0.5 * (a.im - b.im);
+                let y_im = 0.5 * (b.re - a.re);
+                mag0[k] = (x_re * x_re + x_im * x_im).sqrt();
+                mag1[k] = (y_re * y_re + y_im * y_im).sqrt();
+            }
+            extract(start, &mag0);
+            extract(next, &mag1);
+            start += STEP * 2;
+        } else {
+            let s0 = &mono[start..start + SIZE];
+            for n in 0..SIZE {
+                bins[n] = Complex::new(s0[n] * window[n], 0.);
+            }
+            fft.process_with_scratch(&mut bins, &mut scratch);
+            for (mag, bin) in mag0.iter_mut().zip(&bins) {
+                *mag = bin.norm();
+            }
+            extract(start, &mag0);
+            start += STEP;
+        }
     }
-    let detuning = tuning[1].atan2(tuning[0]) / std::f32::consts::TAU;
+    // Gate global detuning on resultant magnitude so percussive/atonal tracks
+    // do not receive a random phase offset from noise.
+    let resultant = tuning[0].hypot(tuning[1]);
+    let detuning = if !frames.is_empty() && resultant > frames.len() as f32 * 0.12 {
+        tuning[1].atan2(tuning[0]) / std::f32::consts::TAU
+    } else {
+        0.0
+    };
     let mut global = [0.; 12];
     let mut windows = Vec::new();
     let mut local = [0.; 12];
@@ -140,14 +200,82 @@ pub(super) fn analyze(mono: &[f32]) -> TonalAnalysis {
         windows.push(key(&local));
     }
     let (key, camelot, confidence) = key(&global);
-    // Modulations and relative-major/minor ambiguity lower confidence. They
-    // never acquire a high-confidence label just by containing more frames.
-    let agreement =
-        windows.iter().filter(|w| w.0 == key).count() as f32 / windows.len().max(1) as f32;
+    // Relative major/minor share the same 7 diatonic pitch classes (identical
+    // Camelot number, e.g. 8A <-> 8B). Credit harmonic-family agreement while
+    // still lowering confidence on true distant modulations.
+    let same_number = |a: &Option<String>, b: &Option<String>| match (a.as_deref(), b.as_deref()) {
+        (Some(x), Some(y)) if x == y => 1.0,
+        (Some(x), Some(y))
+            if x.len() >= 2 && y.len() >= 2 && x[..x.len() - 1] == y[..y.len() - 1] =>
+        {
+            0.85
+        }
+        _ => 0.0,
+    };
+    let agreement = windows
+        .iter()
+        .map(|w| same_number(&w.1, &camelot))
+        .sum::<f32>()
+        / windows.len().max(1) as f32;
     TonalAnalysis {
         key: (key, camelot, confidence * (0.4 + 0.6 * agreement)),
         frames: chroma_frames,
     }
+}
+
+/// Lightweight 24-triad (major/minor) chord estimator for a single bar chroma.
+/// Requires genuine 3-note triad support (root, third, and fifth all present
+/// above diffuse noise) so tuned kick harmonics never masquerade as chords.
+pub(crate) fn bar_chord(chroma: &[f32; 12]) -> Option<String> {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+    let sum: f32 = chroma.iter().sum();
+    let max = chroma.iter().copied().fold(0.0f32, f32::max);
+    let norm = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if sum <= 1e-4 || norm <= 1e-4 || max / sum <= 0.16 {
+        return None;
+    }
+    let mut best = (0.0f32, 0usize, false);
+    let mut second = 0.0f32;
+    for root in 0..12 {
+        for (minor, third) in [(false, 4usize), (true, 3usize)] {
+            let fifth = 7usize;
+            let c_root = chroma[root];
+            let c_third = chroma[(root + third) % 12];
+            let c_fifth = chroma[(root + fifth) % 12];
+            let triad = c_root + 0.85 * c_third + 0.9 * c_fifth;
+            let outside: f32 = (0..12)
+                .filter(|&pc| pc != root && pc != (root + third) % 12 && pc != (root + fifth) % 12)
+                .map(|pc| chroma[pc])
+                .sum();
+            let score = (triad - 0.35 * outside) / norm;
+            if score > best.0 {
+                second = best.0;
+                best = (score, root, minor);
+            } else if score > second {
+                second = score;
+            }
+        }
+    }
+    let third = if best.2 { 3 } else { 4 };
+    let c_root = chroma[best.1];
+    let c_third = chroma[(best.1 + third) % 12];
+    let c_fifth = chroma[(best.1 + 7) % 12];
+    if best.0 < 0.80
+        || best.0 - second < 0.08
+        || c_root < 0.14 * sum
+        || c_third < 0.09 * sum
+        || c_fifth < 0.09 * sum
+        || (c_root + c_third + c_fifth) < 0.55 * sum
+    {
+        return None;
+    }
+    Some(if best.2 {
+        format!("{}m", NAMES[best.1])
+    } else {
+        NAMES[best.1].into()
+    })
 }
 
 #[cfg(test)]
@@ -195,6 +323,27 @@ mod tests {
         }
     }
     #[test]
+    fn sustained_low_fundamentals_remain_visible_without_overtones() {
+        for (hz, pc) in [(32.70, 0), (36.71, 2), (41.20, 4), (55., 9)] {
+            for gain in [0.02, 0.8] {
+                let mono: Vec<_> = (0..SR as usize * 2)
+                    .map(|i| gain * (std::f32::consts::TAU * hz * i as f32 / SR).sin())
+                    .collect();
+                let c = analyze(&mono).chroma(0.5, 1.5);
+                assert!(c[pc] > 0.9, "{hz} Hz at gain {gain}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_window_of_sub_bass_does_not_establish_a_pitch() {
+        let mono: Vec<_> = (0..=SIZE)
+            .map(|i| (std::f32::consts::TAU * 36.71 * i as f32 / SR).sin())
+            .collect();
+        assert!(analyze(&mono).frames.is_empty());
+    }
+
+    #[test]
     fn all_major_and_minor_triads_survive_detuning_and_unequal_harmonics() {
         for root in 0..12 {
             for (mode, third) in [("major", 4), ("minor", 3)] {
@@ -220,5 +369,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bar_chord_requires_three_triad_notes_and_rejects_tuned_kick_fifth_harmonics() {
+        let mut am = [0.01f32; 12];
+        am[9] = 0.36; // A
+        am[0] = 0.28; // C
+        am[4] = 0.30; // E
+        assert_eq!(bar_chord(&am).as_deref(), Some("Am"));
+
+        // Counterexample 1: tuned kick root + 3rd harmonic fifth, without a third.
+        let mut kick_fifth = [0.01f32; 12];
+        kick_fifth[9] = 0.78;
+        kick_fifth[4] = 0.20;
+        kick_fifth[1] = 0.04;
+        assert_eq!(bar_chord(&kick_fifth), None);
+
+        // Counterexample 2: diffuse untuned percussion chroma.
+        let diffuse = [0.085f32; 12];
+        assert_eq!(bar_chord(&diffuse), None);
     }
 }

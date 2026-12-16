@@ -41,6 +41,7 @@ pub struct TempoMap {
 }
 
 impl TempoMap {
+    #[inline]
     pub fn bpm_at_beat(&self, beat: f32) -> f32 {
         self.segments
             .iter()
@@ -79,6 +80,12 @@ pub struct BarFeature {
     /// sustained instruments and remains the conservative overlap risk.
     #[serde(default)]
     pub vocal_confidence: Option<f32>,
+    /// Neural/spectral posterior for live organic instruments (guitar, live kit, piano).
+    #[serde(default)]
+    pub acoustic_live: f32,
+    /// Neural/spectral posterior for beatless ambient, pad, or orchestral sustain.
+    #[serde(default)]
+    pub ambient_sustained: f32,
     pub energy_slope: f32,
     pub section: SectionLabel,
 }

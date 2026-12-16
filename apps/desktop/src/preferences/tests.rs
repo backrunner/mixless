@@ -743,11 +743,12 @@ fn device_menu_prioritizes_midi_and_does_not_scroll_page_beneath(cx: &mut TestAp
     let page = cx.debug_bounds("mapping-list").unwrap();
     let menu = cx.debug_bounds("preference-options").unwrap();
     cx.simulate_mouse_move(menu.center(), None, Default::default());
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position: menu.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),
         modifiers: Default::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
     });
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("mapping-list").unwrap(), page);
@@ -819,11 +820,12 @@ fn controller_choices_use_canonical_names_natural_order_and_stable_ids(cx: &mut 
 
 fn scroll(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>, delta: f32) {
     cx.simulate_mouse_move(position, None, Default::default());
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position,
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
         modifiers: Default::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
     });
     cx.run_until_parked();
 }
@@ -1106,6 +1108,65 @@ fn failed_storage_scan_leaves_loading_and_can_retry(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn storage_models_row_offers_download_only_for_missing_non_bundled_models(cx: &mut TestAppContext) {
+    let (temp, view, cx) = fixture(cx);
+    let models_dir = temp.path().join("models");
+    view.update(cx, |s, cx| {
+        s.tab = Tab::Storage;
+        s.storage = Some(StorageReport::default());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("download-models").is_some(),
+        mixless_stems::inference_supported()
+    );
+    assert!(cx.debug_bounds("clear-models").is_some());
+
+    // Once both pinned model filenames are present, Download hides and Clear stays.
+    std::fs::create_dir_all(&models_dir).unwrap();
+    for artifact in mixless_protocol::STEM_MODELS {
+        std::fs::write(models_dir.join(artifact.name), b"model-bytes").unwrap();
+    }
+    view.update(cx, |s, cx| {
+        s.storage = Some(StorageReport {
+            models: 22,
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("download-models").is_none());
+    assert!(cx.debug_bounds("clear-models").is_some());
+
+    // Bundled apps never show the Download button on the Storage models row.
+    let (bundled_temp, mut bundled_core, _) = crate::automix::tests::fixture();
+    let bundled_dir = bundled_temp.path().join("bundled");
+    std::fs::create_dir_all(&bundled_dir).unwrap();
+    Arc::get_mut(&mut bundled_core)
+        .expect("isolated bundled fixture")
+        .stems = Some(
+        mixless_stems::Processor::new(
+            bundled_temp.path().join("models"),
+            bundled_temp.path().join("stem-cache"),
+            false,
+        )
+        .with_bundled_models(Some(bundled_dir)),
+    );
+    let (_bundled_view, bundled_cx) = cx.add_window_view(|_, cx| {
+        let mut state = Preferences::new(bundled_core, cx);
+        state.tab = Tab::Storage;
+        state.job = None;
+        state.storage = Some(StorageReport::default());
+        state
+    });
+    bundled_cx.simulate_resize(size(px(940.), px(820.)));
+    bundled_cx.run_until_parked();
+    assert!(bundled_cx.debug_bounds("download-models").is_none());
+    assert!(bundled_cx.debug_bounds("clear-models").is_some());
+}
+
+#[gpui::test]
 fn every_settings_page_keeps_footer_and_controls_inside_small_and_large_windows(
     cx: &mut TestAppContext,
 ) {
@@ -1272,6 +1333,12 @@ fn mapping_workspace_and_options_keep_detail_out_of_the_primary_flow(cx: &mut Te
     });
     cx.simulate_keystrokes("escape");
     click(cx, "tab-Audio I/O");
+    let content = cx.debug_bounds("settings-content").unwrap();
+    scroll(
+        cx,
+        gpui::point(content.right() - px(3.), content.center().y),
+        -5000.,
+    );
     click(cx, "audio-details");
     view.read_with(cx, |s, _| assert!(s.audio_details_open));
     click(cx, "audio-details");

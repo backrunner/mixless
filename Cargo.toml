@@ -28,8 +28,6 @@ rust-version = "1.89"
 
 [patch.crates-io]
 ffmpeg-sys-next = { path = "third-party/rust/ffmpeg-sys-next-9.0.1" }
-block = { path = "third-party/rust/block-0.1.6" }
-proc-macro-error2 = { path = "third-party/rust/proc-macro-error2-2.0.1" }
 
 [workspace.dependencies]
 mixless-protocol = { path = "crates/mixless-protocol" }
@@ -42,19 +40,19 @@ mixless-mixplan = { path = "crates/mixless-mixplan" }
 mixless-midi = { path = "crates/mixless-midi" }
 mixless-controllers = { path = "crates/mixless-controllers" }
 mixless-spotify = { path = "crates/mixless-spotify" }
-gpui = "0.2.2"
-rfd = "0.17"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+rfd = "0.18"
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 blake3 = "1"
-rusqlite = { version = "0.40", features = ["bundled"] }
-# 0.17.2+ needs alsa-sys 0.4, conflicting with midir 0.10 (see its manifest).
-cpal = "0.17"
+rusqlite = { version = "0.44", features = ["bundled"] }
+cpal = "0.18"
 symphonia = { version = "0.6", features = ["all"] }
 rtrb = "0.4"
-lofty = "0.24"
+lofty = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -80,7 +78,9 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.gpui]
 opt-level = 2
-[profile.dev.package.lyon_tessellation]
+[profile.dev.package.gpui_platform_macos]
+opt-level = 2
+[profile.dev.package.gpui_platform_apple]
 opt-level = 2
 
 [profile.dev.package.mixless-analyze]

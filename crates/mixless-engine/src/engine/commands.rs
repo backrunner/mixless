@@ -277,12 +277,18 @@ impl Shared {
             Command::SetChannelFader { deck, value } => {
                 let v = (value.clamp(0.0, 1.0) * 1000.0) as u32;
                 self.decks[deck.index()].fader.store(v, Ordering::Relaxed);
+                self.decks[deck.index()]
+                    .automix_post_milli
+                    .store(1000, Ordering::Relaxed);
             }
             Command::SetChannelGain { deck, db } => {
                 let v = ((db.clamp(-96.0, 12.0) + 96.0) * 100.0) as u32;
                 self.decks[deck.index()]
                     .gain_milli
                     .store(v, Ordering::Relaxed);
+                self.decks[deck.index()]
+                    .automix_post_milli
+                    .store(1000, Ordering::Relaxed);
             }
             Command::SetDeckLimiterGain { deck, db } => {
                 let v = ((db.clamp(-12.0, 12.0) + 12.0) * 100.0).round() as u32;
@@ -346,6 +352,9 @@ impl Shared {
             Command::SetCrossfader { value } => {
                 let v = ((value.clamp(-1.0, 1.0) + 1.0) * 500.0).round() as u32;
                 self.xfader.store(v, Ordering::Relaxed);
+                for slot in &self.decks {
+                    slot.automix_post_milli.store(1000, Ordering::Relaxed);
+                }
             }
             Command::SetXfCurve { curve } => {
                 let v = match curve {
@@ -405,6 +414,7 @@ impl Shared {
                 } else {
                     &self.sends[if slot == FxSlot::SendReverb { 1 } else { 0 }]
                 };
+                effect.automated.store(false, Ordering::Release);
                 effect.bypass.store(on, Ordering::Relaxed);
                 effect.revision.fetch_add(1, Ordering::Release);
             }

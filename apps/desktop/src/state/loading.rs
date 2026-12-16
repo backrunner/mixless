@@ -75,15 +75,18 @@ impl UiState {
             };
             let grid = (|| {
                 let prepared = crate::analysis::prepare(&core, track_id)?;
-                if prepared.track.content_hash != loaded_hash {
-                    return Err("File changed after loading; reload the track".into());
-                }
                 let _commit = core
                     .automix_commit
                     .lock()
                     .map_err(|_| "Deck load lock poisoned")?;
                 if !active() {
                     return Err("Load replaced".into());
+                }
+                let revision_matches = core
+                    .analysis
+                    .playback_hash_matches(deck, &prepared.track.content_hash);
+                if !revision_matches && prepared.track.content_hash != loaded_hash {
+                    return Err("File changed after loading; reload the track".into());
                 }
                 core.engine
                     .set_waveform(deck, track_id, prepared.wave.clone());
@@ -94,7 +97,11 @@ impl UiState {
                 }
                 core.engine
                     .set_bpm(deck, prepared.analysis.tempo.global_bpm);
+                let mut present = [false; 8];
                 for cue in core.library.cues(track_id).map_err(|e| e.to_string())? {
+                    if (cue.index as usize) < 8 {
+                        present[cue.index as usize] = true;
+                    }
                     core.engine.set_cue_frame(deck, cue.index, cue.frame);
                     let _ = core.engine.dispatch(mixless_protocol::Command::SetCueKind {
                         track_id,
@@ -105,6 +112,14 @@ impl UiState {
                             mixless_protocol::CueKind::Hot
                         },
                     });
+                }
+                for (slot, keep) in present.into_iter().enumerate() {
+                    if !keep {
+                        let _ = core.engine.dispatch(mixless_protocol::Command::ClearCue {
+                            deck,
+                            index: slot as u8,
+                        });
+                    }
                 }
                 core.analysis.loaded.lock().expect("loaded analysis")[index] =
                     Some(prepared.clone());

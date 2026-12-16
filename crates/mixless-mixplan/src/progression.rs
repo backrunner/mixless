@@ -20,6 +20,7 @@ pub(crate) fn tension(
     shift_a: f32,
     shift_b: f32,
 ) -> f32 {
+    let relative = (shift_b - shift_a).round() as i32;
     let mut total = 0.;
     let mut weight = 0.;
     let mut run = 0f32;
@@ -39,9 +40,7 @@ pub(crate) fn tension(
         let mut mass = 0.;
         for (pa, va) in a.0.iter().enumerate() {
             for (pb, vb) in b.0.iter().enumerate() {
-                let interval = ((pa as i32 + shift_a.round() as i32)
-                    - (pb as i32 + shift_b.round() as i32))
-                    .rem_euclid(12) as usize;
+                let interval = (pa as i32 - pb as i32 - relative).rem_euclid(12) as usize;
                 let dissonance = [
                     0., 1., 0.65, 0.12, 0.1, 0.2, 0.85, 0.05, 0.1, 0.12, 0.65, 1.,
                 ][interval];
@@ -108,6 +107,10 @@ mod tests {
         assert!(tension(&a, &b, &source, &source, 8., 0., 0.) < 0.01);
         assert!(tension(&a, &b, &source, &source, 8., 0., 1.) > 0.7);
         assert!(tension(&a, &b, &source, &source, 8., 1., 1.) < 0.01);
+        assert_eq!(
+            tension(&a, &b, &source, &source, 8., 0.5, -0.5),
+            tension(&a, &b, &source, &source, 8., 0., -1.)
+        );
         b.moments.clear();
         assert_eq!(tension(&a, &b, &source, &source, 8., 0., 1.), 0.);
     }

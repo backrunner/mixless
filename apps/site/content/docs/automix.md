@@ -11,11 +11,13 @@ imageType: image/png
 
 ## Start and sequence
 
-Select a playlist and enable **AUTO**. With empty decks, the first playable song starts in list order, even with shuffle enabled. Subsequent songs follow sequence or shuffle. Each shuffle cycle visits every entry before reshuffling, and the playlist loops continuously.
+With **AUTO** off, use the order button beside it to switch between **Playlist order** and **Best order**. The list updates when Best is ready. Previewing an order leaves playback and the saved playlist unchanged.
+
+Enable **AUTO** to start mixing. **Shuffle** is available only while AUTO is on. With empty decks, playback starts with the first playable track in the list, even in Shuffle. Each shuffle cycle visits every entry before reshuffling, and the playlist loops continuously.
 
 Unless you have selected an order mode, AUTO uses **BEST** when a valid cached order is ready. On a cache miss, playback starts in the current playlist order while Best is calculated in the background. Completing that calculation keeps this session's order unchanged; the result is available at the next AUTO start or when you select **BEST**. During the current app session, each source playlist remembers its own **ORDER**, **SHUFFLE** or **BEST** selection, including **All Tracks**. Switching sources restores that source's choice or checks its own Best cache. Restoring **BEST** also requires a valid cache; a missing or outdated result falls back to **ORDER** and is recalculated in the background without changing this pass. Browsing with **Keep current** leaves the playing source's mode unchanged.
 
-While **BEST** is calculating, the order button remains available. Switch to **ORDER** or **SHUFFLE** without waiting; the calculation continues to warm the cache and cannot change your selection.
+You can switch back to **Playlist order** while Best is calculating. The result is cached without changing your selection.
 
 AutoMix prepares its source playlist in the background. Each track’s entry, completed incoming mix and carried tempo/key constrain its exit. The list and playback share these plans; a new lap is planned separately so its entrance does not overlap the current lap’s exit.
 
@@ -32,13 +34,13 @@ mixless compares entry and exit regions using local tempo, phrase boundaries, ke
 
 For overlaps, AutoMix checks the sounding keys in the transition windows, including carried pitch and effect tails. When the evidence supports a match, it transposes the incoming track before it becomes audible, choosing the nearest compatible key within two semitones of the recording and preferring a single semitone. The pitch stays fixed through the overlap. Vocal rides also compare the transposed notes. Keys further apart are not transposed; these and uncertain harmony use a separated drum layer, filtered transition, or cut instead.
 
-A track played faster with **KEY LOCK** off also sounds higher; about 6% is one semitone. When the tempo an overlap holds the incoming track at is itself the transposition the keys need, within 10 cents, AutoMix plays that track with KEY LOCK off instead of stretching and shifting it. The deck's key badge shows the sounding key.
+A track played faster with **KEY LOCK** off also sounds higher; about 6% is one semitone. AutoMix can turn KEY LOCK off when a steady overlap tempo gives the incoming track the required pitch within 10 cents and leaves enough time for a full return to its recorded speed. The deck's key badge shows the sounding key.
 
 During solo playback, AutoMix can move the track back toward its original pitch in a measured, quieter passage. It considers the following track's key and departure window, then chooses a full or partial restoration with a smooth pitch curve, filter, EQ and available stems. Active vocals, held vocal notes, peaks and insufficient time prevent the move; sustained instrumental beds allow only a smaller, slower adjustment. Without a suitable window, the current pitch carries forward. Manual tuning stays authoritative. Taking over a masking control or pressing SKIP holds the pitch actually reached, which is used when planning the next handoff.
 
 Beat-matching can leave the incoming track faster or slower than recorded. Once it plays alone, AutoMix glides it back to its own tempo at the slow rate used inside transitions; a 12% change takes about a minute. It keeps part of the change, up to 6%, only when the following track needs a move in the same direction. A short remaining track gets a partial correction. Changing the tempo yourself takes over, and SKIP moves straight to the tempo the glide was heading for.
 
-A track playing with KEY LOCK off returns all the way to its own tempo, and its pitch returns with it at no more than about 6 cents a second. KEY LOCK switches back on once the track is at its recorded speed. SKIP during this glide holds the tempo and pitch reached, with KEY LOCK left off.
+When AutoMix turns KEY LOCK off, the track glides back to its recorded speed and pitch at about 6 cents a second or less. If the track is too short for that glide, AutoMix keeps KEY LOCK on from the start and adjusts tempo independently of the matched pitch. KEY LOCK switches back on once the track is at its recorded speed. SKIP during this glide holds the tempo and pitch reached, with KEY LOCK left off.
 
 | Technique | Musical purpose |
 | --- | --- |
@@ -74,7 +76,7 @@ When tempos are too far apart to beat-match, prepared stems let AutoMix fit sepa
 
 ## Take control
 
-**PAUSE**, **RESUME**, and **SKIP** are available while a plan runs. Adjusting a fader, EQ, or filter takes over that lane only. Loading a track manually takes over from AutoMix.
+**PAUSE**, **RESUME**, and **SKIP** are available while a plan runs. Adjusting a fader, EQ, or filter takes over that lane only; click the **Manual** transition status or **Resume Auto** in its detail popover to glide overridden lanes back to AutoMix. Master volume, gain, and master processing do not interrupt AutoMix. Loading a track manually takes over from AutoMix.
 
 AutoMix can add temporary gain during a sustained overlap that loses energy. The deck's **AUTO +…** display shows this compensation; manual changes take control and compensation returns to zero after the mix.
 

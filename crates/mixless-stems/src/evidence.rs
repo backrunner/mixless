@@ -88,23 +88,32 @@ pub fn extract(stems: &Stems, mut notes: Vec<StemNote>) -> StemAnalysis {
     let n = stems.audio[0].len() / 2;
     let count = n.div_ceil(STEP);
 
-    let [s0, s1, s2] = if count >= 32 {
+    let has_bass = stems.bass.len() == stems.audio[0].len() && !stems.bass.is_empty();
+    let ([s0, s1, s2], s3) = if count >= 32 {
         std::thread::scope(|scope| {
             let h0 = scope.spawn(|| extract_stem_series(&stems.audio[0], n, STEP, false));
             let h1 = scope.spawn(|| extract_stem_series(&stems.audio[1], n, STEP, true));
+            let h3 =
+                has_bass.then(|| scope.spawn(|| extract_stem_series(&stems.bass, n, STEP, false)));
             let s2 = extract_stem_series(&stems.audio[2], n, STEP, false);
-            [
-                h0.join().expect("vocals evidence thread"),
-                h1.join().expect("drums evidence thread"),
-                s2,
-            ]
+            (
+                [
+                    h0.join().expect("vocals evidence thread"),
+                    h1.join().expect("drums evidence thread"),
+                    s2,
+                ],
+                h3.map(|h| h.join().expect("bass evidence thread")),
+            )
         })
     } else {
-        [
-            extract_stem_series(&stems.audio[0], n, STEP, false),
-            extract_stem_series(&stems.audio[1], n, STEP, true),
-            extract_stem_series(&stems.audio[2], n, STEP, false),
-        ]
+        (
+            [
+                extract_stem_series(&stems.audio[0], n, STEP, false),
+                extract_stem_series(&stems.audio[1], n, STEP, true),
+                extract_stem_series(&stems.audio[2], n, STEP, false),
+            ],
+            has_bass.then(|| extract_stem_series(&stems.bass, n, STEP, false)),
+        )
     };
 
     let mut frames = Vec::with_capacity(count);
@@ -125,6 +134,8 @@ pub fn extract(stems: &Stems, mut notes: Vec<StemNote>) -> StemAnalysis {
             drum_low_onset: s1.drum_low_onset[idx],
             vocal_activity,
             note_chroma: [0.; 12],
+            bass_rms: s3.as_ref().map(|b| b.rms[idx]),
+            bass_band_db: s3.as_ref().map(|b| b.band_db[idx]),
         });
     }
 

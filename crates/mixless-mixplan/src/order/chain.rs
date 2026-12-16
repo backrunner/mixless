@@ -1,12 +1,13 @@
 //! Check the selected loop with the same carried entry/rate/key state as AUTO.
 //! Pairwise costs cannot see a late incoming cue that leaves the next pair stuck.
 use super::*;
-use crate::{short_handoff, PlanContext};
+use crate::PlanContext;
 use mixless_protocol::{PerformanceOffset, StrategyId};
 
 #[derive(Clone, Copy)]
 struct Step {
     emergency: bool,
+    fragment: bool,
     rushed: bool,
     cost: f32,
     offset: PerformanceOffset,
@@ -36,10 +37,10 @@ fn step(
         strategy: None,
         ..options.clone()
     });
-    let mut plan = planner.plan_with_following(&ctx, Some(following));
+    let mut plan = planner.ranked_with_following(&ctx, Some(following), &[], &[]);
     let unavailable = plan.failure_reason.is_some();
     if unavailable {
-        plan = short_handoff(&ctx, earliest);
+        plan = crate::handoff::short_with_pitch(&ctx, earliest, options.harmonic_key_shift);
     }
     #[cfg(feature = "audit")]
     super::audit::write(
@@ -55,20 +56,29 @@ fn step(
         ),
         || serde_json::json!({"plan":plan,"entry":entry,"earliest":earliest,"offset":offset}),
     );
+    let _scope = crate::level::evidence::Evidence::new(a, b).enter();
+    let fragment = crate::experience::vocal_fragment(&plan, b);
     Step {
+        fragment,
         rushed: crate::drops::brief(a, crate::experience::foreground_exit(&plan), entry) > 0.1,
         emergency: unavailable
             || plan.failure_reason.is_some()
             || crate::experience::needs_repair(&plan, a, b)
-            || plan.summary.as_ref().is_none_or(|s| {
-                s.used_fallback && s.strategy == StrategyId::DryCut && s.length_bars <= 1
-            }),
+            || fragment
+            || plan
+                .summary
+                .as_ref()
+                .is_none_or(|s| s.strategy == StrategyId::DryCut && s.length_bars <= 1),
         cost: super::audible_cost(
             &plan,
             a,
             b,
-            super::transition_cost(a, b),
-            super::energy_cost(a, b),
+            super::transition_cost_with_pitch(a, b, options.harmonic_key_shift),
+            super::energy_distance_arc(
+                mixless_protocol::track_energy(a),
+                mixless_protocol::track_energy(b),
+                options.set_arc,
+            ),
         ),
         offset: plan.incoming_offset_end,
         entry: crate::established_entry(&plan, b),
@@ -81,30 +91,29 @@ pub(super) fn repair(
     options: &PlannerOptions,
     costs: &mut [Vec<f32>],
     mut order: Vec<usize>,
+    rounds: usize,
     advance: &(impl Fn() + Sync),
-    active: &impl Fn() -> bool,
+    active: &impl Fn() -> Option<OrderPriority>,
 ) -> Option<Vec<usize>> {
     let mut best: Option<(usize, f32, Vec<usize>)> = None;
+    let mut fewest_fragments = usize::MAX;
     // Repair rounds often keep part of the chain. Reuse a forecast only when
     // all three tracks and every bit of its carried entry/rate/key match.
-    // This cache lives for this immutable request and is bounded by 4*(n+1).
+    // This cache lives for this immutable request and is bounded by rounds*(n+1).
     let mut cache = std::collections::HashMap::new();
-    // Bounded background work: at most four complete simulations for small
-    // sets. Large-library ordering keeps its existing candidate budget.
-    for round in 0..4 {
+    for round in 0..rounds {
         let _ = round;
         let mut offset = PerformanceOffset::identity();
         let (mut entry, mut earliest) = (0f32, 0f32);
         let mut observed_costs = Vec::with_capacity(order.len() + 1);
         let mut failed = Vec::new();
+        let mut fragments = Vec::new();
         let mut rushed = Vec::new();
         let mut corrections = Vec::new();
         // Revisit the first departure with the closing transition's actual
         // entry. A clean cold start does not prove a clean repeating set.
         for i in 0..=order.len() {
-            if !active() {
-                return None;
-            }
+            let _priority = active()?.enter();
             let (from, to) = (order[i % order.len()], order[(i + 1) % order.len()]);
             let following = order[(i + 2) % order.len()];
             let key = (
@@ -127,6 +136,9 @@ pub(super) fn repair(
                     earliest,
                 )
             });
+            if step.fragment {
+                fragments.push((from, to));
+            }
             if step.emergency {
                 failed.push((from, to));
             }
@@ -150,16 +162,23 @@ pub(super) fn repair(
         failed.dedup();
         rushed.sort_unstable();
         rushed.dedup();
-        if best
-            .as_ref()
-            .is_none_or(|b| failed.len() < b.0 || (failed.len() == b.0 && total < b.1))
+        // A damaged lyric must not tie an otherwise clean terminal handoff.
+        // Count each affected edge once, including its cold/closing contexts.
+        fragments.sort_unstable();
+        fragments.dedup();
+        if fragments.len() < fewest_fragments
+            || (fragments.len() == fewest_fragments
+                && best
+                    .as_ref()
+                    .is_none_or(|b| failed.len() < b.0 || (failed.len() == b.0 && total < b.1)))
         {
+            fewest_fragments = fragments.len();
             best = Some((failed.len(), total, order.clone()));
         }
         #[cfg(feature = "audit")]
         super::audit::write(
             &format!("round-{round}"),
-            || serde_json::json!({"order":order,"failed":failed,"rushed":rushed,"corrections":corrections,"total":total,"best":best}),
+            || serde_json::json!({"order":order,"fragments":fragments,"failed":failed,"rushed":rushed,"corrections":corrections,"total":total,"best":best}),
         );
         if failed.is_empty() && rushed.is_empty() && corrections.is_empty() {
             break;
@@ -176,9 +195,13 @@ pub(super) fn repair(
         for (from, to) in rushed {
             costs[from][to] += 0.2;
         }
-        order = super::order_by_with_progress(costs, &|| {});
+        let energies: Vec<_> = tracks
+            .iter()
+            .map(|t| mixless_protocol::track_energy(t))
+            .collect();
+        order = super::order_by_with_progress(costs, Some(&energies), &|| {});
     }
-    active().then(|| best.map_or(order, |b| b.2))
+    active().map(|_| best.map_or(order, |b| b.2))
 }
 
 fn cycle_cost(steps: &[f32]) -> f32 {

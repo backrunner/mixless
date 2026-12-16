@@ -380,7 +380,7 @@ impl Preferences {
                 .collect()
         })
         .debug_selector(|| "mapping-list".into())
-        .track_scroll(self.midi_scroll.clone())
+        .track_scroll(&self.midi_scroll)
         .h(px(310.))
         .w_full()
         .min_w_0();
@@ -465,7 +465,7 @@ impl Preferences {
                             .overflow_hidden()
                             // Let the list consume the wheel first, then stop
                             // it before the enclosing settings page scrolls.
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(table),
                     )
                     .child(self.midi_editor(

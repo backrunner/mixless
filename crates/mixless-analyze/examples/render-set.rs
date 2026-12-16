@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         sample_rate: 48000,
         block_frames: 256,
     })?;
-    let load = |index: usize, deck| -> Result<(), Box<dyn Error>> {
+    let load = |index: usize, deck| -> Result<String, Box<dyn Error>> {
         let track = &tracks[index];
         engine.load_file(
             deck,
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 on: false,
             })?;
         }
-        Ok(())
+        Ok(hash)
     };
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -155,7 +155,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     };
-    load(0, DeckId::A)?;
+    let mut source_hashes = vec![load(0, DeckId::A)?];
     engine.dispatch(Command::SetCrossfader { value: -1. })?;
     engine.dispatch(Command::SetKeyLock {
         deck: DeckId::A,
@@ -191,11 +191,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let expected_end = plan.t_end_b;
         let launch = frames.get() as f64 / 48000.
             + (plan.t_in_a - source_sec).max(0.) as f64 / deck.rate as f64;
-        let overlap = plan
-            .clock
-            .sample(plan.summary.as_ref().unwrap().length_bars as f32);
+        let overlap = plan.clock.sample(plan.overlap_end_bar());
+        let incoming_start = launch + f64::from(plan.clock.sample(plan.incoming_start_bar));
         let original = serde_json::to_value(&plan)?;
-        load(i + 1, incoming)?;
+        source_hashes.push(load(i + 1, incoming)?);
         let preparing = std::time::Instant::now();
         engine.load_plan_on(plan, outgoing)?;
         let preparation_seconds = preparing.elapsed().as_secs_f64();
@@ -257,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         transitions.push(serde_json::json!({
             "index": i, "pair": [tracks[i].track_id, tracks[i + 1].track_id],
-            "launch": launch, "overlap_end": launch + overlap as f64,
+            "launch": launch, "incoming_start": incoming_start, "overlap_end": launch + overlap as f64,
             "completed": frames.get() as f64 / 48000.,
             "preparation_seconds": preparation_seconds,
             "available_lead_seconds": (published.t_in_a - source_sec).max(0.) / state.deck(outgoing).rate,
@@ -281,7 +280,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Path::new(&args[5]).with_extension("audit.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "sample_rate": 48000, "frames": frames.get(), "sample_peak": peak,
-            "transitions": transitions,
+            "transitions": transitions, "source_blake3": source_hashes,
         }))?,
     )?;
     println!(

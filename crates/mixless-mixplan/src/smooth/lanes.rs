@@ -94,8 +94,14 @@ pub(super) fn shape(
         lanes.eq_b.high.nodes.reserve(count);
         let half_middle = middle * 0.5;
         let high_span = n - half_middle;
-        let handoff_start = middle - width;
-        let two_width = 2. * width;
+        let (handoff_start, two_width) = if rhythmic_handoff {
+            // Exchange low end across the beat before `middle` so the incoming
+            // phrase's Beat-1 kick lands at 100% full punch without a dB dip.
+            let span = (1.0 / meter).min(middle * 0.5);
+            ((middle - span).max(0.), span.max(0.01))
+        } else {
+            ((middle - width).max(0.), (2. * width).max(0.01))
+        };
         for j in 0..count {
             let (u, xf) = lanes.xfader.nodes[j];
             // Introduce the incoming hats gently before exchanging the bass.
@@ -110,12 +116,12 @@ pub(super) fn shape(
                 .high
                 .nodes
                 .push((u, -3. * ease((u - half_middle) / high_span)));
-            let x = (xf + 1.) * std::f32::consts::FRAC_PI_4;
+            let x_a = ((1. - xf) * 0.5).max(0.).sqrt();
+            let x_b = ((1. + xf) * 0.5).max(0.).sqrt();
             let handoff = ease((u - handoff_start) / two_width) * std::f32::consts::FRAC_PI_2;
             let (low_b_sin, low_a_cos) = handoff.sin_cos();
             let low_a = low_a_cos.max(0.);
             let low_b = low_b_sin.max(0.);
-            let (x_sin, x_cos) = x.sin_cos();
             let to_db = |gain: f32| {
                 if gain < 0.00002 {
                     KILL
@@ -127,12 +133,12 @@ pub(super) fn shape(
                 .eq_a
                 .low
                 .nodes
-                .push((u, to_db(low_a / x_cos.max(0.001)).clamp(KILL, 6.)));
+                .push((u, to_db(low_a / x_a.max(0.001)).clamp(KILL, 3.4)));
             lanes
                 .eq_b
                 .low
                 .nodes
-                .push((u, to_db(low_b / x_sin.max(0.001)).clamp(KILL, 6.)));
+                .push((u, to_db(low_b / x_b.max(0.001)).clamp(KILL, 3.4)));
         }
         // Do not overlap two midrange foregrounds. Mild ducking only on the
         // secondary instrumental layer, never repeated modulation of a vocal.
@@ -157,9 +163,21 @@ pub(super) fn shape(
         // its first kick. FX is inserted only when the policy says the gap or
         // tonal conflict needs it; clean rhythmic cuts stay dry.
         let fade = (0.04 * outgoing_bpm / (60. * meter)).min(0.125);
+        lanes.gain_b = Polyline::constant(trim_b);
+        if matches!(
+            technique,
+            Technique::DryCut | Technique::DropCut | Technique::ScratchCut
+        ) {
+            // The release already silences all bands before the first kick.
+            // A second bass kill would truncate the outgoing note early.
+            (lanes.xfader, lanes.gain_a) = crate::part_routing::dry_release(handoff, fade);
+            lanes.eq_a.low = Polyline::constant(0.);
+            lanes.filter_a = neutral().filter_a;
+            lanes.fx_send_a = Polyline::constant(0.);
+            return;
+        }
         lanes.xfader = line(&[(0., -1.), (handoff - fade, -1.), (handoff, 1.)]);
         lanes.gain_a = line(&[(0., 0.), (handoff - fade, 0.), (handoff, KILL)]);
-        lanes.gain_b = Polyline::constant(trim_b);
         lanes.eq_a.low = line(&[
             (0., 0.),
             ((handoff - 0.25).max(0.), 0.),
@@ -187,16 +205,6 @@ pub(super) fn shape(
                 Polyline::constant(0.)
             };
             lanes.fx_send_a.nodes.dedup_by(|a, b| a.0 == b.0);
-        }
-        if matches!(
-            technique,
-            Technique::DryCut | Technique::DropCut | Technique::ScratchCut
-        ) {
-            // A completed build can hand directly to the new drop. Keep its
-            // buildup intact and avoid an FX tail masking the incoming first kick.
-            lanes.filter_a = neutral().filter_a;
-            lanes.fx_send_a = Polyline::constant(0.);
-            lanes.eq_a.low = line(&[(0., 0.), (handoff - fade, 0.), (handoff, KILL)]);
         }
         if technique == Technique::Spinback {
             // The outgoing deck backspins into B's downbeat: full level until

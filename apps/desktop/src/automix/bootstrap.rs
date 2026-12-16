@@ -31,12 +31,16 @@ pub(super) fn begin(
         .max_by(|(a, _), (b, _)| gain(*a).total_cmp(&gain(*b)))
         .map(|(i, _)| DeckId::from_index(i).unwrap())
         .unwrap_or_else(|| {
+            let loaded = |d: &mixless_protocol::DeckSnapshot| {
+                d.track_id.is_some() && d.frames > 0 && d.frame < d.frames.saturating_sub(1)
+            };
+            // Prefer a loaded deck that is already positioned mid-track over one
+            // sitting at frame zero.
             initial
                 .decks
                 .iter()
-                .position(|d| {
-                    d.track_id.is_some() && d.frames > 0 && d.frame < d.frames.saturating_sub(1)
-                })
+                .position(|d| loaded(d) && d.frame > 0)
+                .or_else(|| initial.decks.iter().position(loaded))
                 .and_then(DeckId::from_index)
                 .unwrap_or(DeckId::A)
         });
@@ -57,14 +61,19 @@ pub(super) fn begin(
             .unwrap_or_default()
             .as_nanos() as u64,
     );
-    if has_playing {
+    let played_from = if has_playing {
         settle_overlap(&core, outgoing, &active)?;
+        0.
     } else if has_loaded {
-        let id = initial.deck(outgoing).track_id.unwrap();
+        let deck = initial.deck(outgoing);
+        let id = deck.track_id.unwrap();
         let prepared = crate::analysis::prepare(&core, id)?;
-        start::fade_in(&core, outgoing, &prepared, &active, &tx)?;
+        // Continue from the user's current position when the deck is already
+        // positioned mid-track; only use the automatic entry cue from frame 0.
+        let resume = (deck.frame > 0).then_some(deck.frame);
+        start::fade_in(&core, outgoing, &prepared, resume, &active, &tx)?
     } else {
-        let mut started = false;
+        let mut started = None;
         for _ in 0..tracks.len() {
             if !active() {
                 return Ok(None);
@@ -79,30 +88,21 @@ pub(super) fn begin(
             let attempt = (|| {
                 load(core, outgoing, id, &active)?;
                 if !active() {
-                    return Ok(());
+                    return Ok(0.);
                 }
                 let prepared = crate::analysis::prepare(core, id)?;
-                start::fade_in(core, outgoing, &prepared, &active, tx)
+                start::fade_in(core, outgoing, &prepared, None, &active, tx)
             })();
-            if attempt.is_err() {
+            let Ok(start_sec) = attempt else {
                 continue;
-            }
+            };
             if !active() {
                 return Ok(None);
             }
-            started = true;
+            started = Some(start_sec);
             break;
         }
-        if !started {
-            return Err("No playable tracks in this playlist".into());
-        }
-    }
-    let played_from = if has_playing {
-        0.
-    } else {
-        let d = core.engine.snapshot().deck(outgoing).clone();
-        let t = crate::analysis::prepare(&core, d.track_id.ok_or("Deck unloaded")?)?;
-        cue_frame(&core, &t)? as f32 / t.analysis.sample_rate.max(1) as f32
+        started.ok_or_else(|| "No playable tracks in this playlist".to_string())?
     };
     Ok(Some((outgoing, order, played_from)))
 }
