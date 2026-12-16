@@ -72,6 +72,10 @@ impl OrderingJob {
 }
 
 impl Preparation {
+    pub fn arranging(&self) -> bool {
+        self.arranging.lock().expect("arranging").is_some()
+    }
+
     pub fn order_progress(&self, playlist: &[TrackId]) -> Option<f32> {
         self.arranging
             .lock()

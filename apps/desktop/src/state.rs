@@ -483,7 +483,7 @@ pub struct UiState {
     pub(crate) automix_tracks: Vec<TrackId>,
     automix_order_selection: automix::OrderSelection,
     pub(crate) automix_queue: crate::automix::QueueView,
-    /// The list as AUTO plays it in BEST order: (source list, order, rows).
+    /// Reordered library rows for the Best preview or active playback queue.
     best_rows: std::cell::RefCell<Option<(Arc<Vec<Track>>, Vec<TrackId>, Arc<Vec<Track>>)>>,
     pub automix_shuffle: Arc<std::sync::atomic::AtomicBool>,
     pub automix_status: String,

@@ -100,6 +100,7 @@ struct TopbarMainKey {
     automix_status: String,
     automix_prep_pct: Option<i32>,
     order_mode: OrderMode,
+    order_menu_open: bool,
     order_status: Option<String>,
     transition: Option<Transition>,
     recording_pending: bool,
@@ -399,6 +400,7 @@ impl UiState {
                 .automix_preparation_progress
                 .map(|p| (p * 100.0).floor() as i32),
             order_mode: self.order_button_mode(),
+            order_menu_open: self.order_menu.open,
             order_status: self.order_status_text(),
             transition: self.transition(),
             recording_pending: self.audio.pending,

@@ -117,11 +117,10 @@ fn best_progress_keeps_order_and_shuffle_clickable(cx: &mut gpui::TestAppContext
                 .collect(),
         );
         // Enter AUTO through its public actions so the retained source is set.
-        // Shuffle opts out of the default cache lookup before the controlled
+        // Explicit Order opts out of the default cache lookup before the controlled
         // in-progress Best job below is installed.
-        state.cycle_automix_order();
+        state.select_automix_order(OrderMode::Order);
         state.toggle_automix();
-        state.automix_shuffle.store(false, Ordering::Release);
         state.automix_loading = true;
         state.automix_status = "Finding the best order".into();
         state.automix_preparation_progress = Some(0.42);

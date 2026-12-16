@@ -2,6 +2,126 @@ use super::order_cache::Stamp;
 use super::ordering::{OrderingJob, publish_order};
 use super::*;
 
+#[gpui::test]
+fn idle_order_menu_previews_best_without_playback_and_restores_the_playlist(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::state::UiState;
+    use gpui::{px, size};
+    let (_dir, core, ids) = crate::automix::tests::fixture();
+    let tracks = vec![ids[0], ids[1], ids[0], ids[2]];
+    let (tx, _rx) = std::sync::mpsc::channel();
+    core.mix_preparation.sender.set(tx).unwrap();
+    let playlist = core.library.replace_playlist("Preview", &tracks).unwrap();
+    let job = Arc::new(OrderingJob::new(tracks.clone()));
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut s = UiState::new(core.clone(), cx);
+        s.playlist_sel = Some(playlist.0);
+        s.tracks = Arc::new(core.library.playlist_tracks(playlist).unwrap());
+        s
+    });
+    cx.simulate_resize(size(px(1180.), px(760.)));
+    cx.run_until_parked();
+    let open = |cx: &mut gpui::VisualTestContext| {
+        let order = cx.debug_bounds("automix-order").unwrap();
+        assert!(order.left() > cx.debug_bounds("automix-toggle").unwrap().right());
+        assert!(order.right() < cx.debug_bounds("wave-top").unwrap().left());
+        for id in ["automix-pause", "automix-skip", "automix-transition"] {
+            assert!(cx.debug_bounds(id).is_none());
+        }
+        cx.simulate_click(order.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("order-menu-entry-0").is_some());
+        assert!(cx.debug_bounds("order-menu-entry-1").is_some());
+        assert!(cx.debug_bounds("order-menu-entry-2").is_none());
+    };
+    *core.mix_preparation.arranging.lock().unwrap() = Some(job.clone());
+    open(cx);
+    let best_item = cx.debug_bounds("order-menu-entry-1").unwrap();
+    cx.simulate_click(best_item.center(), Default::default());
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.order_button_mode(), OrderMode::Best);
+        assert!(s.order_status_text().is_some());
+        assert!(Arc::ptr_eq(&s.tracks, &s.shown_tracks()));
+    });
+    let best = vec![ids[2], ids[0], ids[1], ids[0]];
+    assert!(publish_order(
+        &core,
+        &job,
+        best.clone(),
+        Some(Stamp::current(&core)),
+        false
+    ));
+    view.update(cx, |s, cx| {
+        assert!(s.poll(), "Best completion needs to repaint an idle window");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.shown_entries(&s.shown_tracks()), entries(&best));
+        assert_eq!(s.order_status_text(), None);
+        assert!(s.automix_queue.rows.is_empty());
+        assert!(!s.automix_active);
+        assert!(!s.automix_shuffle.load(Ordering::Acquire));
+    });
+    open(cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.order_button_mode(), OrderMode::Order);
+        assert!(Arc::ptr_eq(&s.tracks, &s.shown_tracks()));
+    });
+    open(cx);
+    cx.simulate_keystrokes("up space");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.shown_entries(&s.shown_tracks()), entries(&best));
+        assert!(!s.automix_active);
+    });
+    // A late result after switching back to Order can only warm the cache.
+    let next = Arc::new(OrderingJob::new(tracks.clone()));
+    *core.mix_preparation.arranging.lock().unwrap() = Some(next.clone());
+    core.analysis
+        .content_revision
+        .fetch_add(1, Ordering::Release);
+    view.update(cx, |s, _| {
+        s.poll();
+        assert!(Arc::ptr_eq(&s.tracks, &s.shown_tracks()));
+        s.select_automix_order(OrderMode::Order);
+    });
+    assert!(publish_order(
+        &core,
+        &next,
+        best.clone(),
+        Some(Stamp::current(&core)),
+        false
+    ));
+    view.update(cx, |s, _| {
+        s.poll();
+        assert_eq!(s.order_button_mode(), OrderMode::Order);
+        assert!(Arc::ptr_eq(&s.tracks, &s.shown_tracks()));
+        s.select_automix_order(OrderMode::Best);
+        assert_eq!(s.shown_entries(&s.shown_tracks()), entries(&best));
+    });
+    assert_eq!(
+        core.library
+            .playlist_tracks(playlist)
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        tracks
+    );
+    assert!(
+        core.engine
+            .snapshot()
+            .decks
+            .iter()
+            .all(|d| d.track_id.is_none())
+    );
+}
+
 #[test]
 fn selecting_best_before_the_first_queue_still_prepares_playlist_playback() {
     let (_dir, core, tracks) = crate::automix::tests::fixture();
@@ -289,7 +409,14 @@ fn full_workspace_order_menu_keeps_playback_rows_until_ack_and_dismisses(
         cx.notify();
     });
     cx.run_until_parked();
-    view.read_with(cx, |s, _| {
+    view.update(cx, |s, _| {
+        assert!(s.automix_queue.rows.is_empty());
+        assert_eq!(s.order_button_mode(), OrderMode::Best);
+        assert_eq!(
+            s.shown_tracks().iter().map(|t| t.id).collect::<Vec<_>>(),
+            best
+        );
+        s.select_automix_order(OrderMode::Order);
         assert_eq!(
             s.shown_tracks().iter().map(|t| t.id).collect::<Vec<_>>(),
             tracks

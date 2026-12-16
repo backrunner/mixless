@@ -11,11 +11,13 @@ imageType: image/png
 
 ## Start and sequence
 
-Select a playlist and enable **AUTO**. With empty decks, the first playable song starts in list order, even with shuffle enabled. Subsequent songs follow sequence or shuffle. Each shuffle cycle visits every entry before reshuffling, and the playlist loops continuously.
+With **AUTO** off, use the order button beside it to switch between **Playlist order** and **Best order**. The list updates when Best is ready. Previewing an order leaves playback and the saved playlist unchanged.
+
+Enable **AUTO** to start mixing. **Shuffle** is available only while AUTO is on. With empty decks, playback starts with the first playable track in the list, even in Shuffle. Each shuffle cycle visits every entry before reshuffling, and the playlist loops continuously.
 
 Unless you have selected an order mode, AUTO uses **BEST** when a valid cached order is ready. On a cache miss, playback starts in the current playlist order while Best is calculated in the background. Completing that calculation keeps this session's order unchanged; the result is available at the next AUTO start or when you select **BEST**. During the current app session, each source playlist remembers its own **ORDER**, **SHUFFLE** or **BEST** selection, including **All Tracks**. Switching sources restores that source's choice or checks its own Best cache. Restoring **BEST** also requires a valid cache; a missing or outdated result falls back to **ORDER** and is recalculated in the background without changing this pass. Browsing with **Keep current** leaves the playing source's mode unchanged.
 
-While **BEST** is calculating, the order button remains available. Switch to **ORDER** or **SHUFFLE** without waiting; the calculation continues to warm the cache and cannot change your selection.
+You can switch back to **Playlist order** while Best is calculating. The result is cached without changing your selection.
 
 AutoMix prepares its source playlist in the background. Each track’s entry, completed incoming mix and carried tempo/key constrain its exit. The list and playback share these plans; a new lap is planned separately so its entrance does not overlap the current lap’s exit.
 

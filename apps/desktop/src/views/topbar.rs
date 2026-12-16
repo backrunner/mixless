@@ -306,8 +306,8 @@ impl UiState {
                     )
                     .when(self.automix_active, |row| {
                         row.child(self.render_automix_chip(width < 1280., cx))
-                            .child(self.render_automix_controls(cx))
-                    }),
+                    })
+                    .child(self.render_automix_controls(cx)),
             )
             .child(divider())
             .child(layout_group)

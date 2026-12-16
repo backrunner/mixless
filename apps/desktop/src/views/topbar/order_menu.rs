@@ -2,7 +2,6 @@
 use crate::{automix::OrderMode, state::UiState, theme};
 use gpui::{Bounds, MouseButton, Pixels, Window, div, point, prelude::*, px};
 use std::{cell::Cell, rc::Rc};
-const MODES: [OrderMode; 3] = [OrderMode::Order, OrderMode::Shuffle, OrderMode::Best];
 
 #[derive(Default)]
 pub(crate) struct OrderMenu {
@@ -34,20 +33,25 @@ impl UiState {
         } else {
             self.order_button_mode()
         };
-        self.order_menu.highlighted = MODES.iter().position(|m| *m == selected).unwrap_or(0);
+        self.order_menu.highlighted = OrderMode::available(self.automix_active)
+            .iter()
+            .position(|m| *m == selected)
+            .unwrap_or(0);
         self.keyboard_focus.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
     }
     pub(crate) fn order_menu_key(&mut self, key: &gpui::Keystroke, cx: &mut gpui::Context<Self>) {
+        let modes = OrderMode::available(self.automix_active);
+        let count = modes.len();
         match key.key.as_str() {
             "escape" | "tab" => self.order_menu.open = false,
-            "up" => self.order_menu.highlighted = (self.order_menu.highlighted + 2) % 3,
-            "down" => self.order_menu.highlighted = (self.order_menu.highlighted + 1) % 3,
+            "up" => self.order_menu.highlighted = (self.order_menu.highlighted + count - 1) % count,
+            "down" => self.order_menu.highlighted = (self.order_menu.highlighted + 1) % count,
             "home" => self.order_menu.highlighted = 0,
-            "end" => self.order_menu.highlighted = 2,
+            "end" => self.order_menu.highlighted = count - 1,
             "enter" | "space" => {
-                self.select_automix_order(MODES[self.order_menu.highlighted]);
+                self.select_automix_order(modes[self.order_menu.highlighted]);
                 self.order_menu.open = false;
             }
             _ => return,
@@ -89,7 +93,7 @@ impl UiState {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        for (i, mode) in MODES.into_iter().enumerate() {
+        for (i, &mode) in OrderMode::available(self.automix_active).iter().enumerate() {
             let detail = if mode == OrderMode::Best && q.error.is_some() {
                 "Retry".to_string()
             } else if self.automix_active && mode == q.effective {

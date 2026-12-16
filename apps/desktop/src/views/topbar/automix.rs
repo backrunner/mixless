@@ -1,4 +1,4 @@
-//! AutoMix-only mode and transport controls.
+//! Library order selector and AutoMix transport controls.
 use super::*;
 use crate::views::TextTip;
 use gpui::{Stateful, div, svg};
@@ -39,9 +39,11 @@ impl UiState {
         let shuffle = mode == crate::automix::OrderMode::Shuffle;
         let best = mode == crate::automix::OrderMode::Best;
         let label = mode.label();
-        let tip = "Choose playback order";
-        let paused = self.snapshot.automix_paused;
-        let enabled = self.snapshot.automix_on;
+        let tip = if self.automix_active {
+            "Choose playback order"
+        } else {
+            "Choose track order"
+        };
         div()
             .flex()
             .flex_none()
@@ -70,7 +72,9 @@ impl UiState {
                                 theme::TEXT
                             }),
                     )
-                    .tooltip(move |_, cx| cx.new(|_| TextTip(tip.into())).into())
+                    .when(!self.order_menu.open, |el| {
+                        el.tooltip(move |_, cx| cx.new(|_| TextTip(tip.into())).into())
+                    })
                     .on_click(cx.listener(|s, _, window, cx| {
                         s.open_order_menu(window, cx);
                     })),
@@ -81,6 +85,18 @@ impl UiState {
                     .text_color(theme::MUTED)
                     .child(status)
             }))
+            .when(self.automix_active, |row| {
+                row.child(self.render_automix_transport(cx))
+            })
+    }
+
+    fn render_automix_transport(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let paused = self.snapshot.automix_paused;
+        let enabled = self.snapshot.automix_on;
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(6.))
             .child(
                 button("automix-pause", paused, enabled)
                     .w(px(26.))
