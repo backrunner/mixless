@@ -100,6 +100,17 @@ pub(crate) fn fit(
     // The locked search may have chosen an equally close shift in the
     // opposite direction. Keep the target verified for this speed.
     let sounding = pb + pitch;
+    if shift != 0. && (shift - pitch).abs() > TOLERANCE {
+        // Opposite neighbours are only tied if the aligned chords agree.
+        let cost = |target| crate::score::overlap_dissonance(a, b, ra, rb, pa, target);
+        if key == 1.
+            || cost(sounding)
+                .zip(cost(pb + shift))
+                .is_some_and(|(speed, locked)| speed > locked)
+        {
+            return None;
+        }
+    }
     let (score, residual, reliable) = crate::score::overlap_key_match(a, b, ra, rb, pa, sounding)
         .unwrap_or_else(|| crate::score::window_key_match(a, b, ra.1, rb.0, pa, sounding));
     (reliable && score > 0. && residual.abs() <= TOLERANCE).then_some(SpeedMatch {
@@ -169,6 +180,30 @@ mod tests {
             locked
         )
         .is_none());
+    }
+
+    #[test]
+    fn speed_cannot_reverse_a_measured_preference_between_two_neighbours() {
+        let (mut a, mut b) = pair("2B");
+        // C major against F sharp major. Both one-semitone moves
+        // are neighbours, but raising B avoids more chord collisions.
+        for (track, root, third, fifth) in [(&mut a, 0, 0.7, 0.8), (&mut b, 6, 0.3, 0.8)] {
+            let mut chroma = [0.; 12];
+            chroma[root] = 1.;
+            chroma[(root + 4) % 12] = third;
+            chroma[(root + 7) % 12] = fifth;
+            track.tonal_frames.push(mixless_protocol::TonalFrame {
+                start_sec: 0.,
+                end_sec: 8.,
+                chroma,
+            });
+        }
+        let r = (0., 8.);
+        let key = crate::score::overlap_key_match(&a, &b, r, r, 0., 0.).unwrap();
+        assert_eq!(key, (0.85, 1., true));
+        let speed = |rate| fit(&a, &b, r, r, 0., 0., &[rate; 3], key);
+        assert!(speed(SEMITONE).is_some());
+        assert!(speed(1. / SEMITONE).is_none());
     }
 
     #[test]

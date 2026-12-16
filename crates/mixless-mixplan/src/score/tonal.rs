@@ -230,7 +230,12 @@ impl LocalKeys {
         !self.0.is_empty() && self.0.iter().all(|piece| piece.certainty >= RELIABLE)
     }
 
-    pub(crate) fn match_at(&self, pa: f32, pb: f32) -> (f32, f32, bool) {
+    pub(crate) fn match_at(
+        &self,
+        pa: f32,
+        pb: f32,
+        collision: impl Fn(f32) -> Option<f32>,
+    ) -> (f32, f32, bool) {
         if self.0.is_empty() || !pa.is_finite() || !pb.is_finite() {
             return (0., 0., false);
         }
@@ -244,12 +249,17 @@ impl LocalKeys {
             }
             return (native, 0., false);
         }
-        let (score, shift) = correction(pa, pb, |delta| {
-            self.0
-                .iter()
-                .map(|piece| piece.score(delta))
-                .fold(1., f32::min)
-        });
+        let (score, shift) = correction(
+            pa,
+            pb,
+            |delta| {
+                self.0
+                    .iter()
+                    .map(|piece| piece.score(delta))
+                    .fold(1., f32::min)
+            },
+            collision,
+        );
         (score, shift, true)
     }
 }
@@ -262,7 +272,11 @@ pub(crate) fn overlap_key_match(
     pa: f32,
     pb: f32,
 ) -> Option<(f32, f32, bool)> {
-    local_keys(a, b, ra, rb).map(|keys| keys.match_at(pa, pb))
+    local_keys(a, b, ra, rb).map(|keys| {
+        keys.match_at(pa, pb, |target| {
+            overlap_dissonance(a, b, ra, rb, pa, target)
+        })
+    })
 }
 
 /// Compare simultaneous local contexts, splitting at boundaries on either
@@ -386,9 +400,9 @@ mod tests {
             let b = track(&[root]);
             let keys = local_keys(&a, &b, (0., 8.), (0., 8.)).unwrap();
             let cam = if root == 1 { "3B" } else { "1B" };
-            assert_eq!(keys.match_at(pa, pb), (1., 0., true));
+            assert_eq!(keys.match_at(pa, pb, |_| None), (1., 0., true));
             assert_eq!(super::super::match_keys("8B", cam, pa, pb), Some((1., 0.)));
-            assert_eq!(keys.match_at(pa, 0.), (0.5, pb, true));
+            assert_eq!(keys.match_at(pa, 0., |_| None), (1., pb, true));
             assert!(keys.permits(pa, pb));
             assert!(!keys.permits(pa, -pb));
         }
@@ -410,7 +424,7 @@ mod tests {
         }
         let r = (0., 16.);
         let keys = local_keys(&a, &b, r, r).unwrap();
-        assert!(!keys.match_at(0., 0.).2);
+        assert!(!keys.match_at(0., 0., |_| None).2);
         assert!(keys.permits(0., 0.));
         assert!(!keys.permits(0., -1.));
         assert!(overlap_dissonance(&a, &b, r, r, 0., -1.).unwrap() < 0.13);

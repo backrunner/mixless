@@ -81,7 +81,7 @@ pub const STRATEGIES: [StrategyId; 9] = [
 #[derive(Debug, Clone)]
 pub struct PlannerOptions {
     /// Match the inaudible incoming deck to the sounding outgoing key, then
-    /// hold it. Search the nearest match within `score::MAX_KEY_SHIFT`.
+    /// hold it. Prefer the same key, then a compatible key within `score::MAX_KEY_SHIFT`.
     pub harmonic_key_shift: bool,
     /// Audition-oriented policy. False preserves the original catalog golden tables.
     pub smooth: bool,
@@ -195,7 +195,7 @@ impl Planner {
     }
 
     pub fn plan_next(&self, ctx: &PlanContext<'_>) -> MixPlan {
-        Self::for_playback(self.ranked_next(ctx))
+        Self::for_playback(self.standalone(ctx))
     }
 
     // Preparation can deduct a tempo cost from a zero-score blend. Keep
@@ -208,6 +208,29 @@ impl Planner {
             }
         }
         plan
+    }
+
+    // At the end of a set there is no departure forecast, but the same
+    // entrance shortlist can still offer a better sounding key. Keep the
+    // original winner on ties, including missing pitch evidence.
+    fn standalone(&self, ctx: &PlanContext<'_>) -> MixPlan {
+        if !self.options.harmonic_key_shift
+            || !self.options.smooth
+            || self.options.strategy.is_some()
+            || ctx.outgoing.tonal_frames.is_empty()
+            || ctx.incoming.tonal_frames.is_empty()
+        {
+            return self.ranked_next(ctx);
+        }
+        let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
+        let _scope = session.enter();
+        let candidates = self.plan_choices(ctx, true);
+        let priority = score::entrance_priority(ctx, &candidates);
+        candidates
+            .into_iter()
+            .rev()
+            .max_by_key(priority)
+            .expect("planner always returns a plan or a failure")
     }
 
     fn ranked_next(&self, ctx: &PlanContext<'_>) -> MixPlan {

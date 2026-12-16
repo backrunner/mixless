@@ -42,7 +42,12 @@ impl ScoreComponents {
 }
 
 mod audible;
-pub(crate) use audible::{audible_tonal_clash_cost, clash_cost, source_tension, tuning, Tuning};
+#[cfg(test)]
+pub(crate) use audible::alignment;
+pub(crate) use audible::{
+    audible_tonal_clash_cost, clash_cost, entrance_priority, source_tension, tuning, Alignment,
+    Tuning,
+};
 mod keys;
 
 pub(crate) fn window_key_match(
@@ -102,7 +107,7 @@ pub(crate) fn applied_key_score(score: f32, proposed: f32, applied: f32) -> f32 
 mod tonal;
 pub(crate) use tonal::{
     local_keys, measured_shift, overlap_dissonance, overlap_key_match, tonal_tail_supported,
-    tonality, Tonality,
+    tonality, Tonality, DISSONANT,
 };
 
 #[cfg(test)]
@@ -115,17 +120,11 @@ pub(crate) fn key_match(a: &TrackAnalysis, b: &TrackAnalysis, pa: f32, pb: f32) 
 }
 
 /// Largest automatic transposition, in semitones from the recording's own
-/// key. DJs rarely transpose, and then almost always by one semitone; a
-/// larger shift changes how the record sounds for its whole pass. The second
-/// semitone is priced as a last resort (`shift_cost`), for pairs that would
-/// otherwise only play the outgoing record out. Keys beyond reach stay a
-/// conflict, which the planner answers by keeping the pitched parts apart
-/// or by a phrase handoff.
+/// key. Larger shifts can colour the entire remaining vocal. If no common
+/// target fits, separate the pitched parts or use a phrase handoff.
 pub(crate) const MAX_KEY_SHIFT: f32 = 2.;
 
-/// Ranking cost of transposing the incoming record by `semitones`. The first
-/// semitone is a small preference for the recorded key; every further one
-/// has to beat a mix that leaves the record alone by a clear margin.
+/// Cost of a pitch change, independent of the resulting musical interval.
 pub(crate) fn shift_cost(semitones: f32) -> f32 {
     let s = semitones.abs();
     0.025 * s + 0.08 * (s - 1.).max(0.)
@@ -140,9 +139,12 @@ pub(super) fn match_keys(a: &str, b: &str, pa: f32, pb: f32) -> Option<(f32, f32
         return None;
     }
     let interval = keys::KeyInterval::new(a, b)?;
-    Some(keys::correction(pa, pb, |delta| {
-        interval.compatibility(delta)
-    }))
+    Some(keys::correction(
+        pa,
+        pb,
+        |delta| interval.compatibility(delta),
+        |_| None,
+    ))
 }
 
 pub(crate) fn section(track: &TrackAnalysis, sec: f32) -> S {

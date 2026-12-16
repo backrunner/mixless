@@ -4,7 +4,7 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 47;
+pub const ORDER_VERSION: u32 = 49;
 
 pub use crate::scheduling::OrderPriority;
 pub use mixless_protocol::SetArc;
@@ -469,7 +469,18 @@ fn key_cost(a: &TrackAnalysis, b: &TrackAnalysis, allow_shift: bool) -> f32 {
                 } else {
                     crate::score::applied_key_score(compatible, shift, 0.)
                 };
-                let cost = 0.5 * (1. - compatible) * certainty + 0.25 * (1. - certainty);
+                // Price the control movement independently of the sounding
+                // interval. An exact match outranks a neighbouring key even
+                // at the two-semitone limit. Keep the conservative estimate
+                // for transposed neighbours without aligned chord evidence.
+                let fit = if compatible == 1. {
+                    compatible - crate::score::shift_cost(shift)
+                } else if compatible > 0. && shift != 0. {
+                    0.5 / shift.abs().max(1.)
+                } else {
+                    compatible
+                };
+                let cost = 0.5 * (1. - fit) * certainty + 0.25 * (1. - certainty);
                 best = Some(best.map_or(cost, |old| old.min(cost)));
             }
         }
@@ -566,7 +577,12 @@ mod tests {
         assert!(key_cost(&a, &b, true) > 0.25);
         b.mix_regions[0].camelot = Some("3B".into());
         assert_eq!(key_cost(&a, &b, false), 0.5);
-        assert_eq!(key_cost(&a, &b, true), 0.25);
+        let exact_one = key_cost(&a, &b, true);
+        b.mix_regions[0].camelot = Some("6B".into());
+        let exact_two = key_cost(&a, &b, true);
+        b.mix_regions[0].camelot = Some("9B".into());
+        let neighbour = key_cost(&a, &b, true);
+        assert!(0. < exact_one && exact_one < exact_two && exact_two < neighbour);
         b.mix_regions[0].camelot = Some("8B".into());
         assert_eq!(key_cost(&a, &b, true), 0.);
     }

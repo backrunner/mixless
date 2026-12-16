@@ -41,7 +41,7 @@ fn harmonic_correction_is_prepared_and_held_without_an_audible_pitch_ramp() {
 }
 
 #[test]
-fn all_camelot_pairs_use_the_nearest_compatible_shift() {
+fn all_camelot_pairs_prefer_the_same_key_before_compatible_shifts() {
     // Moving one semitone advances seven slots around the wheel.
     for i in 1..=12i32 {
         for j in 1..=12i32 {
@@ -53,14 +53,21 @@ fn all_camelot_pairs_use_the_nearest_compatible_shift() {
                         let distance = (j + 7 * shift - i).rem_euclid(12);
                         distance == 0 || (ma == mb && matches!(distance, 1 | 11))
                     };
-                    let expected = (-2i32..=2).filter(|n| fits(*n)).map(i32::abs).min();
+                    let exact =
+                        (-2i32..=2).find(|n| ma == mb && (j + 7 * n - i).rem_euclid(12) == 0);
+                    let expected = exact
+                        .map(i32::abs)
+                        .or_else(|| (-2i32..=2).filter(|n| fits(*n)).map(i32::abs).min());
                     let (score, shift) = score::match_keys(&a, &b, 0., 0.).unwrap();
                     assert_eq!(
                         (score > 0.).then_some(shift.abs()),
                         expected.map(|n| n as f32),
                         "{a} → {b}"
                     );
-                    if score > 0. {
+                    if let Some(n) = exact {
+                        assert_eq!((score, shift), (1., n as f32));
+                    } else if score > 0. {
+                        assert_eq!(score, 0.85);
                         assert!(fits(shift as i32));
                     }
                 }
@@ -277,7 +284,7 @@ fn local_window_key_overrides_the_global_key_and_low_confidence_cannot_authorize
     b.mix_regions = vec![region(K::In, 0., 32., "3A"), region(K::In, 32., 64., "8A")];
     assert_eq!(
         score::window_key_match(&a, &b, 128., 0., 0., 0.),
-        (0.5, -1., true)
+        (1., -1., true)
     );
     assert_eq!(
         score::window_key_match(&a, &b, 128., 32., 0., 0.),

@@ -271,7 +271,11 @@ pub(super) fn direct(
         let local = crate::score::local_keys(a, b, ra, rb);
         let (key, shift, key_reliable) = local.as_ref().map_or_else(
             || window_key_match(a, b, end, bin, pa, pb),
-            |keys| keys.match_at(pa, pb),
+            |keys| {
+                keys.match_at(pa, pb, |target| {
+                    crate::score::overlap_dissonance(a, b, ra, rb, pa, target)
+                })
+            },
         );
         let measured = local
             .as_ref()
@@ -647,7 +651,7 @@ pub(super) fn direct(
     let (key, key_shift) = if let Some(pitch) = unlocked {
         // The speed carries the pitch; the KEY control stays where it was.
         lanes.pitch_b = Polyline::constant(ctx.offset_b.pitch_semitones);
-        (0.5 / pitch.abs().round().max(1.), pitch)
+        (key, pitch)
     } else {
         (key, key_shift)
     };

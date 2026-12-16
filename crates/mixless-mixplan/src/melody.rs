@@ -3,6 +3,7 @@ use mixless_protocol::{Polyline, TrackAnalysis};
 use std::sync::Arc;
 
 mod notes;
+pub(crate) use notes::joint_change;
 mod search;
 pub(crate) use search::Search;
 
@@ -320,7 +321,9 @@ pub(crate) fn preserved_for_shape(
             } else {
                 &cache.incoming_beats
             };
-            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5) {
+            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5)
+                && !notes::joint_release(p, ctx, Some(shape[1][3].start), low, high, d == 0)
+            {
                 return false;
             }
         }
@@ -432,7 +435,9 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
             } else {
                 &cache.incoming_beats
             };
-            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5) {
+            if !MelodyCache::has_beat_near(beats, anchor_beat, grid.meter() * 0.5)
+                && !notes::joint_release(p, ctx, p.handoff_bar, low, high, d == 0)
+            {
                 return false;
             }
         }

@@ -209,3 +209,141 @@ fn coordinated_bass_is_searched_alongside_the_original_shape() {
         "expected both an early split and a lower-risk bass exchange"
     );
 }
+
+fn transcribed(start_sec: f32, end_sec: f32, midi: u8) -> mixless_protocol::StemNote {
+    mixless_protocol::StemNote {
+        stem: mixless_protocol::StemKind::Instruments,
+        start_sec,
+        end_sec,
+        midi,
+        confidence: 0.8,
+    }
+}
+
+#[test]
+fn inner_chord_tones_need_sustained_spectral_and_simultaneous_note_evidence() {
+    for (scale, speed) in [(0.1, 0.8), (1., 1.), (2., 1.2)] {
+        let (mut a, mut b, mut p) = passage(scale, speed);
+        // A natural sits below a stronger Eb on deck A. Only B moves up
+        // a semitone. The dominant pitch pair alone misses the rub.
+        a.tonal_frames[0].chroma = [0.; 12];
+        a.tonal_frames[0].chroma[3] = 0.75 * scale;
+        a.tonal_frames[0].chroma[9] = 0.25 * scale;
+        b.tonal_frames[1].chroma = [0.; 12];
+        b.tonal_frames[1].chroma[9] = 1.;
+        b.tonal_frames = vec![b.tonal_frames[1].clone()];
+        a.stems.as_mut().unwrap().notes = vec![transcribed(10., 10. + 10. / speed, 69)];
+        b.stems.as_mut().unwrap().notes = vec![transcribed(3. + 6. / speed, 3. + 7.5 / speed, 69)];
+        let mut shape = split();
+        shape[1][2] = shape[1][3];
+        assert_eq!(risk(&p, &a, &b, shape), 0.);
+        p.lanes.pitch_b = Polyline::constant(1.);
+        assert!(risk(&p, &a, &b, shape) > 0.);
+        assert_eq!(risk(&p, &a, &b, split()), 0.);
+        p.lanes.pitch_b = Polyline::constant(0.5);
+        assert_eq!(risk(&p, &a, &b, shape), 0.);
+        p.lanes.pitch_a = Polyline::constant(-0.5);
+        assert!(risk(&p, &a, &b, shape) > 0.);
+        b.stems.as_mut().unwrap().notes[0].stem = mixless_protocol::StemKind::Vocals;
+        assert_eq!(risk(&p, &a, &b, shape), 0.);
+        b.stems.as_mut().unwrap().notes[0].stem = mixless_protocol::StemKind::Instruments;
+        a.stems.as_mut().unwrap().notes[0].end_sec = 10. + 8. / speed;
+        assert_eq!(risk(&p, &a, &b, shape), 0.);
+    }
+}
+
+#[test]
+fn compact_exchange_requires_a_shared_release_and_respects_protected_music() {
+    let (mut a, mut b, mut p) = fixture(1.);
+    for (t, pitch) in [(&mut a, 60), (&mut b, 61)] {
+        t.stems.as_mut().unwrap().notes = vec![
+            transcribed(8., 12., pitch),
+            transcribed(12., 16., pitch + 5),
+        ];
+        t.tonal_frames = vec![note(8., 12., pitch as usize % 12)];
+        t.phrase_boundaries = vec![mixless_protocol::PhraseBoundary {
+            time_sec: 28.,
+            confidence: 0.9,
+            novelty: 0.6,
+        }];
+    }
+    let c = ctx(&a, &b);
+    let samples = participation::samples(&p, &c, 16.).unwrap();
+    let conflicts = harmony::conflicts(&p, &c, &samples);
+    let fade = harmony::exchange(&conflicts, &p, &c, 0., 16.).unwrap();
+    let cues = [mixless_protocol::Cue {
+        index: 0,
+        frame: 0,
+        kind: mixless_protocol::CueKind::In,
+        user_set: true,
+    }];
+    let manual = PlanContext {
+        cues_in: &cues,
+        ..ctx(&a, &b)
+    };
+    assert!(harmony::exchange(&conflicts, &p, &manual, 0., 16.).is_none());
+    assert!(harmony::exchange(&conflicts, &p, &c, 6., 16.).is_none());
+    assert!(harmony::exchange(&conflicts, &p, &c, 0., 6.).is_none());
+    let mut shape = split();
+    for deck in &mut shape {
+        deck[2] = fade;
+        deck[3] = Fade {
+            start: 5.9375,
+            end: 6.,
+        };
+    }
+    assert!(crate::melody::preserved_for_shape(&shape, &p, &c, 16.));
+    // Rendering replaces the nominal handoff with the actual bass entry.
+    let mut other = shape;
+    other[1][3] = Fade {
+        start: 9.,
+        end: 9.25,
+    };
+    assert!(!crate::melody::preserved_for_shape(&other, &p, &c, 16.));
+    let fs = frames(&p, &c).unwrap();
+    render::apply(&mut p, &fs, &shape, &c).unwrap();
+    assert!(crate::melody::preserved(&p, &c));
+    assert!(!crate::phrasing::exit_boundary(&a, 12.));
+    b.stems.as_mut().unwrap().notes[0].end_sec = 13.;
+    assert!(!crate::melody::preserved_for_shape(
+        &shape,
+        &p,
+        &ctx(&a, &b),
+        16.
+    ));
+    assert!(!crate::melody::preserved(&p, &ctx(&a, &b)));
+}
+
+#[test]
+fn a_short_vocal_accent_only_matters_alongside_a_confirmed_chord_clash() {
+    let (mut a, mut b, p) = fixture(1.);
+    a.tonal_frames = vec![note(8., 11.25, 3)];
+    a.tonal_frames[0].chroma[3] = 0.75;
+    a.tonal_frames[0].chroma[9] = 0.25;
+    b.tonal_frames = vec![note(8., 11.25, 3)];
+    let mut sung = transcribed(11., 11.25, 69);
+    sung.stem = mixless_protocol::StemKind::Vocals;
+    a.stems.as_mut().unwrap().notes = vec![transcribed(8., 10., 69), sung];
+    b.stems.as_mut().unwrap().notes = vec![transcribed(8., 11.25, 70)];
+    let mut layered = split();
+    layered[1][2] = layered[1][3];
+    let mut vocal = layered;
+    vocal[0][2] = Fade { start: 3., end: 4. };
+    // The same pair just below and above a joint chroma share of 1/16.
+    for share in [0.24, 0.26] {
+        b.tonal_frames[0].chroma[3] = 1. - share;
+        b.tonal_frames[0].chroma[10] = share;
+        let chord = risk(&p, &a, &b, layered);
+        let accent = risk(&p, &a, &b, vocal);
+        if share < 0.25 {
+            assert_eq!((chord, accent), (0., 0.));
+        } else {
+            assert!(chord > 0. && chord <= 0.05);
+            assert!(accent > 0. && accent <= 0.025);
+        }
+    }
+    vocal[0][0] = vocal[0][2];
+    assert_eq!(risk(&p, &a, &b, vocal), 0.);
+    a.stems.as_mut().unwrap().notes.remove(0);
+    assert_eq!(risk(&p, &a, &b, layered), 0.);
+}

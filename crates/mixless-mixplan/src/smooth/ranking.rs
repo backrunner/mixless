@@ -333,7 +333,9 @@ impl Evidence {
             + length_fit
             + history_delta
             - groove_penalty
-            - crate::score::shift_cost(key_shift)
+            // Price a verified exact correction within the key term. Even
+            // at two semitones its cost stays below the neighbour discount.
+            - crate::score::shift_cost(key_shift) * if key == 1. { 0.10 } else { 1. }
             - quiet_pair * 0.25
             - surge * 0.15
             - if n < 2. {

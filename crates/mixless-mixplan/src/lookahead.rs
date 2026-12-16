@@ -64,7 +64,7 @@ impl Planner {
         let Some(next) =
             following.filter(|t| t.tempo.global_bpm.is_finite() && t.tempo.global_bpm > 0.)
         else {
-            let mut plan = self.ranked_next(ctx);
+            let mut plan = self.standalone(ctx);
             if plan.failure_reason.is_some()
                 && self.options.smooth
                 && self.options.strategy.is_none()
@@ -134,6 +134,7 @@ impl Planner {
         };
         let best = selection::choose(
             ctx,
+            self.options.harmonic_key_shift,
             first,
             [alternative, held],
             |p| crate::tempo_recovery::arrange(self, ctx, Some(next), exit_cues, p),
@@ -147,9 +148,7 @@ impl Planner {
                     exit_cues,
                     entry_cues,
                 )
-                .map_or(1.5, |next_plan| {
-                    crate::order::audible_cost(&next_plan, ctx.incoming, next, 0., 0.)
-                })
+                .map(|next_plan| crate::order::audible_cost(&next_plan, ctx.incoming, next, 0., 0.))
             },
         );
         if best.failure_reason.is_some() {

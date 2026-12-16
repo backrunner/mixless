@@ -281,6 +281,7 @@ pub(super) fn generate<'a>(
     }
     let conflicts = conflicts();
     if !conflicts.is_empty() {
+        let exchange = harmony::exchange(conflicts, p, ctx, protected, arrival);
         let mut rejected = search::Failures::default();
         for i in 0..result.len() {
             let shape = result[i].shape;
@@ -288,14 +289,22 @@ pub(super) fn generate<'a>(
             if risk == 0. {
                 continue;
             }
-            let Some(variant) = harmony::together(shape, p.incoming_start_bar, n) else {
-                continue;
-            };
-            if harmony::cost(conflicts, &variant, reference) < risk
-                && seen.insert(search::key(&variant))
+            let tighter = exchange.map(|fade| {
+                let mut variant = shape;
+                variant[0][2] = fade;
+                variant[1][2] = fade;
+                variant
+            });
+            for variant in [harmony::together(shape, p.incoming_start_bar, n), tighter]
+                .into_iter()
+                .flatten()
             {
-                if let Some(c) = candidate(variant, &mut rejected) {
-                    result.push(c);
+                if harmony::cost(conflicts, &variant, reference) < risk
+                    && seen.insert(search::key(&variant))
+                {
+                    if let Some(c) = candidate(variant, &mut rejected) {
+                        result.push(c);
+                    }
                 }
             }
         }

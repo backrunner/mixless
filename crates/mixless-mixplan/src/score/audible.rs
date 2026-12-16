@@ -234,17 +234,27 @@ impl Sample {
     }
 }
 
+pub(crate) struct SourceTension {
+    pub dominant: [usize; 2],
+    pub dissonance: f32,
+    // Unlike dominant, each pitch here indexes its own source transcript.
+    pub neighbours: Option<([usize; 2], f32)>,
+}
+
 /// Sustained neighbouring pitch classes are stronger evidence of a clash
 /// than a high collision score from a changing or diffuse chord. Keep the
-/// identity of the pair in the outgoing record's pitch coordinates.
+/// dominant pair in the outgoing record's pitch coordinates.
 pub(crate) fn source_tension(
     plan: &MixPlan,
     ctx: &crate::PlanContext<'_>,
     u: f32,
-) -> Option<([usize; 2], f32)> {
+    check_parts: bool,
+) -> Option<SourceTension> {
     let mut b = chroma_at(ctx.incoming, plan.source_seconds_at(true, u))?;
     let a = chroma_at(ctx.outgoing, plan.source_seconds_at(false, u))?;
-    let shift = super::keys::relative(plan.lanes.pitch_a.sample(u), plan.incoming_pitch_at(u));
+    let pa = plan.lanes.pitch_a.sample(u);
+    let pb = plan.incoming_pitch_at(u);
+    let shift = super::keys::relative(pa, pb);
     b.rotate_right(shift as usize);
     let dominant = |c: &[f32; 12]| {
         let mut best = 0;
@@ -257,7 +267,39 @@ pub(crate) fn source_tension(
     };
     let pair = [dominant(&a), dominant(&b)];
     let d = super::tonal::dissonance(&a, &b)?;
-    (d > super::tonal::DISSONANT).then_some((pair, d))
+    // A chord tone can rub against the other backing without being
+    // the root or loudest note. Ignore bins below a flat spectrum and
+    // require at least half the joint mass of two four-note chord tones.
+    let neighbours = if check_parts && ((pb - pa) - (pb - pa).round()).abs() <= 0.005 {
+        neighbours(&a, &b, shift as usize)
+    } else {
+        None
+    };
+    Some(SourceTension {
+        dominant: pair,
+        dissonance: d,
+        neighbours,
+    })
+}
+
+fn neighbours(a: &[f32; 12], b: &[f32; 12], shift: usize) -> Option<([usize; 2], f32)> {
+    let mut neighbours = None;
+    let total_a = a.iter().sum::<f32>();
+    let total_b = b.iter().sum::<f32>();
+    let mut best = total_a * total_b / 32.;
+    for (i, &x) in a.iter().enumerate() {
+        if x <= total_a / 12. {
+            continue;
+        }
+        for j in [(i + 11) % 12, (i + 1) % 12] {
+            let mass = x * b[j];
+            if b[j] > total_b / 12. && mass > best {
+                best = mass;
+                neighbours = Some(([i, (j + 12 - shift) % 12], mass / (total_a * total_b)));
+            }
+        }
+    }
+    neighbours
 }
 
 fn collision(ca: &[f32; 12], cb: &[f32; 12], pa: f32, pb: f32) -> Option<f32> {
@@ -302,6 +344,124 @@ fn samples<'a>(
             b: lb,
         })
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub(crate) enum Alignment {
+    Unavailable,
+    Compromised,
+    #[default]
+    Unconfirmed,
+    Compatible,
+    Exact,
+}
+
+/// Keep entrances that can deliver the first available drop or major chorus.
+/// Later phrases still compete on overall merit, but key alone must not
+/// skip an entire passage. Respect the set of feasible cue choices.
+pub(crate) fn entrance_priority<'a>(
+    ctx: &'a crate::PlanContext<'_>,
+    candidates: &[MixPlan],
+) -> impl Fn(&MixPlan) -> Alignment + 'a {
+    let first = candidates
+        .iter()
+        .filter(|p| p.failure_reason.is_none())
+        .map(|p| p.t_in_b)
+        .min_by(f32::total_cmp)
+        .unwrap_or(0.);
+    // A lighter chorus before the main passage can remain a preview.
+    // Preserve complete drops even if a later chorus is mastered louder.
+    let b = ctx.incoming;
+    let peak = crate::drops::major_peaks(b)
+        .into_iter()
+        .chain(crate::drops::runs(b).into_iter().filter(|&(start, end)| {
+            b.sections.iter().any(|s| {
+                s.label == mixless_protocol::SectionLabel::Drop
+                    && s.start_sec < end - 0.05
+                    && s.end_sec > start + 0.05
+            })
+        }))
+        .map(|(start, _)| start)
+        .filter(|&start| start >= first - 0.05)
+        .min_by(f32::total_cmp);
+    move |p| {
+        if p.failure_reason.is_some() {
+            return Alignment::Unavailable;
+        }
+        // Only apply the vocal guard to a verified key preference.
+        // Keep the normal safety ranking for uncertain chroma, where
+        // pitch may already be avoiding a measured collision.
+        let pitch = p.incoming_pitch_at(p.incoming_start_bar);
+        let changed = (pitch - ctx.offset_b.pitch_semitones).abs() >= 0.5;
+        let fit = alignment(p, ctx);
+        let fragment = fit >= Alignment::Compatible && crate::experience::vocal_fragment(p, b);
+        // Avoid carrying a large pitch change through the whole song for
+        // a terminal exchange that barely overlaps.
+        let terminal = pitch.abs() > 1. + crate::varispeed::TOLERANCE
+            && crate::experience::terminal_handoff(p, ctx.outgoing, b);
+        if changed && (fragment || terminal) {
+            Alignment::Compromised
+        } else if peak.is_some_and(|start| p.t_in_b > start + 0.05) {
+            Alignment::Unconfirmed
+        } else {
+            fit
+        }
+    }
+}
+
+/// Compare the sounding overlap only. Tempo preparation and solo recovery
+/// can add many bars in other keys. A nominal match without a shared tonal
+/// foreground, or with conflicting chords, earns no selection priority.
+pub(crate) fn alignment(plan: &MixPlan, ctx: &crate::PlanContext<'_>) -> Alignment {
+    use Alignment::*;
+    let (a, b) = (ctx.outgoing, ctx.incoming);
+    let start = plan.incoming_start_bar;
+    let end = plan.overlap_end_bar();
+    if plan.failure_reason.is_some()
+        || plan.transition_mode != Some(mixless_protocol::TransitionMode::BeatBlend)
+        || plan.lanes.loop_a.is_some()
+        || plan.lanes.loop_b.is_some()
+        || end <= start
+    {
+        return Unconfirmed;
+    }
+    let Some(m) = measure(plan, a, b, None) else {
+        return Unconfirmed;
+    };
+    if m.observed < 1.
+        || m.observed < m.sounding * 0.5
+        || m.planned > super::tonal::DISSONANT * m.observed
+    {
+        return Unconfirmed;
+    }
+    let range = |side| {
+        (
+            plan.source_seconds_at(side, start),
+            plan.source_seconds_at(side, end),
+        )
+    };
+    let Some(keys) = super::local_keys(a, b, range(false), range(true)) else {
+        return Unconfirmed;
+    };
+    let pa = plan.lanes.pitch_a.sample(start);
+    let pb = plan.incoming_pitch_at(start);
+    let tolerance = if plan.incoming_varispeed {
+        crate::varispeed::TOLERANCE
+    } else {
+        0.005
+    };
+    let (fit, shift, reliable) = keys.match_at(pa, pb, |_| None);
+    if !reliable
+        || shift.abs() > tolerance
+        || fit == 0.
+        || crate::experience::needs_repair(plan, a, b)
+    {
+        Unconfirmed
+    } else if fit == 1. {
+        Exact
+    } else {
+        Compatible
+    }
 }
 
 pub(crate) fn audible_tonal_clash_cost(

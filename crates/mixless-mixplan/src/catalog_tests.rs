@@ -151,7 +151,7 @@ fn sounding_offsets_and_stretch_ownership() {
     }
     let same = track(3, 128., "8A", S::Intro, 64, 0.8, 1.);
     close(score::key_match(&a, &same, 1., 1.).0, 1.);
-    assert!(score::key_match(&a, &same, 1., 0.).0 < 1.);
+    assert_eq!(score::key_match(&a, &same, 1., 0.), (1., 1.));
 }
 #[test]
 fn local_tempo_map_warps_incoming_and_clock() {
