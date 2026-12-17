@@ -14,7 +14,10 @@
   ],
   "assets": {
     "binding": "ASSETS",
-    "run_worker_first": ["/download", "/download/", "/api/releases", "/api/releases/"],
+    "run_worker_first": [
+      "/download", "/download/", "/api/releases", "/api/releases/",
+      "/media/automix-020.mp4", "/media/night-shift/performance.mp4"
+    ],
     "directory": "build",
     "html_handling": "force-trailing-slash",
     "not_found_handling": "404-page"

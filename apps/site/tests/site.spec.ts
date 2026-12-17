@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 const beta = { version: 'v0.1.0-beta.2', channel: 'beta', size: 33843871, bundled: { url: 'https://github.com/backrunner/mixless/releases/download/v0.1.0-beta.2/Mixless-macOS-0.1.0-beta.2-with-models.dmg', size: 199456507 }, notes: 'https://github.com/backrunner/mixless/releases/tag/v0.1.0-beta.2', checksum: 'https://github.com/backrunner/mixless/releases/download/v0.1.0-beta.2/SHA256SUMS.txt' };
 test.beforeEach(async ({ page }) => {
@@ -204,6 +205,31 @@ test('older releases do not advertise an unavailable model installer', async ({ 
   await expect(page.locator('.mx-release-status')).toContainText(beta.version);
   await expect(page.locator('.mx-download-options a[href*="variant=bundled"]')).toHaveCount(0);
   await expect(page.locator('.mx-download-main a')).toHaveAttribute('href', '/download');
+});
+
+test('video byte ranges match the source when seeking and probing the end', async ({ request }) => {
+  for (const movie of ['/media/automix-020.mp4', '/media/night-shift/performance.mp4']) {
+    const bytes = readFileSync(`static${movie}`);
+    const size = bytes.length;
+    const mid = Math.floor(size / 2);
+    const head = await request.head(movie);
+    expect(head.headers()['accept-ranges']).toBe('bytes');
+    expect(head.headers()['content-length']).toBe(String(size));
+    for (const [range, start, end] of [
+      [`${mid}-${mid + 63}`, mid, mid + 63],
+      ['-32', size - 32, size - 1],
+      [`${size - 16}-`, size - 16, size - 1]
+    ] as const) {
+      const response = await request.get(movie, { headers: { Range: `bytes=${range}` } });
+      expect(response.status()).toBe(206);
+      expect(response.headers()['content-range']).toBe(`bytes ${start}-${end}/${size}`);
+      expect(response.headers()['content-length']).toBe(String(end - start + 1));
+      expect((await response.body()).equals(bytes.subarray(start, end + 1))).toBe(true);
+    }
+    const pastEnd = await request.get(movie, { headers: { Range: `bytes=${size}-` } });
+    expect(pastEnd.status()).toBe(416);
+    expect(pastEnd.headers()['content-range']).toBe(`bytes */${size}`);
+  }
 });
 
 for (const locale of ['en', 'zh']) {

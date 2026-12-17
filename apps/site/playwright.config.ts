@@ -10,7 +10,7 @@ export default defineConfig({
     { name: 'mobile', use: { ...devices['iPhone 13'], defaultBrowserType: 'chromium' } }
   ],
   webServer: process.env.SITE_TEST_URL ? undefined : {
-    command: 'node scripts/serve-build.mjs 4174',
+    command: 'pnpm exec wrangler dev --local --ip 127.0.0.1 --port 4174',
     url: 'http://127.0.0.1:4174',
     reuseExistingServer: !process.env.CI
   }

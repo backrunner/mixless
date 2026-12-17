@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "svedocs dev",
-    "build": "svedocs build --mode static",
+    "build": "svedocs build --mode static && node scripts/index-videos.mjs",
     "deploy": "pnpm build && wrangler deploy --no-autoconfig",
     "preview": "svedocs preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",

@@ -13,7 +13,6 @@ pnpm check
 pnpm check:content
 pnpm test:releases
 pnpm build
-node scripts/serve-build.mjs 4174
 pnpm exec playwright install chromium
 pnpm test:e2e
 ```
@@ -55,7 +54,7 @@ This regenerates the committed site icon, transparent rounded favicons, rounded 
 
 ## Hosting
 
-`pnpm build` writes the static site to `build/`. Wrangler publishes those files using Cloudflare Workers Static Assets. `wrangler.jsonc` owns the `mixless-site` Worker and its custom domain, `mixless.alkinum.com`, in the Alkinum account. `worker.mjs` handles `/download` and `/api/releases`; other requests use the `ASSETS` binding. No secrets are needed.
+`pnpm build` writes the static site to `build/` and indexes MP4 sizes for seeking. Wrangler publishes those files using Cloudflare Workers Static Assets. `wrangler.jsonc` owns the `mixless-site` Worker and its custom domain, `mixless.alkinum.com`, in the Alkinum account. `worker.mjs` handles `/download`, `/api/releases` and byte ranges for the two demo videos. Add any new demo MP4 paths to `run_worker_first`. Other requests use the `ASSETS` binding. No secrets are needed.
 
 After the validation commands above pass, deploy from `apps/site` using an authenticated Wrangler session:
 
@@ -64,7 +63,7 @@ pnpm exec wrangler whoami
 pnpm run deploy
 ```
 
-The local static host (`node scripts/serve-build.mjs 4174`) uses the same release resolver. Plain static hosting or `svedocs preview` alone does not serve the download endpoints. Use `pnpm exec wrangler dev` after building to validate the full Worker locally.
+By default Playwright starts a local Worker on port 4174 to exercise the deployed routing and video streaming code. The optional static host (`node scripts/serve-build.mjs 4175`) shares the release resolver and range parser. Plain static hosting or `svedocs preview` alone does not serve the download endpoints.
 
 For a deployment preview without publishing, run `pnpm build && pnpm exec wrangler deploy --dry-run --no-autoconfig`. Credentials stay in Wrangler's local login or the deployment environment; never put them in the repository. Deployment is manual; the website CI only validates and uploads a build artifact.
 
