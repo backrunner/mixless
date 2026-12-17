@@ -24,7 +24,7 @@ for (const locale of ['en', 'zh'] as const) {
     await page.goto(home);
     await hydrated(page);
     await expect(page.locator('main')).toHaveCount(1);
-    await expect(page.locator('h1')).toContainText(locale === 'zh' ? '自然接着流动' : 'One continuous flow');
+    await expect(page.locator('h1')).toContainText(locale === 'zh' ? '混成一场演出' : 'into a DJ set');
     await expect(page.locator('html')).toHaveAttribute('lang', locale === 'zh' ? 'zh-CN' : 'en');
     await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', new RegExp(`https://mixless.alkinum.com${locale === 'zh' ? '/zh' : '/'}/*$`));
     await expect(page.locator('link[hreflang="zh-CN"]')).toHaveCount(1);
@@ -43,14 +43,20 @@ for (const locale of ['en', 'zh'] as const) {
     await expect(page.locator('.mx-release-badge')).toHaveText(locale === 'zh' ? 'Beta 测试版' : 'Beta');
     await page.screenshot({ path: info.outputPath(`${locale}-home.png`), fullPage: true, animations: 'disabled' });
 
-    const cut = page.getByRole('button', { name: locale === 'zh' ? 'Drop 切换' : 'Drop cut', exact: true });
-    await cut.click();
-    await expect(cut).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.locator('.mx-transition-description')).toContainText('build-up');
-    await expect(page.locator('.mx-transition')).toHaveAttribute('data-mode', 'cut');
+    const chapters = page.locator('.setlist a');
+    await expect(chapters).toHaveCount(3);
+    await expect(chapters.nth(1)).toContainText(locale === 'zh' ? '鼓点重叠' : 'Drums overlap');
+    await chapters.nth(1).click();
+    const session = page.locator('.mx-session');
+    await expect(session).toBeVisible();
+    await expect(session.locator('.chapters button').nth(1)).toHaveAttribute('aria-pressed', 'true');
+    await expect(session.locator('.deck h3')).toHaveText(['A In Reverse', 'B Slipstream']);
+    await page.keyboard.press('Escape');
+    await expect(session).not.toBeVisible();
+    await expect(chapters.nth(1)).toBeFocused();
     await page.locator('.mx-motion-toggle').click();
     await expect(page.locator('.mx-landing')).toHaveAttribute('data-motion', 'paused');
-    expect(await page.locator('.mx-playhead').evaluate(el => getComputedStyle(el).animationPlayState)).toBe('paused');
+    expect(await page.locator('.mx-signal i').first().evaluate(el => getComputedStyle(el).animationPlayState)).toBe('paused');
     for (const layer of ['::before', '::after']) {
       const ambient = await page.locator('.mx-hero').evaluate((el, pseudo) => {
         const style = getComputedStyle(el, pseudo);
@@ -70,7 +76,7 @@ for (const locale of ['en', 'zh'] as const) {
 
     await page.locator('.mx-language').click();
     await expect(page).toHaveURL(locale === 'zh' ? /\/$/ : /\/zh\/?$/);
-    await expect(page.locator('h1')).toContainText(locale === 'zh' ? 'Your tracks.' : '让你的音乐');
+    await expect(page.locator('h1')).toContainText(locale === 'zh' ? 'Turn a playlist' : '把你的歌单');
     expect(errors).toEqual([]);
   });
 
@@ -98,7 +104,12 @@ for (const locale of ['en', 'zh'] as const) {
     await page.goto(`${docs}/`);
     await hydrated(page);
     if (info.project.name === 'mobile') {
-      await page.locator('.mx-menu-button').click();
+      const menu = page.locator('.mx-menu-button');
+      await menu.click();
+      await page.keyboard.press('Escape');
+      await expect(menu).toBeFocused();
+      await expect(menu).toHaveAttribute('aria-expanded', 'false');
+      await menu.click();
       await expect(page.locator('.mx-menu-button')).toHaveAttribute('aria-expanded', 'true');
       await page.locator(`.mx-mobile-menu .sd-mobile-docnav a[href="${docs}/automix"]`).click();
       await expect(page).toHaveURL(new RegExp(`${docs}/automix`));
@@ -160,9 +171,8 @@ test('all public routes, assets, agent endpoints, missing routes and reduced mot
     expect(response.headers()['content-type']).toContain('image/png');
   }
   expect(await page.locator('.sd-root').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(12, 12, 14)');
-  expect(await page.locator('.mx-track i').first().evaluate(el => getComputedStyle(el).transitionDuration)).toBe('0s');
-  expect(await page.locator('.mx-playhead').evaluate(el => getComputedStyle(el).animationName)).toBe('none');
-  expect(await page.locator('.mx-flow-line').evaluate(el => getComputedStyle(el).animationName)).toBe('none');
+  expect(await page.locator('.setlist img').first().evaluate(el => getComputedStyle(el).transitionDuration)).toBe('0s');
+  expect(await page.locator('.mx-signal i').first().evaluate(el => getComputedStyle(el).animationName)).toBe('none');
   for (const layer of ['::before', '::after']) {
     expect(await page.locator('.mx-hero').evaluate((el, pseudo) => getComputedStyle(el, pseudo).animationName, layer)).toBe('none');
   }
@@ -194,4 +204,201 @@ test('older releases do not advertise an unavailable model installer', async ({ 
   await expect(page.locator('.mx-release-status')).toContainText(beta.version);
   await expect(page.locator('.mx-download-options a[href*="variant=bundled"]')).toHaveCount(0);
   await expect(page.locator('.mx-download-main a')).toHaveAttribute('href', '/download');
+});
+
+for (const locale of ['en', 'zh']) {
+  test(`${locale}: load the demo on demand, seek, close and replay`, async ({ page, request }) => {
+    const movie = '/media/automix-020.mp4';
+    const loads: string[] = [];
+    page.on('request', r => { if (r.url().endsWith(movie)) loads.push(r.url()); });
+    await page.goto(locale === 'zh' ? '/zh/' : '/');
+    await hydrated(page);
+    const trigger = page.locator('.mx-product .recording');
+    await expect(trigger).toHaveAttribute('href', movie);
+    await expect(trigger.locator('.duration')).toHaveText('1:32');
+    expect(loads).toEqual([]);
+    const response = await request.get(movie, { headers: { Range: 'bytes=0-31' } });
+    expect(response.status()).toBe(206);
+    expect(response.headers()['content-type']).toContain('video/mp4');
+    expect((await response.body()).toString('ascii', 4, 8)).toBe('ftyp');
+
+    const player = page.locator('dialog:has(video)');
+    const video = player.locator('video');
+    await trigger.click();
+    await expect(player).toBeVisible();
+    await expect(video).toHaveAttribute('controls', '');
+    await expect(video.locator('track')).toHaveAttribute('src', `/media/automix-020.${locale}.vtt`);
+    // Some Linux Chromium builds omit proprietary codecs. Exercise the actual
+    // unsupported-media state there and run the decoder path in a capable browser.
+    if (await video.evaluate((v: HTMLVideoElement) => !!v.canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"'))) {
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0);
+      expect(await video.evaluate((v: HTMLVideoElement) => v.muted)).toBe(false);
+      expect(await video.evaluate((v: HTMLVideoElement) => Math.round(v.duration))).toBe(92);
+      await video.evaluate((v: HTMLVideoElement) => { v.textTracks[0].mode = 'hidden'; });
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.textTracks[0].cues?.length)).toBe(7);
+      const chapters = player.locator('.chapters button');
+      await chapters.nth(1).click();
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(57);
+      await expect(chapters.nth(1)).toHaveAttribute('aria-pressed', 'true');
+      await chapters.first().click();
+      await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(5);
+      await expect(chapters.first()).toHaveAttribute('aria-pressed', 'true');
+    } else {
+      await expect(player.getByRole('alert')).toBeVisible();
+    }
+    await page.keyboard.press('Escape');
+    await expect(player).not.toBeVisible();
+    await expect(trigger).toBeFocused();
+    await expect(video).not.toHaveAttribute('src');
+    expect(await video.evaluate((v: HTMLVideoElement) => v.paused)).toBe(true);
+    await trigger.press('Enter');
+    await expect(player).toBeVisible();
+    await player.locator('.bar button').click();
+    await expect(player).not.toBeVisible();
+  });
+}
+
+test('demo errors give an alternative and release the player for a retry', async ({ page }) => {
+  await page.route('**/media/*.mp4', route => route.abort());
+  await page.goto('/');
+  await hydrated(page);
+  await page.locator('.recording').click();
+  const error = page.getByRole('alert');
+  await expect(error).toContainText('video');
+  await expect(error.getByRole('link')).toHaveAttribute('href', '/media/automix-020.mp4');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('video')).not.toHaveAttribute('src');
+});
+
+for (const locale of ['en', 'zh'] as const) {
+  test(`${locale}: Night Shift loads on demand and keeps time across solo, pause and seek`, async ({ page }, info) => {
+    const loads: string[] = [];
+    page.on('request', r => {
+      if (/\.mp[34]$/.test(r.url())) loads.push(r.url().split('/').pop()!);
+    });
+    await page.goto(locale === 'zh' ? '/zh/' : '/');
+    await hydrated(page);
+    const trigger = page.locator('.preview');
+    await expect(trigger).toHaveAttribute('href', '/media/night-shift/performance.mp4');
+    await expect(trigger.locator('.duration')).toHaveText('0:39');
+    expect(loads).toEqual([]);
+    await trigger.click();
+    const player = page.locator('.mx-session');
+    const slider = player.getByRole('slider');
+    const time = () => slider.evaluate((el: HTMLInputElement) => el.valueAsNumber);
+    const toggle = player.locator('.toggle');
+    const parts = player.locator('.parts button');
+    const chapters = player.locator('.chapters button');
+    await expect.poll(time).toBeGreaterThan(0.1);
+    expect(loads).toEqual(['mix.mp3']);
+    await chapters.nth(1).click();
+    await expect.poll(time).toBeGreaterThan(8);
+    await expect(player.locator('.wave path').first()).toHaveAttribute('d', /^M0,/);
+    await parts.nth(2).click();
+    await expect(parts.nth(2)).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(time).toBeGreaterThan(8.3);
+    expect(loads).toEqual(['mix.mp3', 'drums.mp3']);
+    await toggle.click();
+    const paused = await time();
+    for (const part of [1, 3, 4, 0]) {
+      await parts.nth(part).click();
+      await expect(parts.nth(part)).toHaveAttribute('aria-pressed', 'true');
+      expect(await time()).toBe(paused);
+    }
+    expect(loads).toEqual(['mix.mp3', 'drums.mp3', 'vocals.mp3', 'bass.mp3', 'instruments.mp3']);
+    await slider.press('End');
+    expect(await time()).toBe(39);
+    await expect(chapters.last()).toHaveAttribute('aria-pressed', 'true');
+    await toggle.click();
+    await expect.poll(time).toBeLessThan(4);
+    await chapters.last().click();
+    await expect.poll(time).toBeGreaterThan(16);
+    await player.screenshot({ path: info.outputPath(`${locale}-night-shift.png`) });
+    await page.keyboard.press('Escape');
+    await expect(player).not.toBeVisible();
+    await expect(trigger).toBeFocused();
+    await trigger.press('Enter');
+    await expect(parts.first()).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(time).toBeGreaterThan(0);
+    await expect(parts.nth(1)).toContainText('0:28');
+    await parts.nth(1).click();
+    await expect.poll(time).toBeGreaterThan(28);
+    await expect(chapters.last()).toHaveAttribute('aria-pressed', 'true');
+    await player.locator('.close').click();
+    await expect(player).not.toBeVisible();
+  });
+}
+
+test('Night Shift keeps both waveforms and the running audio source across listening points', async ({ page }) => {
+  await page.addInitScript(() => {
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      const root = document.documentElement;
+      root.dataset.audioStarts = String(Number(root.dataset.audioStarts ?? 0) + 1);
+      return start.apply(this, args);
+    };
+  });
+  await page.goto('/');
+  await hydrated(page);
+  await page.locator('.preview').click();
+  const player = page.locator('.mx-session');
+  const slider = player.getByRole('slider');
+  const waves = () => player.locator('.wave path').evaluateAll(paths => paths.map(p => p.getAttribute('d')));
+  await expect(player.locator('.toggle')).toHaveAccessibleName('Pause');
+  const initial = await waves();
+  expect(initial).toHaveLength(2);
+  for (const [index, edge] of [8, 16].entries()) {
+    await slider.evaluate((el: HTMLInputElement, time) => {
+      el.valueAsNumber = time - 0.5;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, edge);
+    await expect(player.locator('.chapters button').nth(index + 1)).toHaveAttribute('aria-pressed', 'true');
+    expect(await waves()).toEqual(initial);
+    // Only the initial play and the explicit seeks may start a new source.
+    await expect(page.locator('html')).toHaveAttribute('data-audio-starts', String(index + 2));
+  }
+});
+
+test('Night Shift recovers from failed audio and ignores a delayed request after close', async ({ page }) => {
+  await page.route('**/night-shift/mix.mp3', route => route.abort(), { times: 1 });
+  await page.goto('/');
+  await hydrated(page);
+  await page.locator('.preview').click();
+  const player = page.locator('.mx-session');
+  await expect(player.getByRole('status')).toContainText('load this audio');
+  await player.getByRole('button', { name: 'Try again' }).click();
+  await expect(player.locator('.toggle')).toHaveAccessibleName('Pause');
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/night-shift/bass.mp3', async route => {
+    await pending;
+    await route.continue();
+  });
+  await player.getByRole('button', { name: 'Bass' }).click();
+  await expect(player.getByRole('status')).toContainText('Loading');
+  await page.keyboard.press('Escape');
+  release();
+  await page.locator('.setlist a').last().click();
+  await expect(player.locator('.toggle')).toHaveAccessibleName('Pause');
+  await expect(player.locator('.parts button').first()).toHaveAttribute('aria-pressed', 'true');
+  await expect(player.locator('.chapters button').last()).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the same Night Shift video and all three cue points work without JavaScript', async ({ browser, request, baseURL }) => {
+  const page = await browser.newPage({ baseURL, javaScriptEnabled: false });
+  try {
+    await page.goto('/');
+    const movie = '/media/night-shift/performance.mp4';
+    await expect(page.locator('.preview')).toHaveAttribute('href', movie);
+    const links = page.locator('.setlist a');
+    for (const [index, time] of [0, 8, 16].entries()) {
+      await expect(links.nth(index)).toHaveAttribute('href', movie + '#t=' + time);
+    }
+    const response = await request.get(movie, { headers: { Range: 'bytes=0-31' } });
+    expect(response.status()).toBe(206);
+    expect(response.headers()['content-type']).toContain('video/mp4');
+    expect((await response.body()).toString('ascii', 4, 8)).toBe('ftyp');
+  } finally {
+    await page.close();
+  }
 });

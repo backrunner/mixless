@@ -6,7 +6,7 @@ const url = process.env.SITE_URL ?? 'https://mixless.alkinum.com';
 export default defineConfig({
   site: {
     name: 'mixless', title: 'mixless', url,
-    description: 'A native Mac DJ workspace. Local AI analysis, dual decks, and musical AutoMix.'
+    description: 'Mix local tracks on two decks or let AutoMix play your set. Free, open-source DJ software for macOS.'
   },
   build: { mode: 'static' },
   theme: {
@@ -21,9 +21,10 @@ export default defineConfig({
     radius: '10px',
     brand: { label: 'mixless', href: '/', logo: '/brand/icon.png', mark: false },
     nav: [
-      { label: 'The workspace', labelKey: 'site.workspace', href: '/#workspace' },
+      { label: 'Demo', labelKey: 'site.workspace', href: '/#demo' },
       { label: 'AutoMix', href: '/#automix' },
-      { label: 'Guide', labelKey: 'site.guide', href: '/docs' }
+      { label: 'Guide', labelKey: 'site.guide', href: '/docs' },
+      { label: 'GitHub', href: 'https://github.com/backrunner/mixless' }
     ],
     footer: { text: 'mixless', links: [] }
   },

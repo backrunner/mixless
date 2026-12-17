@@ -32,3 +32,6 @@ acquired/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# Local campaign exports and drafts
+/promo/

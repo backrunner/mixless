@@ -9,6 +9,23 @@
   },
   "capture": "Native macOS window capture at 2x; no upscaling or painted UI.",
   "screenshots": {
+    "workspace-020": {
+      "file": "workspace-020.png",
+      "width": 2880,
+      "height": 1802,
+      "capturedAt": "2026-12-18T02:45:28+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T16:57:07Z"
+      },
+      "binarySha256": "d62355c5c5f34b4172ce4825a19c80d51b22aa399b366674f350817372a4dc2a",
+      "capture": "Native macOS window at 2x during the Slipstream to In Reverse transition. Original PNG without retouching or upscaling.",
+      "scope": "f98ced7408a23467b9285679548869cd26f2521f using a temporary queue preview driver and an isolated offline clock. Best order with Overpass, Slipstream and In Reverse from Night Shift.",
+      "sha256": "da5da5109b20ca9032b06719c9ac1a9782c35411fe3a7910726ab355156e9b50"
+    },
     "workspace": {
       "width": 2880,
       "height": 1800

@@ -1,6 +1,6 @@
 ---
 title: "mixless — 免费 macOS DJ 混音软件"
-description: "免费、开源的 macOS DJ 混音软件。通过双唱盘、设备端分轨和 AutoMix 自动混音，在原生工作台中混合本地音乐。"
+description: "试听 AutoMix 的实际混音效果，用 Best order 预览歌单顺序，随时接手双唱盘。mixless 是免费开源的 macOS DJ 混音软件。"
 layout: "home"
 image: /images/social.png
 imageAlt: "mixless 双唱盘工作台"
@@ -10,6 +10,8 @@ imageType: image/png
 ---
 
 mixless 是免费、开源的 macOS DJ 工作台。导入本地音乐，在 Mac 上准备节拍网格和分轨，通过双唱盘或 AutoMix 开始混音。
+
+[试听《Night Shift》，切换分轨](https://mixless.alkinum.com/zh/#demo)
 
 [快速上手](/docs)
 

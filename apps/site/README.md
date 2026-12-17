@@ -24,12 +24,24 @@ Run these commands in `apps/site`, or use `pnpm -C apps/site` from the repositor
 
 - `content/pages/index.md` owns home metadata and the Markdown representation for agents. Other standalone pages are privacy and support.
 - `content/docs` contains the user guide. Chinese mirrors the same paths under `zh` in both content roots. English routes are `/` and `/docs`; Chinese routes are `/zh` and `/docs/zh`.
-- `src/lib/landing` owns the landing, responsive screenshots, and interactive transition illustration. The illustration is schematic and does not play audio. Continuous motion can be paused and honors reduced motion.
+- `src/lib/landing` owns the responsive workspace image, Night Shift player and chapter links. The main click opens the interactive mix. A direct MP4 link works without JavaScript or Web Audio. The app recording is available under the image. Keep the original MP4 and its two caption tracks in sync with the chapter times in `Demo.svelte`.
 - The [brand skill](../../.agents/skills/mixless-brand/SKILL.md) defines lowercase spelling, wordmark tracking, palette, and image capture rules. `Wordmark.svelte` is shared by the navbar, footer, and download panel.
 - `src/lib/theme` replaces navigation and footer through the public svedocs component contract.
 - `src/lib/styles/theme.css` restyles reading surfaces and tools. The framework CSS retains accessible dialog and content behavior; the default home, pixel decoration, header and footer are not used.
 - Reading pages use the framework's `plain` mode and open article columns. The hero divider is the single heading separator; prose headings have no decorative border or extra top padding. Keep table, code, navigation and focus boundaries intact. `tests/reading.spec.ts` audits every English/Chinese reading route at desktop/mobile widths under both OS color preferences and saves screenshots plus computed style evidence.
 - `src/lib/messages.ts` contains translated interface and landing copy. Use `resolveLocalizedHref` for internal component links.
+
+## Night Shift
+
+Night Shift features original music made for the demo with locally generated ACE Music vocals and instrumentation. We evaluated all 12 directed pairs from the four source tracks in mixless 0.2.0. Slipstream → In Reverse had the highest planner score among the overlapping transitions that ran without fallback. We also listened to the renders. Best order placed this pair together in Overpass → Slipstream → In Reverse.
+
+The player and waveform video use one uninterrupted excerpt from 118.5 to 157.5 seconds of that render. The only edits are a constant gain and fades at the two outer edges. The three links seek to the opening, drum overlap and bass change within this take. For future selections, audition the handoff and exclude fallback plans, hard cuts and internal splices.
+
+The mix and four stems in `static/media/night-shift` share a 39-second clock. mixless separated the master for solo listening. Only requested audio loads. Regenerate `night-shift.json` with the audio and update the listening points in `session.ts` together. The timeline stores 400 waveform samples per physical deck, crossfader positions at 20 Hz and one level digit per 100 ms of each audio file. Deck A carries In Reverse and deck B carries Slipstream throughout.
+
+The separate 92-second recording shows one continuous native 0.2.0 Best order session. BackRunner’s Summer Endpoint leads into BubbleCan’s Don’t trust me, followed by BackRunner’s Neon. The second link seeks to 0:57. The video follows the engine master with a constant gain and short fades at the beginning and end.
+
+The site uses `assets/screenshots/workspace-020.png` for the landing page and social card. The README has a separate source capture. Keep original recordings, working files and social exports out of the site build.
 
 The root and catch-all routes share `SitePage.svelte`, preserving svedocs page loading, search, metadata, alternate languages and compiled Markdown. Keep the generated Markdown-twin and `llms.txt` routes connected.
 

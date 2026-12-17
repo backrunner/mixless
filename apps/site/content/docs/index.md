@@ -30,7 +30,7 @@ Open **mixless → Preferences…** (or **Settings…**) with **Cmd+,**. In **Au
 ## Start the set
 
 1. Select the playlist you want to play.
-2. Drag rows to choose the order.
+2. With **AUTO** off, use the button beside it to preview **Best order**. Wait for the list to update. To set the order yourself, choose **Playlist order** and drag rows.
 3. Press **AUTO**. With empty decks, mixless loads and starts the first playable track.
 4. Use sequence or shuffle for the following tracks. AutoMix repeats the playlist.
 

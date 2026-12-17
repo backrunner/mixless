@@ -19,7 +19,7 @@ Sample rate and output bit depth default to **System / device current**, reading
 
 Sources are converted to the output sample rate while preserving playback duration and pitch at normal speed. Mixing and effects use 32-bit float internally, with final conversion to the physical output format handled by CoreAudio. **Current audio** shows the physical master/headphone formats separately from the processing stream. Increasing sample rate or bit depth does not recover detail absent from the source, and this mixer does not provide bit-perfect playback.
 
-macOS output uses CoreAudio and defaults to **Low latency (auto · 256 frames)**. This requests 256 frames independently for master and headphone outputs, choosing the nearest size within each device's supported range when needed. If the range is unknown, the device default is retained. Existing manual buffer settings are preserved.
+macOS output uses CoreAudio and defaults to **Low latency (auto, 256 frames)**. This requests 256 frames independently for master and headphone outputs, choosing the nearest size within each device's supported range when needed. If the range is unknown, the device default is retained. Existing manual buffer settings are preserved.
 
 **Buffer size** offers 64, 128, 256, 512, 1024, or 2048 frames for both master and headphone outputs. A manual size must be supported by both enabled devices. **Current audio** shows the master output's actual callback size and buffer duration. At 48 kHz, 256 frames last about 5.33 ms; device, wireless transport, and audio processing delays add to total output latency.
 
