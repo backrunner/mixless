@@ -30,12 +30,12 @@ Audio and analysis stay on your Mac. Choose the standard installer (verified mod
 
 ## Current release
 
-[**mixless 0.1.0**](https://github.com/backrunner/mixless/releases/tag/v0.1.0) is the first stable release for macOS (universal Apple Silicon and Intel, Developer ID signed and Apple notarized). Highlights include:
+[**mixless 0.2.0**](https://github.com/backrunner/mixless/releases/tag/v0.2.0) is the current stable release for macOS (universal Apple Silicon and Intel, Developer ID signed and Apple notarized). Highlights include:
 
-- Separate AutoMix transition planning and background Best order workers, with phrase, vocal, rhythm, and sounding-key checks across consecutive transitions while respecting manual IN/OUT cues.
-- Single-model BS-RoFormer 4-stem separation (vocals, drums, bass, other) with MLX acceleration on Apple Silicon, CoreML and CPU fallbacks, and an optional offline installer with verified models.
-- Low-latency macOS audio by default, pinned statically linked FFmpeg audio processing, recording metadata preservation, and device-supported sample rate and bit depth controls.
-- Independent MIDI/HID controller presets, community adapter ABI, direct mapping controls, background folder imports, and missing-file recovery.
+- Stretch-aligned AutoMix playback, drum pickups, diffused reverb, joint gain and tone compensation, active loop-out rescues, and sustained harmonic clash separation across phrase-aligned stem exchanges.
+- Preview **Best order** with **AUTO** off, directional energy arc ordering, compatibility-weighted shuffle, active AutoMix effect readouts on decks and in the FX rack, and smooth **Resume Auto** recovery after manual overrides.
+- Faster Apple Silicon BS-RoFormer 4-stem separation (batched/fused MLX graphs, Accelerate vDSP/NEON spectral processing, pipelined GPU separation and CPU synthesis) with CPU fallback, plus faster shared-cache planning.
+- On-demand, resumable SHA-256-verified model downloads from **Preferences → Storage** with macOS system proxy routing and fallback mirrors, plus preserved manual cues and key tags across reanalysis.
 
 Analysis and transition choices remain estimates: preview unfamiliar pairs before using them in a set. See [release notes](https://github.com/backrunner/mixless/releases) for version-specific changes and known limitations.
 
