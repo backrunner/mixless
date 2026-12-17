@@ -49,14 +49,14 @@ cd mixless
 
 ## 网站
 
-安装 Node.js 22.12+ 和 pnpm，然后从仓库根目录执行：
+安装 Node.js 22.17+ 和 pnpm，然后从仓库根目录执行：
 
 ```bash
 pnpm -C apps/site install --frozen-lockfile
 pnpm -C apps/site dev
 ```
 
-网站使用 svedocs 与 svedocs-cli 0.2.1，首页、导航和主题均经过定制。英文内容直接放在 `content/docs` 与 `content/pages`，中文在各自的 `zh` 子目录中按相同路径组织。
+网站使用 svedocs 与 svedocs-cli 0.5.0，首页、导航和主题均经过定制。英文内容直接放在 `content/docs` 与 `content/pages`，中文在各自的 `zh` 子目录中按相同路径组织。
 
 ```bash
 pnpm -C apps/site check

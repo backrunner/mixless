@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { page } from '$app/stores';
+  import { page } from '$app/state';
   import { ErrorPage } from 'svedocs/theme';
   import config from 'virtual:svedocs/config';
   import pages from 'virtual:svedocs/page-index';
@@ -13,10 +13,10 @@
 <svelte:boundary>
   <svelte:component
     this={ErrorComponent}
-    status={$page.status}
-    message={$page.error?.message}
-    error={$page.error}
-    path={$page.url.pathname}
+    status={page.status}
+    message={page.error?.message}
+    error={page.error}
+    path={page.url.pathname}
     {config}
     {pages}
     {tree}
@@ -26,10 +26,10 @@
   />
   {#snippet failed(fallbackError)}
     <ErrorPage
-      status={$page.status}
-      message={$page.error?.message}
+      status={page.status}
+      message={page.error?.message}
       error={fallbackError instanceof Error ? fallbackError : { message: String(fallbackError) }}
-      path={$page.url.pathname}
+      path={page.url.pathname}
       {config}
       {pages}
       {tree}

@@ -84,7 +84,8 @@ test('all sitemap pages expose consistent SEO without JavaScript, including Goog
       'missing or duplicated site-name structured data');
       const article = metadata.jsonLd.find(data => ['WebPage', 'TechArticle'].includes(data['@type']));
       check(article?.headline === metadata.title && article?.url === entry.loc && article?.inLanguage === language, 'page structured data differs from HTML');
-      check(article?.author?.['@type'] === 'Organization', 'Alkinum must be an Organization');
+      const author = metadata.jsonLd.find(data => data['@id'] === article?.author?.['@id']);
+      check(author?.['@type'] === 'Organization' && author.name === 'Alkinum', 'Alkinum must be an Organization');
       if (metadata.image) {
         const image = await context.request.get(new URL(metadata.image).pathname);
         check(image.status() === 200 && image.headers()['content-type'].startsWith('image/'), 'social image unavailable');

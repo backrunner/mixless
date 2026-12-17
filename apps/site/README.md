@@ -1,10 +1,10 @@
 # mixless website
 
-The official website and user guide, built with **svedocs / svedocs-cli 0.2.2** and SvelteKit. Pages are prerendered with a custom dark theme, product landing, local search, and English/Chinese content. A small Cloudflare Worker resolves current GitHub releases for direct downloads; it needs no credentials.
+The official website and user guide, built with **svedocs / svedocs-cli 0.5.0** and SvelteKit 3. Pages are prerendered with a custom dark theme, product landing, local search, and English/Chinese content. A small Cloudflare Worker resolves current GitHub releases for direct downloads; it needs no credentials.
 
 ## Develop and validate
 
-Requires Node.js 22.12+ and the pnpm version pinned in `package.json`.
+Requires Node.js 22.17+ and the pnpm version pinned in `package.json`.
 
 ```sh
 pnpm install --frozen-lockfile

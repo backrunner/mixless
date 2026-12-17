@@ -50,14 +50,14 @@ when a control changes.
 
 ## Website
 
-From the repository root, with Node.js 22.12+ and pnpm:
+From the repository root, with Node.js 22.17+ and pnpm:
 
 ```bash
 pnpm -C apps/site install --frozen-lockfile
 pnpm -C apps/site dev
 ```
 
-The website uses svedocs and svedocs-cli 0.2.1 with a custom landing page, navigation, and theme. English content lives directly under `content/docs` and `content/pages`; Chinese mirrors it under each root's `zh` directory.
+The website uses svedocs and svedocs-cli 0.5.0 with a custom landing page, navigation, and theme. English content lives directly under `content/docs` and `content/pages`; Chinese mirrors it under each root's `zh` directory.
 
 ```bash
 pnpm -C apps/site check
