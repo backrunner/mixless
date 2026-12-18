@@ -1,59 +1,84 @@
 <div align="center">
 
-<img src="assets/branding/readme-icon.png" alt="mixless" width="112" height="112">
+<img src="assets/branding/readme-icon.png" alt="" width="92" height="92">
 
 # mixless
 
-**Your tracks. One continuous flow.**
+**Free, open-source DJ software for macOS**
 
-A native Mac DJ workspace with local AI analysis, dual decks, and musical AutoMix.
+Mix on two decks, or let AutoMix turn your playlist into a continuous set.
 
-[Website](https://mixless.alkinum.com) · [User guide](https://mixless.alkinum.com/docs) · [中文指南](https://mixless.alkinum.com/docs/zh) · [Download](https://mixless.alkinum.com/download)
+[**Download&nbsp;for&nbsp;macOS**](https://mixless.alkinum.com/download) &nbsp;&nbsp; [Hear&nbsp;AutoMix](https://mixless.alkinum.com/#demo) &nbsp;&nbsp; [User&nbsp;guide](https://mixless.alkinum.com/docs/) &nbsp;&nbsp; [中文指南](https://mixless.alkinum.com/docs/zh/)
 
 [![CI](https://github.com/backrunner/mixless/actions/workflows/ci.yml/badge.svg)](https://github.com/backrunner/mixless/actions/workflows/ci.yml)
-[![macOS](https://img.shields.io/badge/macOS-12%2B-18181b)](https://github.com/backrunner/mixless/releases)
+[![macOS 12 or later](https://img.shields.io/badge/macOS-12%2B-18181b)](https://github.com/backrunner/mixless/releases)
 [![MPL 2.0](https://img.shields.io/badge/license-MPL_2.0-f5a65b)](LICENSE)
 
 </div>
 
-[![mixless: dual decks, stem controls, spectral waveforms, mixer, effects and a local music library](assets/screenshots/workspace-readme.webp)](assets/screenshots/workspace.png)
+[![mixless playing Night Shift with Slipstream on deck B, In Reverse on deck A, and both waveforms above the mixer](assets/screenshots/workspace-readme.webp)](assets/screenshots/workspace-020.png)
 
-mixless turns a folder of music into a continuous set. Mix by hand, let AutoMix plan the handoffs, or take control whenever you want. Built in Rust with a GPU-rendered [GPUI](https://github.com/zed-industries/gpui) interface and a native audio engine.
+[**Listen to this transition**](https://mixless.alkinum.com/#demo) from *Slipstream* to *In Reverse*. Solo the drums, bass or vocals to hear how the two tracks fit together.
 
-- **Musical AutoMix.** Plans around phrases, tempo, key, energy and vocals, with blends, bass swaps, build-up-to-drop cuts, spinbacks and loop-outs. Your IN/OUT cues set the boundaries; optional live moves add filter and stem gestures between transitions.
-- **Hands-on decks.** Beat sync, key lock, hot cues, loops, scratching, four FX slots per deck and 70 effects.
-- **Local AI preparation.** On-device stem separation and note analysis. Shape vocals, drums and instruments independently; no cloud inference or Python runtime.
-- **Your library.** Queue folder imports, organize playlists, reorder tracks by dragging, and bring in Spotify playlist metadata. Reconnect moved files automatically or locate them yourself while preserving playlists and manual cues.
-- **Your setup.** Master/headphone device and channel routing, independent deck/master gain and limiters, persistent preferences, and MIDI/HID controller profiles with hotplug discovery, mapping, feedback and portable presets. 12 independent Pioneer DJ, Hercules and Numark profiles are based on manufacturer protocols; physical-device validation is pending.
+## Install
 
-Audio and analysis stay on your Mac. Choose the standard installer (verified models download on first use) or the installer with models for offline stem analysis on Apple Silicon. Spotify supplies metadata, not mixing audio; optional audio acquisition requires separately installed tools. See [Privacy](PRIVACY.md).
+Both installers run on **macOS 12 or later** on Apple Silicon and Intel. Open the DMG and drag **mixless** into **Applications**.
 
-## Current release
+| Installer | When to choose it |
+| --- | --- |
+| [**Standard**](https://mixless.alkinum.com/download) | Smaller download. The app fetches verified models on first use. |
+| [**With models**](https://mixless.alkinum.com/download?variant=bundled) | Prepare stems and notes on Apple Silicon without an internet connection. |
 
-[**mixless 0.2.0**](https://github.com/backrunner/mixless/releases/tag/v0.2.0) is the current stable release for macOS (universal Apple Silicon and Intel, Developer ID signed and Apple notarized). Highlights include:
+Intel Macs can play previously separated tracks. New stem and note analysis requires Apple Silicon and runs locally. Both installers use the same library. Updates preserve your installer choice.
 
-- Stretch-aligned AutoMix playback, drum pickups, diffused reverb, joint gain and tone compensation, active loop-out rescues, and sustained harmonic clash separation across phrase-aligned stem exchanges.
-- Preview **Best order** with **AUTO** off, directional energy arc ordering, compatibility-weighted shuffle, active AutoMix effect readouts on decks and in the FX rack, and smooth **Resume Auto** recovery after manual overrides.
-- Faster Apple Silicon BS-RoFormer 4-stem separation (batched/fused MLX graphs, Accelerate vDSP/NEON spectral processing, pipelined GPU separation and CPU synthesis) with CPU fallback, plus faster shared-cache planning.
-- On-demand, resumable SHA-256-verified model downloads from **Preferences → Storage** with macOS system proxy routing and fallback mirrors, plus preserved manual cues and key tags across reanalysis.
+Downloads prefer the latest stable release. If none exists yet, they use the latest beta. Published installers are Developer ID signed and Apple notarized. Use **mixless → Check for Updates…** for your current channel.
 
-Analysis and transition choices remain estimates: preview unfamiliar pairs before using them in a set. See [release notes](https://github.com/backrunner/mixless/releases) for version-specific changes and known limitations.
+[Release notes](https://github.com/backrunner/mixless/releases) &nbsp; [Other downloads](https://mixless.alkinum.com/#downloads) &nbsp; [SHA-256 checksums](https://mixless.alkinum.com/download?asset=checksum)
 
-## Get started
+## Play your first set
 
-Download a macOS installer from [the direct download](https://mixless.alkinum.com/download), open the DMG, and move mixless to Applications. The app targets **macOS 12+**, with Apple Silicon and Intel release builds. The download selects the latest stable release, falling back to the latest beta when no stable release exists. [Other download options](https://mixless.alkinum.com/#downloads) include an installer with models, beta, previous releases, checksums, and source code. Both installers use the same app and library; automatic updates preserve the installed variant. Stem and note inference requires Apple Silicon; including models does not enable inference on Intel.
+1. Click **+** beside **LIBRARY** and choose files or a folder. Each folder gets its own playlist.
+2. Press **Cmd+,** and open **Audio I/O**. Choose a master output, then click **Apply**.
+3. Select a playlist. With **AUTO** off, choose **Best order** to preview a sequence without changing the saved playlist.
+4. Press **AUTO** to start, or drag a track onto a deck and press Play.
 
-Published installers are universal, Developer ID signed and Apple notarized. Release builds check their own stable or beta update channel; use **mixless → Check for Updates…** to check manually, then restart when prompted. Development builds do not install public updates. Open **About mixless** to see and copy the version, channel and build details.
+[![Night Shift in the library with saved cues, planned IN and OUT points, and deck assignments](apps/site/static/images/guide/library.webp)](https://mixless.alkinum.com/docs/library/)
 
-1. Add music with **+ Files** or **+ Folder**.
-2. Check your output in **mixless → Preferences…** (**Cmd+,**).
-3. Select a playlist and press **AUTO**, or drag a track onto a deck and press Play.
+The **A** and **B** markers show which tracks are loaded. Numbered flags mark saved hot cues. Assign **IN** and **OUT** to set the boundaries for a transition.
 
-See the [first-mix guide](apps/site/content/docs/index.md), [AutoMix guide](apps/site/content/docs/automix.md), [MIDI guide](apps/site/content/docs/midi.md), and [keyboard shortcuts](apps/site/content/docs/shortcuts.md). The [official site](https://mixless.alkinum.com/docs) contains the full English and Chinese handbook.
+### Follow a handoff
+
+[![AutoMix controls showing a phrase blend from deck B to deck A with Best order selected](apps/site/static/images/guide/order.webp)](https://mixless.alkinum.com/docs/automix/)
+
+Here **B → A** means deck A is coming in. AutoMix considers phrases, tempo, key, energy and vocals when choosing a transition. Preview unfamiliar pairs before playing live. Adjusting an EQ, filter or fader takes over that control. **Resume Auto** hands it back.
+
+### Mix by hand
+
+[![Deck A with its platter, stem knobs, saved hot cues and loop controls](apps/site/static/images/guide/deck.webp)](https://mixless.alkinum.com/docs/decks/)
+
+- [**Decks and effects**](https://mixless.alkinum.com/docs/decks/) — Sync beats, lock the key, loop a phrase or scratch. Each deck has eight hot cues and four slots for 70 effects.
+- [**Stems**](https://mixless.alkinum.com/docs/storage/) — Adjust vocals, drums, bass and other instruments independently. Separation runs on your Mac without Python or a cloud service.
+- [**Audio and monitoring**](https://mixless.alkinum.com/docs/audio/) — Route the master and headphone channels, cue a deck and set gain and limiting.
+- [**Controllers**](https://mixless.alkinum.com/docs/midi/) — Learn MIDI controls or inspect a MIDI/HID preset. The 12 included Pioneer DJ, Hercules and Numark profiles are based on manufacturer protocols. Physical hardware validation is pending.
+- [**Keyboard shortcuts**](https://mixless.alkinum.com/docs/shortcuts/) — Press **Tab** to switch decks, **Space** to play or pause, and **?** for the full list.
+
+[Library imports](https://mixless.alkinum.com/docs/library/) can also bring in Spotify playlist metadata. Playback requires local audio or separately configured acquisition tools. See [Privacy](PRIVACY.md).
+
+<details>
+<summary><strong>What changed in 0.2.0</strong></summary>
+
+- Preview Best order with AUTO off. Follow energy changes through the set, see active effects and use Resume Auto after taking over a control.
+- AutoMix aligns time-stretched playback, balances gain and tone, and can use drum pickups or loop-outs to resolve a difficult handoff.
+- Apple Silicon accelerates four-stem separation with MLX and Accelerate. Model downloads can resume in **Preferences → Storage**.
+- Reanalysis keeps manual cue points and key tags.
+
+[Read the 0.2.0 release notes](https://github.com/backrunner/mixless/releases/tag/v0.2.0)
+
+</details>
 
 ## Develop
 
-Requires current stable Rust and full Xcode with the Metal compiler.
+mixless uses Rust, a native audio engine and a GPU-rendered [GPUI](https://github.com/zed-industries/gpui) interface. Install current stable Rust, full Xcode with the Metal compiler and CMake.
 
 ```bash
 ./dev.sh --check       # Check prerequisites
@@ -77,9 +102,9 @@ The first build may take longer. The script selects an Xcode installation with M
 | `crates/mixless-spotify`, `mixless-acquire*` | Playlist metadata and optional audio acquisition |
 | `crates/mixless-tools` | Packaging and release helpers |
 
-## Website
+### Website
 
-The site uses **svedocs 0.5.0**, with a custom landing page, local search, and complete English/Chinese content. Cloudflare Workers serves the static pages and resolves the latest release for direct downloads. Requires Node.js 22.17+ and pnpm.
+The [official website](https://mixless.alkinum.com/) uses **svedocs 0.5.0**, with a custom landing page, local search, and complete English/Chinese content. Cloudflare Workers serves the static pages and resolves the latest release for direct downloads. Requires Node.js 22.17+ and pnpm.
 
 ```bash
 pnpm -C apps/site install --frozen-lockfile
