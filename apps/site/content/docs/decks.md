@@ -13,6 +13,11 @@ imageType: image/png
 
 The highlighted deck receives selected-deck commands. **Tab** switches between A and B; **Space** toggles the selected deck's playback.
 
+<figure>
+  <a href="/images/guide/deck.webp" data-sveltekit-reload><img src="/images/guide/deck.webp" width="1120" height="680" alt="Selected deck A with tempo, platter and hot cues" loading="lazy" decoding="async"></a>
+  <figcaption>The amber border marks the selected deck. Pads 1 and 2 hold saved cues.</figcaption>
+</figure>
+
 **SYNC** aligns the follower to the reference deck. The interface distinguishes **MASTER**, **SYNC …** (acquiring), a locked **SYNC**, and **GRID … / NO GRID**. You can request sync while analysis is running; it engages when both grids are ready. Press again to cancel.
 
 Manual scrubbing, reversing, or changing the follower's tempo takes control of timing. Loading another track cancels a pending sync request.
@@ -53,11 +58,21 @@ Choose waveform placement and visibility in General preferences. Artwork appears
 
 Prepared stems expose **VOCAL**, **DRUMS**, **BASS**, and **OTHER** gain in a 2×2 control grid. They share the deck's transport. With all voices at unity, the original audio is preserved. Preparation happens locally and can continue while you play.
 
+<figure class="compact">
+  <a href="/images/guide/stems.webp" data-sveltekit-reload><img src="/images/guide/stems.webp" width="188" height="188" alt="Vocal, drums, bass and other stem knobs" loading="lazy" decoding="async"></a>
+  <figcaption>Here only the drums are turned up.</figcaption>
+</figure>
+
 All four knobs stay visible but disabled until the deck's stem audio is ready. Mute clicks and MIDI adjustments are also ignored while unavailable. If a cache has no independent bass stem, **BASS** remains disabled. MIDI mappings can still be learned in Preferences.
 
 ## Effects
 
 Each deck has four insert slots and a catalogue of 70 effects. Open **⋯** on a slot for grouped effects, beat timing, and parameter editing. Echo, reverb, filters, and rhythmic effects can help shape a handoff; use the level controls to manage the result.
+
+<figure>
+  <a href="/images/guide/effects.webp" data-sveltekit-reload><img src="/images/guide/effects.webp" width="1380" height="136" alt="Deck A effects rack with Echo, Flanger, Gate / Trans and Reverb" loading="lazy" decoding="async"></a>
+  <figcaption>Each slot has its own MIX knob and HOLD button.</figcaption>
+</figure>
 
 Quantize, Key Lock, vinyl/slip, filter/EQ resonance, FX visibility, and crossfader curve/reverse are saved in General preferences. See [audio setup](/docs/audio) for gain and headphone monitoring.
 

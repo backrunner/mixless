@@ -13,6 +13,11 @@ imageType: image/png
 
 高亮的唱盘接收当前唱盘快捷键。**Tab** 切换 A/B，**Space** 播放或暂停选中唱盘。
 
+<figure>
+  <a href="/images/guide/deck.webp" data-sveltekit-reload><img src="/images/guide/deck.webp" width="1120" height="680" alt="A 盘的速度推子、转盘和 Hot Cue 按键" loading="lazy" decoding="async"></a>
+  <figcaption>琥珀色边框表示当前选中了 A 盘。亮起的 1、2 号按键已保存 Cue 点。</figcaption>
+</figure>
+
 **SYNC** 让跟随唱盘对齐参考唱盘。界面区分 **MASTER**、正在捕获的 **SYNC …**、已锁定的 **SYNC**，以及 **GRID … / NO GRID**。分析期间也可以请求同步；两个网格准备好后会自动启用，再按一次取消。
 
 手动拖动播放位置、反向播放或改变跟随唱盘的曲速会接管时间控制。载入另一首曲目会取消待执行的同步请求。
@@ -53,11 +58,21 @@ MIDI 线框图的外圈对应 **Track position**，唱盘标题中的时间对�
 
 准备好分轨后，可在 2×2 控件网格中分别调整 **VOCAL**、**DRUMS**、**BASS** 和 **OTHER** 增益。分轨共享同一个播放位置；所有声部处于标准增益时保留原音频。分轨准备在本地进行，可以与播放同时继续。
 
+<figure class="compact">
+  <a href="/images/guide/stems.webp" data-sveltekit-reload><img src="/images/guide/stems.webp" width="188" height="188" alt="人声、鼓、贝斯和其他乐器的四个旋钮" loading="lazy" decoding="async"></a>
+  <figcaption>图中仅保留了鼓声。</figcaption>
+</figure>
+
 没有分轨或仍在准备时，四个旋钮保持可见但置灰，调节、点击静音和 MIDI 输入均不生效。分轨可用于播放后自动启用；缓存缺少独立贝斯轨时，**BASS** 保持禁用。仍可在偏好设置中提前学习 MIDI 映射。
 
 ## 效果器
 
 每个唱盘有四个插入效果器槽位，共提供 70 种效果。点击槽位上的 **⋯** 打开分类目录、节拍时间和参数编辑器。回声、混响、滤波和节奏效果可用于塑造交接，同时注意用电平控制管理结果。
+
+<figure>
+  <a href="/images/guide/effects.webp" data-sveltekit-reload><img src="/images/guide/effects.webp" width="1380" height="136" alt="A 盘的 Echo、Flanger、Gate / Trans 和 Reverb 效果槽" loading="lazy" decoding="async"></a>
+  <figcaption>每个效果槽都有独立的 MIX 旋钮和 HOLD 按钮。</figcaption>
+</figure>
 
 量化、Key Lock、vinyl/slip、滤波与 EQ 共振、FX 显示、交叉推子曲线和反向等设置保存在 General 中。增益和耳机预听详见[音频设置](/docs/audio)。
 

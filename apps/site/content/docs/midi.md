@@ -11,6 +11,11 @@ imageType: image/png
 
 Open **Preferences → Controllers**. Select a device and a named preset, then choose **Apply**. Discovery runs in the background every 500 ms, including while Preferences is closed. Existing assignments reconnect by device ID; an unknown or ambiguous device requires an explicit choice. An offline preset stays in the library until you apply it.
 
+<figure>
+  <a href="/images/guide/controllers.webp" data-sveltekit-reload><img src="/images/guide/controllers.webp" width="1816" height="1086" alt="Offline DDJ-400 preset preview with deck and mixer assignments" loading="lazy" decoding="async"></a>
+  <figcaption>Green outlines mark mapped controls. You can inspect the preset without connecting a device.</figcaption>
+</figure>
+
 ## Preset library
 
 Use **Manage → New preset…**, **Duplicate…**, **Rename…**, and **Delete…** to manage user presets. Built-ins are read-only; editing creates a user copy. Editing a shared preset for one device creates a separate copy. Applying that copy is explicit. An assigned preset must be unassigned before deletion.

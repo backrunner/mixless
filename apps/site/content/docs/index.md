@@ -11,15 +11,29 @@ imageType: image/png
 
 mixless is a native DJ workspace for macOS. You can mix by hand, let AutoMix handle the transitions, or move between the two.
 
+<figure>
+  <a href="/images/workspace-full.webp" data-sveltekit-reload><img src="/images/workspace.webp" width="1680" height="1051" alt="The Night Shift playlist, decks A and B, and the central mixer" loading="lazy" decoding="async"></a>
+  <figcaption>Choose tracks at the bottom. The waveforms at the top follow the two decks.</figcaption>
+</figure>
+
 ## Install
 
-Get an installer from [the direct download](https://mixless.alkinum.com/download). Open the DMG and move **mixless** into **Applications**. The app targets **macOS 12 or later** on Apple Silicon and Intel. The download prefers the latest stable release and falls back to beta when none is available. [Other download options](https://mixless.alkinum.com/#downloads) include an installer with models, beta, older releases, checksums, and source.
+<a href="https://mixless.alkinum.com/download" data-sveltekit-reload>Download mixless</a> for **macOS 12 or later** on Apple Silicon or Intel. Open the DMG and move **mixless** into **Applications**.
+
+The download defaults to the latest stable release, or the latest beta if no stable release is available. [Other downloads](https://mixless.alkinum.com/#downloads) include the installer with models and any newer beta.
+
+<a href="https://mixless.alkinum.com/download?asset=checksum" data-sveltekit-reload>SHA-256 checksums</a> are available for the recommended release. For other versions and their source code, see [GitHub Releases](https://github.com/backrunner/mixless/releases).
 
 To build from source, follow the [development guide](/docs/development).
 
 ## Bring in a few tracks
 
-Choose **+ Files** or **+ Folder** in the library. Folders include subfolders; importing the same path again does not duplicate the track. Each folder gets its own playlist.
+Click **+** beside **LIBRARY**, then **Choose files…** or **Choose folder…**. Folders include subfolders; importing the same path again does not duplicate the track. Each folder gets its own playlist.
+
+<figure class="compact">
+  <a href="/images/guide/import.webp" data-sveltekit-reload><img src="/images/guide/import.webp" width="572" height="180" alt="Import music button next to Library" loading="lazy" decoding="async"></a>
+  <figcaption>The + button opens Import music.</figcaption>
+</figure>
 
 Rows appear while importing, before analysis is finished. Waveforms, tempo, key, and musical structure are prepared in the background. On Apple Silicon, native stem and note analysis uses verified models included in the installer with models, or downloaded on first use by the standard installer. Your audio is processed on your Mac.
 

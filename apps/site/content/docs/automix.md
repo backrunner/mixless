@@ -17,6 +17,11 @@ With **AUTO** off, use the order button beside it to switch between **Playlist o
 
 Enable **AUTO** to start mixing. **Shuffle** is available only while AUTO is on. With empty decks, playback starts with the first playable track in the list, even in Shuffle. Each shuffle cycle visits every entry before reshuffling, and the playlist loops continuously.
 
+<figure>
+  <a href="/images/guide/order.webp" data-sveltekit-reload><img src="/images/guide/order.webp" width="812" height="84" alt="AutoMix toolbar with BEST selected and a B to A phrase blend" loading="lazy" decoding="async"></a>
+  <figcaption>B → A shows which deck is coming in. Pause and skip are to the right of BEST.</figcaption>
+</figure>
+
 Unless you have selected an order mode, AUTO uses **BEST** when a valid cached order is ready. On a cache miss, playback starts in the current playlist order while Best is calculated in the background. Completing that calculation keeps this session's order unchanged; the result is available at the next AUTO start or when you select **BEST**.
 
 During the current app session, each source playlist remembers its own **ORDER**, **SHUFFLE** or **BEST** selection, including **All Tracks**. Switching sources restores that source's choice or checks its own Best cache. Restoring **BEST** also requires a valid cache; a missing or outdated result falls back to **ORDER** and is recalculated in the background without changing this pass. Browsing with **Keep current** leaves the playing source's mode unchanged.
@@ -31,6 +36,11 @@ In **Preferences → General → AutoMix**, **On playlist change** controls what
 - **Keep current**: continue the current AutoMix playlist while you browse other playlists.
 
 The choice is saved and applies to subsequent playlist selections, including **All Tracks**. Turning AUTO off and on starts from the playlist you are viewing. Edits to the running playlist still update its queue; deleting that playlist stops AutoMix.
+
+<figure>
+  <a href="/images/guide/automix.webp" data-sveltekit-reload><img src="/images/guide/automix.webp" width="882" height="390" alt="AutoMix preferences with Follow selected and Subtle selected" loading="lazy" decoding="async"></a>
+  <figcaption>Choose Keep current to browse another playlist without changing what plays next.</figcaption>
+</figure>
 
 ## How transitions are chosen
 
@@ -73,6 +83,11 @@ Changing the role keeps the cue's saved position. Manual IN/OUT cues are hard co
 ## Follow the handoff
 
 The transition strip shows the selected windows, countdown or progress, technique, and incoming controls. Corresponding regions are highlighted on the waveforms.
+
+<figure>
+  <a href="/images/guide/handoff.webp" data-sveltekit-reload><img src="/images/guide/handoff.webp" width="1792" height="260" alt="Two stacked waveforms with highlighted overlap and a vertical playhead" loading="lazy" decoding="async"></a>
+  <figcaption>The shaded regions show where the tracks overlap. The white line marks the playhead.</figcaption>
+</figure>
 
 The idle deck is prepared with its cue, tempo, key lock, EQ, and a closed level. During the handoff, AutoMix can drive transport, filter, EQ, channel faders, crossfader, selected effects, and stem levels.
 

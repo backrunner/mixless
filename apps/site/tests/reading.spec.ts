@@ -15,6 +15,21 @@ for (const colorScheme of ['dark', 'light'] as const) {
       const response = await page.goto(route);
       expect(response?.status(), route).toBe(200);
       await page.waitForFunction(() => document.documentElement.hasAttribute('data-svedocs-route'));
+      if (route.startsWith('/docs/')) {
+        const screenshots = page.locator('.sd-prose figure img');
+        expect(await screenshots.count(), route).toBeGreaterThan(0);
+        const valid = await screenshots.evaluateAll((images: HTMLImageElement[]) =>
+          Promise.all(images.map(async img => {
+            img.loading = 'eager';
+            await img.decode();
+            return img.naturalWidth === Number(img.getAttribute('width')) &&
+              img.naturalHeight === Number(img.getAttribute('height')) &&
+              !!img.alt.trim() && !!img.closest('figure')?.querySelector('figcaption')?.textContent?.trim() &&
+              !!img.closest('a[href^="/images/"]') && img.getBoundingClientRect().right <= innerWidth;
+          }))
+        );
+        expect(valid.every(Boolean), route).toBe(true);
+      }
       const styles = await page.evaluate(() => {
         const borders = (el: Element) => {
           const s = getComputedStyle(el);
@@ -48,7 +63,8 @@ for (const colorScheme of ['dark', 'light'] as const) {
       check(!styles.overflow && !styles.cornersVisible && !styles.gridVisible, 'overflow or pixel decorations');
       if (route.includes('support') || route.includes('privacy')) check(styles.kickerTransform === 'none', 'brand name is uppercase');
       report.push({ route, status: response?.status(), ...styles });
-      await page.screenshot({ path: info.outputPath(`${route.slice(1).replaceAll('/', '-')}.png`), fullPage: true, animations: 'disabled' });
+      // At 3x the longest chapter exceeds 25,000 px. Keep the full-page audit at CSS size.
+      await page.screenshot({ path: info.outputPath(`${route.slice(1).replaceAll('/', '-')}.png`), fullPage: true, scale: 'css', animations: 'disabled' });
     }
     mkdirSync(info.outputDir, { recursive: true });
     const reportPath = info.outputPath('reading-audit.json');
@@ -57,6 +73,27 @@ for (const colorScheme of ['dark', 'light'] as const) {
     expect(failures).toEqual([]);
   });
 }
+
+test('guide screenshots open at full resolution and return focus on close', async ({ page }) => {
+  await page.goto('/docs/');
+  await page.waitForFunction(() => document.documentElement.hasAttribute('data-svedocs-route'));
+  const link = page.locator('.sd-prose figure a').first();
+  await link.press('Enter');
+  const viewer = page.locator('.mx-guide-viewer[open]');
+  await expect(viewer).toBeVisible();
+  const image = viewer.locator('img');
+  await image.evaluate((img: HTMLImageElement) => img.decode());
+  await expect(image).toHaveAttribute('src', new RegExp(`${await link.getAttribute('href')}$`));
+  await image.click();
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.width === img.naturalWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(link).toBeFocused();
+  await link.click();
+  await expect(viewer).toBeVisible();
+  await page.mouse.click(2, 2);
+  await expect(viewer).toHaveCount(0);
+});
 
 test('reading cleanup preserves keyboard focus and code/table boundaries', async ({ page }) => {
   await page.goto('/docs/development/');

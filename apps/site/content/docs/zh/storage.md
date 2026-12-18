@@ -13,11 +13,16 @@ imageType: image/png
 
 资料库数据库保存曲目元数据、分析结果、Cue 点和歌单顺序，偏好设置与 MIDI 映射保存在旁边。音频、封面、分轨与模型文件保留在磁盘上。
 
-mixless 不上传音频进行推理。标准版在首次使用时下载经过校验的 BS-RoFormer 4stem 和 Basic Pitch ONNX 模型。[内置模型版](https://mixless.alkinum.com/download?variant=bundled)携带相同模型，直接从应用中读取，无须下载，也不产生第二份模型缓存。分轨与音符推理在 Apple Silicon 上本地运行，不需要 Python 或云模型 API；Intel Mac 暂不支持这项推理。
+mixless 不上传音频进行推理。标准版在首次使用时下载经过校验的 BS-RoFormer 4stem 和 Basic Pitch ONNX 模型。<a href="https://mixless.alkinum.com/download?variant=bundled" data-sveltekit-reload>内置模型版</a>携带相同模型，直接从应用中读取，无须下载，也不产生第二份模型缓存。分轨与音符推理在 Apple Silicon 上本地运行，不需要 Python 或云模型 API；Intel Mac 暂不支持这项推理。
 
 ## 分轨存储格式
 
 在 **Preferences → General → Library → Stem storage** 中，选择新生成分轨的存储方式：
+
+<figure>
+  <a href="/images/guide/compression.webp" data-sveltekit-reload><img src="/images/guide/compression.webp" width="750" height="260" alt="Stem storage 的三种存储选项，当前为不压缩" loading="lazy" decoding="async"></a>
+  <figcaption>格式只影响新生成的分轨，已缓存的分轨保留原格式。</figcaption>
+</figure>
 
 | 选项 | 格式 | 精度 |
 | --- | --- | --- |
@@ -34,6 +39,11 @@ mixless 不上传音频进行推理。标准版在首次使用时下载经过校
 ## 清理派生数据
 
 打开 **Preferences → Storage**，查看分轨、分析、波形、封面、模型缓存，以及数据库和下载音频的占用。可以按类别清理缓存，或在支持的清理项中限定到一个歌单。
+
+<figure>
+  <a href="/images/guide/models.webp" data-sveltekit-reload><img src="/images/guide/models.webp" width="1560" height="722" alt="缓存列表及 Analysis models 右侧的 Download 按钮" loading="lazy" decoding="async"></a>
+  <figcaption>使用标准版时，断网前可点击 Analysis models 右侧的 Download 下载模型。</figcaption>
+</figure>
 
 缓存不会自动淘汰。清理派生缓存不删除源音频、歌单或 Cue 点；之后可能需要重新准备分析或下载的模型。模型缓存条目只统计已下载的副本；清理它不会删除应用内置的模型。
 

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { MobileNav, SearchDialog } from 'svedocs/theme';
   import { resolveLocalizedHref } from 'svedocs/theme/headless';
-  import type { SvedocsNavbarProps } from 'svedocs/theme/types';
+  import type { SvedocsNavbarProps, SvedocsRecordLoader } from 'svedocs/theme/types';
+  import GuideViewer from './GuideViewer.svelte';
   import Wordmark from '../brand/Wordmark.svelte';
 
   let {
@@ -26,6 +27,16 @@
       toggle.focus();
     }
   }
+
+  // Show the first guide chapters in reading order before the full index is needed.
+  const loadSearch: SvedocsRecordLoader = (locale) => context.loadSearch?.(locale) ?? Promise.resolve(context.search);
+  loadSearch.preview = async (locale) => context.pages
+    .filter(page => page.kind === 'doc' && !page.hidden && page.locale === (locale ?? context.localeCode))
+    .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity))
+    .map(page => ({
+      id: page.id, pageId: page.id, url: page.routePath, title: page.title,
+      content: '', metadata: { kind: page.kind, locale: page.locale ?? context.localeCode }
+    }));
 
   let otherLanguage = $derived(context.localeCode === 'zh' ? 'en' : 'zh');
   let alternate = $derived(
@@ -54,12 +65,39 @@
     <div class="mx-header-tools">
       <SearchDialog
         records={context.search}
-        loadRecords={context.loadSearch}
+        loadRecords={loadSearch}
+        smoothResize={false}
         scope={context.searchScope}
         provider="local"
         buildMode={context.config.build.mode}
         {context}
-      />
+      >
+        <svelte:fragment slot="result" let:result let:index let:active let:activate let:select>
+          <a
+            id={`svedocs-search-option-${index}`}
+            class:sd-active={active}
+            href={result.url}
+            role="option"
+            aria-selected={active}
+            onmouseenter={activate}
+            onclick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              select();
+            }}
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              {#if result.section}
+                <path d="M8 3 6 17m8-14-2 14M3 8h14M2 13h14" />
+              {:else}
+                <path d="M4 3a1 1 0 0 1 1-1h6l5 5v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1zM11 2v5h5M7 10h6m-6 3h4" />
+              {/if}
+            </svg>
+            <span>{result.section ?? result.title}</span>
+            {#if result.section}<small>{result.title}</small>{/if}
+          </a>
+        </svelte:fragment>
+      </SearchDialog>
       {#if alternate}
         <a
           class="mx-language"
@@ -103,3 +141,5 @@
     <MobileNav items={mobileTree} currentPath={mobileCurrentPath} {context} />
   </div>
 </header>
+
+{#if context.isDocsPage}<GuideViewer {context} />{/if}

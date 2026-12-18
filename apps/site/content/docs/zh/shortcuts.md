@@ -11,6 +11,11 @@ imageType: image/png
 
 高亮唱盘接收当前唱盘快捷键。在导入/帮助对话框或文件选择器中不会触发这些快捷键，长按按键不会重复执行。
 
+<figure>
+  <a href="/images/guide/shortcuts.webp" data-sveltekit-reload><img src="/images/guide/shortcuts.webp" width="1200" height="434" alt="键盘快捷键面板顶部显示当前选中 A 盘" loading="lazy" decoding="async"></a>
+  <figcaption>按 ? 查看当前唱盘和快捷键，按 Esc 关闭。</figcaption>
+</figure>
+
 ## 按键速查
 
 | 按键 | 操作 |

@@ -11,6 +11,11 @@ imageType: image/png
 
 The highlighted deck receives selected-deck commands. Shortcuts do not run in import/help dialogs or file pickers; holding a key does not repeatedly trigger an action.
 
+<figure>
+  <a href="/images/guide/shortcuts.webp" data-sveltekit-reload><img src="/images/guide/shortcuts.webp" width="1200" height="434" alt="Keyboard shortcuts panel showing deck A selected" loading="lazy" decoding="async"></a>
+  <figcaption>Press ? to check the selected deck and its shortcuts. Esc closes the panel.</figcaption>
+</figure>
+
 ## Reference
 
 | Keys | Action |

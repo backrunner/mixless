@@ -47,6 +47,11 @@ cd mixless
 与映射目标的数量、顺序、标签和语义必须保持一致；控件新增、删除、改名
 或移动时，同时更新 MIDI 映射测试和用户文档。
 
+<figure>
+  <a href="/images/guide/mapping.webp" data-sveltekit-reload><img src="/images/guide/mapping.webp" width="660" height="408" alt="控制器映射图中的 A 盘控件" loading="lazy" decoding="async"></a>
+  <figcaption>对照实际唱盘检查转盘、Cue 按键和循环控件的位置与顺序。</figcaption>
+</figure>
+
 ## 网站
 
 安装 Node.js 22.17+ 和 pnpm，然后从仓库根目录执行：

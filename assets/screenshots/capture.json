@@ -2546,6 +2546,108 @@
       "platform": "macOS 27.3 (26C62)",
       "capture": "Native macOS window capture at 2x. Original PNG bytes from screencapture.",
       "scope": "Best order selected with AUTO off in the native workspace. The isolated offline library contains five synthetic tracks. Both decks are empty."
+    },
+    "guide-020-general": {
+      "file": "guide-020/general.png",
+      "width": 1880,
+      "height": 1938,
+      "capturedAt": "2026-12-18T03:27:56+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T17:19:36Z"
+      },
+      "binarySha256": "2946ac48a3f812f8f358f2a76aa2a3d2dc21056d77695fa65b19fedae12c08ed",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline settings preview. No physical device testing.",
+      "sha256": "6b7fc5f5d0673dc2bd560b6b63250f676fe503d684395a12007ea065ac6f61c7"
+    },
+    "guide-020-audio": {
+      "file": "guide-020/audio.png",
+      "width": 1880,
+      "height": 1942,
+      "capturedAt": "2026-12-18T03:27:59+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T17:19:36Z"
+      },
+      "binarySha256": "2946ac48a3f812f8f358f2a76aa2a3d2dc21056d77695fa65b19fedae12c08ed",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline settings preview. No physical device testing.",
+      "sha256": "96295854e231a4f53e25b8b5de69df088fa778cc498c909f3c375e6005184760"
+    },
+    "guide-020-controllers": {
+      "file": "guide-020/controllers.png",
+      "width": 1880,
+      "height": 1642,
+      "capturedAt": "2026-12-18T03:27:24+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T17:19:36Z"
+      },
+      "binarySha256": "2946ac48a3f812f8f358f2a76aa2a3d2dc21056d77695fa65b19fedae12c08ed",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline settings preview. No physical device testing.",
+      "sha256": "27598cc82abee9791195470e5c7a237ee16e06a0e1568ef1ba9a289d4badd670"
+    },
+    "guide-020-storage": {
+      "file": "guide-020/storage.png",
+      "width": 1880,
+      "height": 1942,
+      "capturedAt": "2026-12-18T03:28:02+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T17:19:36Z"
+      },
+      "binarySha256": "2946ac48a3f812f8f358f2a76aa2a3d2dc21056d77695fa65b19fedae12c08ed",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline settings preview. No physical device testing.",
+      "sha256": "c322dbaca32c8a80c4224aca2508be718565747a716d9646c4d60b0afed01f4a"
+    },
+    "guide-020-imports": {
+      "file": "guide-020/imports.png",
+      "width": 2880,
+      "height": 1802,
+      "capturedAt": "2026-12-18T03:56:47+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-3-g673fde9-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T19:52:18Z"
+      },
+      "binarySha256": "89207126eb3832e0be2cb61ff8878b7dcd1623d2682ba717b28219bc690d9228",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline workspace with empty library. Import button hovered at the center of its hit area.",
+      "sha256": "56468725bb6b4bd413dddb9b72d5429044922bf8cb5bfafc37cf456c1ac95a72"
+    },
+    "guide-020-help": {
+      "file": "guide-020/help.png",
+      "width": 2880,
+      "height": 1802,
+      "capturedAt": "2026-12-18T03:28:49+08:00",
+      "build": {
+        "version": "0.2.0",
+        "channel": "dev",
+        "revision": "v0.2.0-dirty",
+        "profile": "debug",
+        "built": "2026-12-17T17:19:36Z"
+      },
+      "binarySha256": "2946ac48a3f812f8f358f2a76aa2a3d2dc21056d77695fa65b19fedae12c08ed",
+      "capture": "Native macOS window at 2x. Original PNG without retouching or upscaling.",
+      "scope": "Isolated offline workspace with empty library.",
+      "sha256": "155f5b3aab0ed4908041154a9f03f89c3a7aeeffffd08c2e912d33970972fc57"
     }
   }
 }

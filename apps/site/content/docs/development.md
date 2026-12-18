@@ -48,6 +48,11 @@ in the same change. Keep the native controls and mapping targets aligned in
 count, order, labels, and semantics; update the mapping tests and user docs
 when a control changes.
 
+<figure>
+  <a href="/images/guide/mapping.webp" data-sveltekit-reload><img src="/images/guide/mapping.webp" width="660" height="408" alt="The deck A mapping targets in the controller editor" loading="lazy" decoding="async"></a>
+  <figcaption>Check the jog wheel, cue pads and loop controls against the corresponding deck.</figcaption>
+</figure>
+
 ## Website
 
 From the repository root, with Node.js 22.17+ and pnpm:

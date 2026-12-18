@@ -40,7 +40,7 @@ The mix and four stems in `static/media/night-shift` share a 39-second clock. mi
 
 The separate 92-second recording shows one continuous native 0.2.0 Best order session. BackRunner’s Summer Endpoint leads into BubbleCan’s Don’t trust me, followed by BackRunner’s Neon. The second link seeks to 0:57. The video follows the engine master with a constant gain and short fades at the beginning and end.
 
-The site uses `assets/screenshots/workspace-020.png` for the landing page and social card. The README has a separate source capture. Keep original recordings, working files and social exports out of the site build.
+The site uses `assets/screenshots/workspace-020.png` for the landing page and social card. The README uses the same capture with transparent rounded corners and links to the original PNG. Keep original recordings, working files and social exports out of the site build.
 
 The root and catch-all routes share `SitePage.svelte`, preserving svedocs page loading, search, metadata, alternate languages and compiled Markdown. Keep the generated Markdown-twin and `llms.txt` routes connected.
 
@@ -50,7 +50,9 @@ The root and catch-all routes share `SitePage.svelte`, preserving svedocs page l
 pnpm assets
 ```
 
-This regenerates the committed site icon, transparent rounded favicons, rounded README icon and screenshot, responsive WebP screenshots, intrinsic-size metadata, and social card from the repository's `assets/branding` and `assets/screenshots`. Native capture provenance is recorded in `assets/screenshots/capture.json`; the workspace source must be at least 2560 px wide. Keep source screenshots real; inspect the generated files after an asset change. README and favicon corners are baked into their alpha channels because those surfaces do not support CSS rounding. Fonts use the system stack and do not contact a font CDN.
+This regenerates the committed site icon, transparent rounded favicons, rounded README icon and screenshot, responsive WebP screenshots, intrinsic-size metadata, and social card from the repository's `assets/branding` and `assets/screenshots`. The guide uses focused WebP crops from the full 0.2.0 workspace and the original 2× native windows under `assets/screenshots/guide-020/`. `scripts/guide-images.mjs` defines bounds in source pixels. When a control changes, recapture the window, inspect the crop and update the intrinsic dimensions, alt text and instructions in both languages. Figure links open the native-size image even without JavaScript.
+
+Native capture provenance is recorded in `assets/screenshots/capture.json`; the workspace source must be at least 2560 px wide. Keep source screenshots real; inspect the generated files after an asset change. README and favicon corners are baked into their alpha channels because those surfaces do not support CSS rounding. Fonts use the system stack and do not contact a font CDN.
 
 ## Hosting
 
@@ -91,7 +93,7 @@ The checks cover all 24 public routes with JavaScript disabled and a Googlebot u
 
 ## Release downloads
 
-`/download` redirects directly to the latest published stable macOS DMG. If GitHub has no stable release (404 from its `/latest` endpoint), it selects the latest published beta with a complete installer. Drafts and alpha releases are excluded. `/download?channel=beta` explicitly selects beta; `/download?asset=checksum` follows the recommended release's SHA256SUMS. Existing release asset filenames remain case sensitive.
+`/download` redirects directly to the latest published stable macOS DMG. If GitHub has no stable release (404 from its `/latest` endpoint), it selects the latest published beta with a complete installer. Drafts and alpha releases are excluded. `/download?channel=beta` explicitly selects beta; `/download?asset=checksum` follows the recommended release's SHA256SUMS. Existing release asset filenames remain case sensitive. The homepage only lists a separate beta when its major, minor or patch version is higher than stable. Older betas remain accessible via the explicit channel URL and GitHub Releases. The installation guide links to checksums and source code. Use `data-sveltekit-reload` on download links in Markdown as well as components so the browser reaches the Worker instead of the catch-all page.
 
 The GitHub API is cached at the edge for five minutes; downloads use non-cacheable redirects so release updates do not require a site rebuild. `/api/releases` supplies the displayed version, channel, size, notes and checksum availability. During an API failure, the UI explains that details are unavailable and direct downloads fall back to GitHub Releases. An incomplete stable release is an error, not a reason to silently substitute beta.
 

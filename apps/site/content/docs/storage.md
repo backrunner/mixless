@@ -13,11 +13,16 @@ imageType: image/png
 
 Your library database stores track metadata, analysis, cue points, and playlist order. Preferences and MIDI mappings live beside it. Audio, artwork, stem data, and model artifacts remain on your disk.
 
-mixless does not upload audio for inference. The standard installer downloads verified BS-RoFormer 4stem and Basic Pitch ONNX models on first use. The [installer with models](https://mixless.alkinum.com/download?variant=bundled) includes those same models and loads them directly from the app, without a model download or a second cached copy. Stem and note inference runs locally on Apple Silicon without Python or a cloud model API; Intel Macs do not support this inference.
+mixless does not upload audio for inference. The standard installer downloads verified BS-RoFormer 4stem and Basic Pitch ONNX models on first use. The <a href="https://mixless.alkinum.com/download?variant=bundled" data-sveltekit-reload>installer with models</a> includes those same models and loads them directly from the app, without a model download or a second cached copy. Stem and note inference runs locally on Apple Silicon without Python or a cloud model API; Intel Macs do not support this inference.
 
 ## Stem storage format
 
 In **Preferences → General → Library → Stem storage**, choose how newly generated stems are stored:
+
+<figure>
+  <a href="/images/guide/compression.webp" data-sveltekit-reload><img src="/images/guide/compression.webp" width="750" height="260" alt="Stem storage set to No compression" loading="lazy" decoding="async"></a>
+  <figcaption>The format applies to newly separated tracks. Existing stems keep their original format.</figcaption>
+</figure>
 
 | Choice | Format | Precision |
 | --- | --- | --- |
@@ -34,6 +39,11 @@ Changing the setting keeps existing caches and does not interrupt playback. To r
 ## Clear derived data
 
 Open **Preferences → Storage** to inspect stem, analysis, waveform, artwork, and model caches, along with database and downloaded audio usage. Clear caches by category or scope supported cleanup to a playlist.
+
+<figure>
+  <a href="/images/guide/models.webp" data-sveltekit-reload><img src="/images/guide/models.webp" width="1560" height="722" alt="Cached data with a Download button beside Analysis models" loading="lazy" decoding="async"></a>
+  <figcaption>Before going offline, use Download next to Analysis models in the standard edition.</figcaption>
+</figure>
 
 Caches are not evicted automatically. Clearing derived caches does not remove source audio, playlists, or cue points. Analysis or downloaded models may need to be prepared again afterward. The model cache entry counts downloaded copies only; clearing it leaves models included in the app intact.
 

@@ -11,6 +11,11 @@ imageType: image/png
 
 打开 **Preferences → Controllers**，选择设备和命名预设后点击 **Apply**。后台每 500 ms 检查设备变化，关闭设置窗口后仍继续运行。已保存的分配按设备 ID 恢复；新设备、身份变化或匹配不明确时需要手动选择。离线预设只保存在库中。
 
+<figure>
+  <a href="/images/guide/controllers.webp" data-sveltekit-reload><img src="/images/guide/controllers.webp" width="1816" height="1086" alt="离线预览 DDJ-400 预设中的唱盘和混音台映射" loading="lazy" decoding="async"></a>
+  <figcaption>绿色轮廓标出已映射的控件。没有连接设备时也可以查看预设。</figcaption>
+</figure>
+
 ## 预设管理
 
 在 **Manage** 菜单中使用 **New preset…**、**Duplicate…**、**Rename…** 和 **Delete…** 管理用户预设。内置预设只读，修改时建立用户副本。针对一台设备编辑共享预设会产生独立副本，再显式应用；已分配的预设须先解除分配才能删除。

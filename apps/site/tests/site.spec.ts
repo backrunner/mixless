@@ -1,10 +1,20 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
-const beta = { version: 'v0.1.0-beta.2', channel: 'beta', size: 33843871, bundled: { url: 'https://github.com/backrunner/mixless/releases/download/v0.1.0-beta.2/Mixless-macOS-0.1.0-beta.2-with-models.dmg', size: 199456507 }, notes: 'https://github.com/backrunner/mixless/releases/tag/v0.1.0-beta.2', checksum: 'https://github.com/backrunner/mixless/releases/download/v0.1.0-beta.2/SHA256SUMS.txt' };
+const releases = 'https://github.com/backrunner/mixless/releases';
+function release(version: string, channel: 'stable' | 'beta') {
+  return {
+    version, channel, size: 128040757,
+    bundled: { url: `${releases}/download/${version}/Mixless-macOS-${version.slice(1)}-with-models.dmg`, size: 374950944 },
+    notes: `${releases}/tag/${version}`,
+    checksum: `${releases}/download/${version}/SHA256SUMS.txt`
+  };
+}
+const stable = release('v0.2.0', 'stable');
+const beta = release('v0.1.0-beta.4', 'beta');
 test.beforeEach(async ({ page }) => {
   // Deterministic browser coverage; the release resolver is also tested against live GitHub separately.
-  await page.route('**/api/releases', route => route.fulfill({ json: { stable: null, beta, recommended: beta } }));
+  await page.route('**/api/releases', route => route.fulfill({ json: { stable, beta, recommended: stable } }));
 });
 
 async function hydrated(page: Page) {
@@ -14,6 +24,58 @@ async function hydrated(page: Page) {
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 }
+
+test('download buttons stay opaque through hover, press and release', async ({ page }) => {
+  await page.goto('/');
+  await hydrated(page);
+  const buttons = page.locator('.mx-primary[href="/download"]');
+  await expect(buttons).toHaveCount(2);
+  for (const button of await buttons.all()) {
+    const checkTransition = async () => {
+      const opaque = await button.evaluate(async el => {
+        for (let i = 0; i < 12; i++) {
+          await new Promise(requestAnimationFrame);
+          const style = getComputedStyle(el);
+          if (!style.backgroundColor.startsWith('rgb(') || !style.backgroundImage.includes('gradient')) return false;
+        }
+        return true;
+      });
+      expect(opaque).toBe(true);
+    };
+    await button.hover();
+    await checkTransition();
+    await page.mouse.down();
+    await checkTransition();
+    await page.mouse.move(1, 1);
+    await page.mouse.up();
+    await checkTransition();
+  }
+});
+
+test('search opens with ordered chapters and supports keyboard selection', async ({ page }) => {
+  await page.goto('/docs/');
+  await hydrated(page);
+  await page.keyboard.press('Control+k');
+  const input = page.getByRole('combobox');
+  await expect(input).toBeFocused();
+  const options = page.getByRole('option');
+  await expect(options.first()).toHaveText('Your first mix');
+  await expect(options.nth(1)).toHaveText('Your music library');
+  await expect(page.locator('.sd-search-results p')).toHaveCount(0);
+  await expect(input).toHaveCSS('outline-style', 'none');
+  await input.fill('zzznomatch');
+  await expect(page.locator('.sd-search-content .sd-empty-state')).toBeVisible();
+  await input.fill('MIDI');
+  await expect(options.nth(1)).toBeVisible();
+  await page.keyboard.press('ArrowDown');
+  const selected = options.nth(1);
+  await expect(selected).toHaveAttribute('aria-selected', 'true');
+  await expect(input).toHaveAttribute('aria-activedescendant', await selected.getAttribute('id') as string);
+  const href = await selected.getAttribute('href');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page).toHaveURL(url => url.pathname.replace(/\/$/, '') + url.hash === href);
+});
 
 for (const locale of ['en', 'zh'] as const) {
   const home = locale === 'zh' ? '/zh/' : '/';
@@ -41,7 +103,7 @@ for (const locale of ['en', 'zh'] as const) {
     expect(sourceWidth).toBeGreaterThanOrEqual(840);
     await noOverflow(page);
     await expect(page).toHaveTitle(/mixless/);
-    await expect(page.locator('.mx-release-badge')).toHaveText(locale === 'zh' ? 'Beta 测试版' : 'Beta');
+    await expect(page.locator('.mx-release-badge')).toHaveText(locale === 'zh' ? '正式版' : 'Stable');
     await page.screenshot({ path: info.outputPath(`${locale}-home.png`), fullPage: true, animations: 'disabled' });
 
     const chapters = page.locator('.setlist a');
@@ -70,10 +132,16 @@ for (const locale of ['en', 'zh'] as const) {
     await page.locator('.mx-download-caption a').click();
     await expect(page.locator('#download-title')).toBeInViewport();
     expect(await page.locator('#downloads').evaluate(el => getComputedStyle(el).opacity)).toBe('1');
-    await expect(page.locator('.mx-download-options a[href="/download?channel=beta"]')).toBeVisible();
-    await expect(page.locator('.mx-download-options a[href="/download?variant=bundled"]')).toContainText(locale === 'zh' ? '离线分轨' : 'Offline stem analysis');
-    await page.locator('#downloads').screenshot({ path: info.outputPath(`${locale}-downloads.png`), animations: 'disabled' });
-    await expect(page.locator('.mx-download-options a[href="/download?asset=checksum"]')).toBeVisible();
+    const panel = page.locator('#downloads');
+    await expect(panel.locator('a')).toHaveCount(4);
+    await expect(panel).not.toContainText(/beta/i);
+    await expect(panel.locator('a[href="/download"]')).toContainText('122.1 MB');
+    const bundled = panel.locator('a[href="/download?variant=bundled"]');
+    await expect(bundled).toHaveAccessibleDescription(locale === 'zh' ? /离线分轨/ : /Offline stem analysis/);
+    await expect(bundled).toContainText('357.6 MB');
+    await expect(panel.locator(`a[href="${stable.notes}"]`)).toBeVisible();
+    await expect(panel.locator(`a[href="${releases}"]`)).toBeVisible();
+    await panel.screenshot({ path: info.outputPath(`${locale}-downloads.png`), animations: 'disabled' });
 
     await page.locator('.mx-language').click();
     await expect(page).toHaveURL(locale === 'zh' ? /\/$/ : /\/zh\/?$/);
@@ -183,28 +251,74 @@ test('all public routes, assets, agent endpoints, missing routes and reduced mot
   expect(errors).toEqual([]);
 });
 
-test('stable release presentation and service failure remain usable', async ({ page }) => {
-  const stable = { ...beta, version: 'v1.0.0', channel: 'stable' };
-  await page.route('**/api/releases', route => route.fulfill({ json: { stable, beta, recommended: stable } }));
-  await page.goto('/');
-  await expect(page.locator('.mx-release-badge')).toHaveText('Stable');
-  await expect(page.locator('.mx-release-status')).toContainText('v1.0.0');
-  await expect(page.locator('.mx-download-options a[href="/download?channel=beta"]')).toHaveCount(1);
-  await page.route('**/api/releases', route => route.fulfill({ status: 503, json: { error: 'unavailable' } }));
-  await page.reload();
-  await expect(page.locator('.mx-release-status')).toContainText('Release details unavailable');
-  await expect(page.locator('.mx-download-main a')).toHaveAttribute('href', '/download');
-  await expect(page.locator('.mx-download-options a', { hasText: 'All versions' })).toHaveAttribute('href', 'https://github.com/backrunner/mixless/releases');
+test('guide downloads go to the Worker even when served on the same origin', async ({ page }) => {
+  await page.route('**/download*', route => route.fulfill({ status: 204 }));
+  for (const docs of ['/docs/', '/docs/zh/']) {
+    for (const [slug, suffixes] of [['', ['', '?asset=checksum']], ['storage/', ['?variant=bundled']]] as const) {
+      await page.goto(docs + slug);
+      await hydrated(page);
+      for (const suffix of suffixes) {
+        const href = '/download' + suffix;
+        const link = page.locator(`.sd-prose a[href$="${href}"]`);
+        await expect(link).toHaveAttribute('href', `https://mixless.alkinum.com${href}`);
+        // Reproduce the production origin while running against the local Worker.
+        await link.evaluate((el, path) => el.setAttribute('href', path), href);
+        await Promise.all([
+          page.waitForRequest(req => req.isNavigationRequest() && req.url().endsWith(href)),
+          link.click()
+        ]);
+      }
+    }
+  }
 });
 
+test('only a beta ahead of stable adds download links', async ({ page }) => {
+  const panel = page.locator('#downloads');
+  for (const [version, visible] of [
+    ['v0.2.0-beta.8', false],
+    ['v0.2.1-beta.1', true],
+    ['v0.10.0-beta.2', true],
+    ['v1.0.0-beta.1', true],
+    ['v0.1.99-beta.4', false],
+    ['unknown-beta', false]
+  ] as const) {
+    const candidate = release(version, 'beta');
+    await page.route('**/api/releases', route => route.fulfill({
+      json: { stable, beta: candidate, recommended: stable }
+    }), { times: 1 });
+    await page.goto('/');
+    await expect(panel.locator('.mx-release-status')).toContainText(stable.version);
+    await expect(panel.locator('a[href="/download?channel=beta"]'), version).toHaveCount(visible ? 1 : 0);
+    await expect(panel.locator('a[href="/download?channel=beta&variant=bundled"]'), version).toHaveCount(visible ? 1 : 0);
+    if (visible) await expect(panel.locator('.mx-beta')).toContainText(version);
+  }
+});
+
+test('a beta fallback is labeled once without duplicate installers', async ({ page }) => {
+  await page.route('**/api/releases', route => route.fulfill({ json: { stable: null, beta, recommended: beta } }));
+  await page.goto('/');
+  await expect(page.locator('.mx-release-badge')).toHaveText('Beta');
+  await expect(page.locator('.mx-release-status')).toContainText(beta.version);
+  await expect(page.locator('#downloads a[href^="/download"]')).toHaveCount(2);
+  await expect(page.locator('#downloads a[href*="channel=beta"]')).toHaveCount(0);
+});
+
+test('release service failure keeps a direct download and one release history link', async ({ page }) => {
+  await page.route('**/api/releases', route => route.fulfill({ status: 503, json: { error: 'unavailable' } }));
+  await page.goto('/');
+  await expect(page.locator('.mx-release-policy')).toContainText('Release details unavailable');
+  await expect(page.locator('#downloads a')).toHaveCount(2);
+  await expect(page.locator('.mx-download-options a')).toHaveAttribute('href', '/download');
+  await expect(page.locator('#downloads a', { hasText: 'All versions' })).toHaveAttribute('href', releases);
+});
 
 test('older releases do not advertise an unavailable model installer', async ({ page }) => {
   const standardOnly = { ...beta, bundled: null };
   await page.route('**/api/releases', route => route.fulfill({ json: { stable: null, beta: standardOnly, recommended: standardOnly } }));
   await page.goto('/');
   await expect(page.locator('.mx-release-status')).toContainText(beta.version);
-  await expect(page.locator('.mx-download-options a[href*="variant=bundled"]')).toHaveCount(0);
-  await expect(page.locator('.mx-download-main a')).toHaveAttribute('href', '/download');
+  await expect(page.locator('#downloads a[href*="variant=bundled"]')).toHaveCount(0);
+  await expect(page.locator('.mx-download-options a')).toHaveAttribute('href', '/download');
 });
 
 test('video byte ranges match the source when seeking and probing the end', async ({ request }) => {

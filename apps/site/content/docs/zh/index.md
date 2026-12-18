@@ -11,15 +11,29 @@ imageType: image/png
 
 mixless 是原生 macOS DJ 工作台。你可以亲手混音，让 AutoMix 完成过渡，也可以随时在两者之间切换。
 
+<figure>
+  <a href="/images/workspace-full.webp" data-sveltekit-reload><img src="/images/workspace.webp" width="1680" height="1051" alt="Night Shift 歌单、A 和 B 唱盘及中央混音台" loading="lazy" decoding="async"></a>
+  <figcaption>在下方资料库选曲。顶部两条波形分别显示两个唱盘的播放进度。</figcaption>
+</figure>
+
 ## 安装
 
-前往 [直接下载](https://mixless.alkinum.com/download) 获取安装包。打开 DMG，将 **mixless** 拖入 **Applications（应用程序）**。应用面向 **macOS 12 及以上版本**，支持 Apple Silicon 和 Intel。下载优先提供最新正式版；尚无正式版时提供最新 beta。[其他下载选项](https://mixless.alkinum.com/zh#downloads)包含内置模型版、beta、历史版本、校验文件与源码。
+<a href="https://mixless.alkinum.com/download" data-sveltekit-reload>下载 mixless</a>，打开 DMG，将 **mixless** 拖入 **Applications（应用程序）**。支持运行 **macOS 12 及以上版本** 的 Apple Silicon 和 Intel Mac。
+
+默认下载最新正式版，尚无正式版时提供最新 Beta 版。[其他下载选项](https://mixless.alkinum.com/zh/#downloads)提供内置模型版，也会列出比正式版更新的 Beta 版。
+
+<a href="https://mixless.alkinum.com/download?asset=checksum" data-sveltekit-reload>下载 SHA-256 校验文件</a>可核对推荐版本的安装包。其他版本和源码见 [GitHub Releases](https://github.com/backrunner/mixless/releases)。
 
 如果需要从源代码构建，请阅读[开发指南](/docs/development)。
 
 ## 导入几首音乐
 
-在资料库中选择 **+ Files** 或 **+ Folder**。文件夹导入会包含子文件夹；重复导入同一路径不会重复添加曲目。每个文件夹都有独立的歌单。
+点击 **LIBRARY** 旁的 **+**，选择 **Choose files…** 导入文件，或选择 **Choose folder…** 导入文件夹。文件夹导入会包含子文件夹；重复导入同一路径不会重复添加曲目。每个文件夹都有独立的歌单。
+
+<figure class="compact">
+  <a href="/images/guide/import.webp" data-sveltekit-reload><img src="/images/guide/import.webp" width="572" height="180" alt="资料库右侧显示 Import music 提示的加号" loading="lazy" decoding="async"></a>
+  <figcaption>点击加号打开音乐导入窗口。</figcaption>
+</figure>
 
 导入过程中，曲目会先出现在列表里，随后在后台准备波形、曲速、调性和音乐结构。在 Apple Silicon 上，原生分轨与音符分析使用经过校验的模型：内置模型版已附带，标准版在首次使用时下载。音频处理在你的 Mac 上完成。
 

@@ -11,7 +11,7 @@ imageType: image/png
 
 ## 文件与文件夹
 
-使用 **+ Files** 导入文件，或用 **+ Folder** 递归导入整个文件夹。导入在后台运行，可以连续加入多个导入任务。相同路径不会重复添加。
+点击 **LIBRARY** 旁的 **+** 打开 **Import music**。选择 **Choose files…** 导入单个或多个文件，或选择 **Choose folder…** 连同子文件夹一起导入。导入在后台运行，可以连续加入多个导入任务。相同路径不会重复添加。
 
 在 **LOCAL FOLDERS** 下，选中的根文件夹包含其子文件夹；各曲目直接所在的父文件夹也可单独选择。悬停在文件夹名称上可以查看完整路径。再次导入只会添加新文件，不会清空已有曲目。
 
@@ -26,6 +26,11 @@ imageType: image/png
 ## 载入唱盘
 
 将曲目拖到任一唱盘。拖动时目标唱盘高亮；已载入曲目显示 A/B 标记。两个唱盘可独立加载。手动载入曲目会接管 AutoMix。
+
+<figure>
+  <a href="/images/guide/library.webp" data-sveltekit-reload><img src="/images/guide/library.webp" width="1904" height="300" alt="Night Shift 歌单中的唱盘标记和 Cue 点" loading="lazy" decoding="async"></a>
+  <figcaption>Slipstream 已载入 B 盘，In Reverse 已载入 A 盘。波形上的数字旗标表示已保存的 Cue 点。</figcaption>
+</figure>
 
 资料库显示整首波形和编号 Cue 标记；AutoMix 运行时，还会显示计划的 IN/OUT 点与混音区间。详见 [Cue 点](/docs/decks)。
 

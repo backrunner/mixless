@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { writeGuideImages } from './guide-images.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -25,11 +26,11 @@ await sharp(roundedIcon).resize(320).extend({
 }).png().toFile(fileURLToPath(new URL('assets/branding/readme-icon.png', root)));
 const siteCapture = source('workspace-020');
 const workspace = await sharp(siteCapture).metadata();
-const readme = await sharp(source('workspace')).metadata();
-if (Math.min(workspace.width, readme.width) < 2560) throw new Error('Capture a native high-resolution workspace; do not upscale a preview.');
+if (workspace.width < 2560) throw new Error('Capture a native high-resolution workspace; do not upscale a preview.');
 await Promise.all([
-  sharp(source('workspace')).composite([{
-    input: Buffer.from(`<svg width="${readme.width}" height="${readme.height}"><rect width="${readme.width}" height="${readme.height}" rx="32" fill="white"/></svg>`),
+  writeGuideImages(),
+  sharp(siteCapture).composite([{
+    input: Buffer.from(`<svg width="${workspace.width}" height="${workspace.height}"><rect width="${workspace.width}" height="${workspace.height}" rx="32" fill="white"/></svg>`),
     blend: 'dest-in'
   }]).webp({ quality: 94 }).toFile(fileURLToPath(new URL('assets/screenshots/workspace-readme.webp', root))),
   sharp(iconSource).resize(256, 256).png().toFile(fileURLToPath(new URL('brand/icon.png', output))),

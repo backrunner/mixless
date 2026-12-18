@@ -11,7 +11,7 @@ imageType: image/png
 
 ## Files and folders
 
-Use **+ Files** for individual tracks or **+ Folder** for a recursive folder import. Imports run in the background and can be queued. Duplicate paths are skipped.
+Click **+** beside **LIBRARY** to open **Import music**. Use **Choose files…** for individual tracks or **Choose folder…** to include subfolders. Imports run in the background and can be queued. Duplicate paths are skipped.
 
 Under **LOCAL FOLDERS**, the selected root includes its subfolders. Immediate parent folders remain separately selectable. Hover a folder label to see its complete path. Reimporting adds new files without clearing existing members.
 
@@ -26,6 +26,11 @@ Orders are saved independently for each folder, playlist, and All Tracks. Right-
 ## Load a deck
 
 Drag a library track onto either deck. The destination highlights during the drag; loaded rows show A/B badges. Both decks can load independently. Loading a track manually takes control from AutoMix.
+
+<figure>
+  <a href="/images/guide/library.webp" data-sveltekit-reload><img src="/images/guide/library.webp" width="1904" height="300" alt="Night Shift playlist with deck badges and cue flags" loading="lazy" decoding="async"></a>
+  <figcaption>Slipstream is on deck B and In Reverse is on deck A. The numbered flags mark saved cues.</figcaption>
+</figure>
 
 The library shows full-track waveforms and numbered cue flags. During AutoMix it also shows planned IN/OUT points and mixing intervals. See [cue points](/docs/decks).
 

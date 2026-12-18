@@ -24,11 +24,23 @@
     channel: 'stable' | 'beta';
     size: number;
     notes: string;
-    checksum: string | null;
     bundled?: { url: string; size: number } | null;
   };
   function sizeLabel(bytes: number) {
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  // Release tags use vX.Y.Z and vX.Y.Z-beta.N. A beta of the same version precedes stable.
+  function newerBeta(primary: Release | null, candidate: Release | null) {
+    if (primary?.channel !== 'stable' || candidate?.channel !== 'beta') return null;
+    const stable = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(primary.version);
+    const beta = /^v?(\d+)\.(\d+)\.(\d+)-beta(?:\.[a-z0-9-]+)*$/i.exec(candidate.version);
+    if (!stable || !beta) return null;
+    for (let i = 1; i <= 3; i++) {
+      const diff = Number(beta[i]) - Number(stable[i]);
+      if (diff !== 0) return diff > 0 ? candidate : null;
+    }
+    return null;
   }
 
   let release = $state<Release | null>(null);
@@ -47,7 +59,7 @@
       })
       .then((data) => {
         release = data.recommended;
-        beta = data.beta;
+        beta = newerBeta(release, data.beta);
         status = release ? 'ready' : 'unavailable';
       })
       .catch(() => {
@@ -60,6 +72,10 @@
     };
   });
 </script>
+
+{#snippet downloadIcon()}
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4" /></svg>
+{/snippet}
 
 <div class="mx-landing" data-motion={motion ? 'playing' : 'paused'}>
   <section class="mx-hero" id="workspace" aria-label={context.t('site.workspace')}>
@@ -75,7 +91,7 @@
         <p class="mx-hero-description">{context.t('hero.description')}</p>
         <div class="mx-actions">
           <a class="mx-button mx-primary" href="/download" data-sveltekit-reload>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4" /></svg>
+            {@render downloadIcon()}
             {context.t('site.releases')}
           </a>
           <a class="mx-text-link" href={resolveLocalizedHref('/docs', context)}>
@@ -154,83 +170,72 @@
   </section>
 
   <section id="downloads" class="mx-download-section mx-container" aria-labelledby="download-title">
-    <div class="mx-download-intro">
-      <img src="/brand/icon.png" width="80" height="80" alt="" loading="lazy" />
-      <div>
-        <p class="mx-eyebrow">{context.t('download.eyebrow')}</p>
-        <h2 id="download-title">{context.t('closing.title')}</h2>
-      </div>
-    </div>
     <div class="mx-download-grid">
-      <div class="mx-download-main">
+      <div class="mx-download-intro">
         <div class="mx-download-heading">
-          <Wordmark /><span class="mx-release-badge">
-            {release ? context.t(`download.${release.channel}`) : 'macOS'}
-          </span>
+          <img src="/brand/icon.png" width="72" height="72" alt="" loading="lazy" />
+          <div>
+            <div class="mx-release-status" aria-live="polite">
+              <Wordmark />
+              {#if release}
+                <span class="mx-release-badge">{context.t(`download.${release.channel}`)}</span>
+                <span>{release.version}</span>
+              {/if}
+            </div>
+            <h2 id="download-title">{context.t('closing.title')}</h2>
+          </div>
         </div>
-        <p class="mx-system">{context.t('download.platform')}<br />{context.t('download.arch')}</p>
-        <a class="mx-button mx-primary" href="/download" data-sveltekit-reload>
-          {context.t('download.standard')} <span aria-hidden="true">↓</span>
-        </a>
-        <p class="mx-release-policy">{context.t('download.standardDetail')}</p>
-        <p class="mx-release-status" aria-live="polite">
-          {#if release}
-            {release.version} {sizeLabel(release.size)} (DMG)
-          {:else}
+        <p class="mx-system">{context.t('download.requirements')}</p>
+        {#if !release}
+          <p class="mx-release-policy" role="status">
             {context.t(status === 'loading' ? 'download.loading' : 'download.unavailable')}
-          {/if}
-        </p>
-        {#if release?.channel === 'beta'}
-          <p class="mx-release-policy">{context.t('download.betaNotice')}</p>
+          </p>
         {/if}
       </div>
       <div class="mx-download-options">
-        <h3>{context.t('download.other')}</h3>
+        <div>
+          <a class="mx-button mx-primary" href="/download" data-sveltekit-reload aria-describedby="standard-detail">
+            {@render downloadIcon()}
+            {context.t('download.standard')}
+            {#if release}<small>{sizeLabel(release.size)}</small>{/if}
+          </a>
+          <p id="standard-detail">{context.t('download.standardDetail')}</p>
+        </div>
         {#if release?.bundled}
-          <a href="/download?variant=bundled" data-sveltekit-reload>
-            <span>
+          <div>
+            <a class="mx-button mx-secondary" href="/download?variant=bundled" data-sveltekit-reload aria-describedby="bundled-detail">
+              {@render downloadIcon()}
               {context.t('download.bundled')}
-              <small>{sizeLabel(release.bundled.size)}<br />{context.t('download.bundledDetail')}</small>
-            </span>
-            <span aria-hidden="true">↓</span>
-          </a>
+              <small>{sizeLabel(release.bundled.size)}</small>
+            </a>
+            <p id="bundled-detail">{context.t('download.bundledDetail')}</p>
+          </div>
         {/if}
-        {#if beta}
-          <a href="/download?channel=beta" data-sveltekit-reload>
-            <span>{context.t('download.latestBeta')}<small>{beta.version}</small></span>
-            <span aria-hidden="true">↓</span>
-          </a>
-        {/if}
-        {#if beta?.bundled && release?.channel === 'stable'}
-          <a href="/download?channel=beta&variant=bundled" data-sveltekit-reload>
-            <span>
-              {context.t('download.betaBundled')}
-              <small>{beta.version} {sizeLabel(beta.bundled.size)}</small>
-            </span>
-            <span aria-hidden="true">↓</span>
-          </a>
-        {/if}
-        <a href={release?.notes ?? releases}>
-          <span>{context.t('download.notes')}</span><span aria-hidden="true">↗</span>
-        </a>
-        <a href={releases}>
-          <span>{context.t('download.history')}</span><span aria-hidden="true">↗</span>
-        </a>
-        {#if release?.checksum}
-          <a href="/download?asset=checksum" data-sveltekit-reload>
-            <span>{context.t('download.checksum')}<small>SHA-256</small></span>
-            <span aria-hidden="true">↓</span>
-          </a>
-        {/if}
-        <a href="https://github.com/backrunner/mixless/archive/refs/heads/main.zip">
-          <span>{context.t('download.source')}<small>ZIP (MPL 2.0)</small></span>
-          <span aria-hidden="true">↓</span>
-        </a>
       </div>
     </div>
-    <p class="mx-download-footnote">
-      {context.t('download.macOnly')}
-      <a href={resolveLocalizedHref('/docs/development', context)}>{context.t('download.build')}</a>
-    </p>
+    {#if beta}
+      <div class="mx-download-row mx-beta">
+        <span>{context.t('download.latestBeta')} <span>{beta.version}</span></span>
+        <div class="mx-download-links">
+          <a href="/download?channel=beta" data-sveltekit-reload>
+            {context.t('download.betaStandard')} <span aria-hidden="true">↓</span>
+          </a>
+          {#if beta.bundled}
+            <a href="/download?channel=beta&variant=bundled" data-sveltekit-reload>
+              {context.t('download.betaBundled')} <span aria-hidden="true">↓</span>
+            </a>
+          {/if}
+        </div>
+      </div>
+    {/if}
+    <div class="mx-download-row">
+      <p>{context.t('download.macOnly')}</p>
+      <div class="mx-download-links">
+        {#if release?.notes && release.notes !== releases}
+          <a href={release.notes}>{context.t('download.notes')} <span aria-hidden="true">↗</span></a>
+        {/if}
+        <a href={releases}>{context.t('download.history')} <span aria-hidden="true">↗</span></a>
+      </div>
+    </div>
   </section>
 </div>
