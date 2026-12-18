@@ -3,6 +3,39 @@ use super::*;
 mod state;
 pub(crate) use state::SourceTree;
 
+const IMPORT_BUTTON_SIZE: f32 = 22.;
+const IMPORT_ICON_SIZE: f32 = 8.;
+
+// A text "+" follows the font baseline instead of the button's visual center.
+fn import_icon() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let color = window.text_style().color;
+            let center = bounds.center();
+            for size in [
+                gpui::size(bounds.size.width, px(1.)),
+                gpui::size(px(1.), bounds.size.height),
+            ] {
+                window.paint_quad(gpui::fill(gpui::Bounds::centered_at(center, size), color));
+            }
+        },
+    )
+    .size(px(IMPORT_ICON_SIZE))
+    .flex_none()
+}
+
+struct ImportTip;
+
+impl gpui::Render for ImportTip {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // GPUI positions tips at the pointer, which can be anywhere in the button.
+        gpui::div()
+            .pl(px(IMPORT_BUTTON_SIZE + 3.))
+            .child(cx.new(|_| TextTip("Import music".into())))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum SourceGroup {
     Folders,
@@ -306,21 +339,19 @@ impl UiState {
                     .child(
                         gpui::div()
                             .id("library-import")
+                            .debug_selector(|| "library-import".into())
                             .flex()
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .px(px(SOURCE_IMPORT_PAD))
-                            // Extend the hover background equally around the aligned glyph.
-                            .mr(px(-SOURCE_IMPORT_PAD))
-                            .h(px(18.))
+                            .size(px(IMPORT_BUTTON_SIZE))
+                            // Align the icon's right edge with the source counts.
+                            .mr(px(-(IMPORT_BUTTON_SIZE - IMPORT_ICON_SIZE) / 2.))
                             .rounded(px(3.))
                             .cursor_pointer()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
                             .hover(|s| s.bg(theme::PANEL_RAISED).text_color(theme::TEXT))
-                            .child("+")
-                            .tooltip(|_, cx| cx.new(|_| TextTip("Import music".into())).into())
+                            .child(import_icon())
+                            .tooltip(|_, cx| cx.new(|_| ImportTip).into())
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.package.export_open = false;
                                 s.package.menu = None;

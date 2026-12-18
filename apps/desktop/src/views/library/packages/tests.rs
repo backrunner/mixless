@@ -189,13 +189,18 @@ fn export_dialog_handles_empty_library_many_rows_errors_and_small_windows(cx: &m
 #[gpui::test]
 fn import_contains_only_import_actions(cx: &mut TestAppContext) {
     let (_temp, core, _) = crate::automix::tests::fixture();
-    let (view, cx) = cx.add_window_view(|_, cx| UiState::new(core, cx));
-    view.update(cx, |s, cx| {
-        s.show_import_modal = true;
-        cx.notify();
-    });
+    let (_view, cx) = cx.add_window_view(|_, cx| UiState::new(core, cx));
     cx.simulate_resize(size(px(1180.), px(760.)));
     cx.run_until_parked();
+    let header = cx.debug_bounds("library-header").unwrap();
+    let button = cx.debug_bounds("library-import").unwrap();
+    assert_eq!(button.size.width, button.size.height);
+    // The header has a one-pixel bottom divider.
+    assert!((button.center().y - header.center().y).abs() <= px(1.));
+    cx.simulate_mouse_move(button.center(), None, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("library-import"), Some(button));
+    click(cx, "library-import");
     assert!(cx.debug_bounds("package-import").is_some());
     assert!(cx.debug_bounds("package-export").is_none());
     assert!(cx.debug_bounds("package-append").is_none());
