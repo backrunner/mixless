@@ -2,6 +2,18 @@
 
 更新：2026-11-12。当前行为以代码和测试为准；最近验证见 [GPU 重组核验与清理](../history/2026-11-12-planner-gpu-feasibility.md)、[生产评分提速](../history/2026-11-12-planner-production-speed.md)、[批量评分与 Metal 对照](../history/2026-11-12-planner-gpu-shadow.md)、[精确功率复用与路由覆盖](../history/2026-11-11-planner-algorithm-and-routes.md)、[搜索修复与提交前复核](../history/2026-11-11-planner-repair-and-review.md)、[独奏回原速与移调上限](../history/2026-11-10-tempo-key-return.md)、[实际声部入场与短交接排序](../history/2026-10-29-content-aware-handoffs.md)、[声部分时与后续曲对约束](../history/2026-10-28-joint-stem-scheduling.md)、 [复音追踪与 BEST 退化分析](../history/2026-10-27-instrument-voice-leading.md)、 [DnB 逐例处理](../history/2026-10-25-dnb-case-remediation.md)、[DnB 新音频补充验证](../history/2026-10-25-dnb-audio-followup.md)、[完整链路与六歌单审计](../history/2026-10-24-automix-full-audit.md) 和 [前景与能量连续性记录](../history/2026-10-24-set-foreground-continuity.md)，教学及模型研究见 [研究依据](automix-research.md)。早期设计稿不是已实现功能清单。
 
+## 四轨和六轨
+
+四轨保留原有 v2 分轨证据和顺序版本 49。开发版在 **Preferences → General → Library → Stem mixer** 选择六轨。六轨保留单独的分析、自动 Cue、顺序缓存和包络，M 和 S 使用同一套 v3 结构。四轨和六轨共用速度、乐句和调性搜索。六轨按实际六组信号评估候选，局部调整低音交接、鼓与音效以及键盘冲突。手动 EQ 不参与候选枚举。六轨 AutoMix 会等候已请求的分轨任务，失败后仍可使用基础分析。手动播放可立即使用原曲。切换布局要等两侧 Deck 和 AutoMix 停止，切回四轨无需重建有效的四轨缓存。
+
+六轨计划在至少有 16 GiB 内存且后台有空闲 CPU 配额时，可以同时渲染原计划和校准参考音频。两次预听读取相同的音频，使用独立的引擎状态。四轨和资源紧张时按原顺序执行。实时准备仍用 10 秒时限，发布前复查音源、参数和播放位置。
+
+Deck 在挂载和清除分轨时同步更新轨数和模型标识。音频线程短暂占用缓冲区时，界面和调度仍能读取上次发布的状态。六轨计划用同一对原曲和分轨缓冲区完成校准，提交时再次核对两侧缓冲区的身份。同一首歌换了分轨也要重新准备。已切到六轨后，等待音频期间也不能提交旧的四轨包络。
+
+预听期间保留音源，计划发布后只保留核对身份用的弱引用。鼓点重复只额外保留已渲染的短片段。布局切换、推理前和分轨任务空闲时由后台线程回收音频回调已不再读取的分轨缓冲区。
+
+完整的开关行为、模型选择和实测见[原生推理](native-inference.md)与[验证记录](../../crates/mixless-stems/DEFORMER.md)。
+
 ## 使用与显示
 
 选择播放列表会在后台准备分析和相邻曲对，包括末曲到首曲。点击顶部 **AUTO** 后，从当前在播曲继续；空碟从列表首个可播放条目开始。支持顺序及逐轮乱序循环。下一首在空闲碟盘提前载入，静音时设置接点、速度、key lock、可选移调和初始 EQ/filter。入碟开始播放时自动选中它。

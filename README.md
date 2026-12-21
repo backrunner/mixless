@@ -76,6 +76,12 @@ Here **B → A** means deck A is coming in. AutoMix considers phrases, tempo, ke
 
 </details>
 
+### Six-stem mixer in development
+
+Four stems remain the default. Choose **Preferences → General → Library → Stem mixer → 6 stems** to switch both audio and AutoMix analysis after playback stops. Each deck has its own FX/STEMS switch, six mix knobs and three bands of EQ per stem. Piano and keyboards share **KEYS**. **SFX** has a separate control. [View the mixer](assets/screenshots/stem-rack.png).
+
+Six stems require Apple Silicon, Metal and macOS 14 or later. The app checks available resources before downloading [Meta DeFormer](https://huggingface.co/facebook/DeFormer). It defaults to DeFormer-S, offers optional DeFormer-M on larger systems (plus an opt-in INT8 fast separation mode on Metal 4) and uses four stems if neither fits. The DeFormer weights are for **noncommercial use** under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Prepare tracks ahead of a set. Initial separation can take several times the playing time. See [controls](apps/site/content/docs/decks.md), [storage](apps/site/content/docs/storage.md) and [verification](crates/mixless-stems/DEFORMER.md).
+
 ## Develop
 
 mixless uses Rust, a native audio engine and a GPU-rendered [GPUI](https://github.com/zed-industries/gpui) interface. Install current stable Rust, full Xcode with the Metal compiler and CMake.

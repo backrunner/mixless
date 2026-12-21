@@ -5,6 +5,19 @@
 The audio graph lives in `crates/mixless-engine`. UI gestures send controls;
 they never synthesize PCM or own the audible playback position.
 
+## Six-stem development mixer
+
+The optional rack mixes five stored stereo sources and the residual Other
+before the shared stretch path. Neutral playback reads the original PCM.
+Each source has a mute, a linear mix level and low, mid and high EQ. These
+controls precede deck EQ. Key lock and tempo changes process their sum.
+
+AutoMix drives six individual envelopes. Its compensation pass still fits
+four musical groups. A common correction on Other, Keys and SFX is bounded
+by the highest of the three mix levels. It preserves their relative balance
+and leaves closed faders closed. The preview renderer uses the deck's
+current stem mute and EQ values. See [callback and reconstruction tests](../../crates/mixless-stems/DEFORMER.md).
+
 ## Implemented signal path
 
 Per deck: source-rate conversion + source-domain loop → independent music

@@ -69,6 +69,15 @@ bundle by `mixless-tools`. Pinned artifacts and inference boundaries are recorde
 in `.agents/reference/native-inference.md`. The old Python evaluation environment
 is not a runtime or build dependency.
 
+The optional six-stem mixer downloads the unmodified [DeFormer-M or DeFormer-S
+checkpoint](https://huggingface.co/facebook/DeFormer/tree/5e8783ca563f997dc697bc10c0241a1e42d63ee7)
+from Meta. The weights are licensed under [Creative Commons
+Attribution-NonCommercial 4.0 International](https://creativecommons.org/licenses/by-nc/4.0/).
+They are separate from the application license and both installers.
+The native inference implementation uses a fixed tensor layout for those
+checkpoints. It combines piano with keyboards and reconstructs the residual
+from the original audio. See the [upstream project](https://github.com/facebookresearch/DeFormer).
+
 Controller profiles in `crates/mixless-controllers` are independently authored
 from manufacturer protocol specifications. Source URLs, document versions,
 sections, and verification limits are recorded in that crate's `SOURCES.md`.

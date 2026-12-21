@@ -56,7 +56,7 @@ MIDI 线框图的外圈对应 **Track position**，唱盘标题中的时间对�
 
 ## 分轨控制
 
-准备好分轨后，可在 2×2 控件网格中分别调整 **VOCAL**、**DRUMS**、**BASS** 和 **OTHER** 增益。分轨共享同一个播放位置；所有声部处于标准增益时保留原音频。分轨准备在本地进行，可以与播放同时继续。
+默认的四轨混音器有两排旋钮，分别控制 **VOCAL**、**DRUMS**、**BASS** 和 **OTHER**。四轨共用同一个播放位置，旋钮全开时直接播放原曲。分轨在本地进行，播放期间也能继续。
 
 <figure class="compact">
   <a href="/images/guide/stems.webp" data-sveltekit-reload><img src="/images/guide/stems.webp" width="188" height="188" alt="人声、鼓、贝斯和其他乐器的四个旋钮" loading="lazy" decoding="async"></a>
@@ -64,6 +64,23 @@ MIDI 线框图的外圈对应 **Track position**，唱盘标题中的时间对�
 </figure>
 
 没有分轨或仍在准备时，四个旋钮保持可见但置灰，调节、点击静音和 MIDI 输入均不生效。分轨可用于播放后自动启用；缓存缺少独立贝斯轨时，**BASS** 保持禁用。仍可在偏好设置中提前学习 MIDI 映射。
+
+### 开发版的六轨混音器
+
+前往 **Preferences → General → Library → Stem mixer**，选择 **6 stems**。两台 Deck 和 AutoMix 都停止后才会切换，已经载入的曲目保留当前位置。选回 **4 stems** 就能继续用原来的四个旋钮和四轨接歌方案。
+
+<figure>
+  <a href="/images/stem-rack.webp" data-sveltekit-reload><img src="/images/stem-rack-detail.webp" width="1420" height="136" alt="Deck A 的六个分轨混音旋钮和键盘轨三段 EQ" loading="lazy" decoding="async"></a>
+  <figcaption>Deck A 调整键盘轨的 EQ 时，Deck B 仍可显示效果器。</figcaption>
+</figure>
+
+如果看不到效果器，先点工具栏的 **FX**。在任一 Deck 的效果器旁点 **STEMS**。切换面板时会保留混音参数和已开启的效果，按住才生效的效果则会松开。
+
+- 上下拖动旋钮，在静音和原始音量之间调节。点轨道名静音，再点一次恢复，旋钮位置不变。
+- 按下某轨的混音旋钮，同一排的 **HI**、**MID**、**LOW** 就会切到这一轨。每轨分别记住三段 EQ。按住 Shift 微调，双击旋钮复位。
+- **KEYS** 合并钢琴和键盘，**SFX** 单独控制音效，**OTHER** 保留吉他等其余声音。有些歌的个别轨道可能很轻或无声。
+
+六个混音旋钮全开，EQ 归零且没有静音时，Deck 直接使用原曲。看到 **ANALYSIS OFF** 时，可在 General 中打开 **Stem & note analysis**。分轨期间仍能手动播放原曲。详见[模型要求和离线使用](/docs/storage)。
 
 ## 效果器
 

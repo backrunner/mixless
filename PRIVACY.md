@@ -1,7 +1,9 @@
 # Privacy
 
-mixless is a local-first desktop application. It contains **no telemetry,
-analytics, tracking, or crash reporting** of any kind.
+mixless processes your music locally. It has no usage analytics, tracking or
+crash reporting of its own. The development build disables the bundled
+[ONNX Runtime telemetry](https://github.com/microsoft/onnxruntime/blob/v1.29.0/docs/Privacy.md#disabling-telemetry)
+before the inference runtime starts.
 
 ## What stays on your device
 
@@ -19,15 +21,16 @@ analytics, tracking, or crash reporting** of any kind.
   from Spotify. Missing covers for linked tracks may be fetched in the
   background from Spotify and its image CDN, then cached locally. mixless never
   receives decoded mixing audio from Spotify or uploads local audio for this.
-- **Model downloads.** The standard installer downloads pinned, SHA-256-verified
-  ONNX model artifacts the first time stem/note analysis runs (or when triggered
-  from **Preferences → Storage**) over HTTPS from Hugging Face
-  (`silverdaw/bs-roformer-rhythm-onnx`, fallback `hf-mirror.com`) and GitHub
-  (`spotify/basic-pitch`, fallback `cdn.jsdelivr.net`), respecting macOS system
-  proxy settings. No audio or analysis results are uploaded; inference is fully
-  on-device. The installer with models loads the same verified artifacts
-  directly from the app without a model download. Clearing downloaded models
-  does not remove bundled models.
+- **Model downloads.** The standard installer fetches BS-RoFormer and Basic
+  Pitch when analysis first runs or when you choose **Preferences → Storage**.
+  The installer with models contains those two files. In the development build,
+  enabling six stems can download DeFormer-M or DeFormer-S with either installer.
+  mixless verifies each download against a pinned SHA-256 hash. Requests use
+  HTTPS and macOS system proxy settings. Hugging Face hosts the separators
+  (`silverdaw/bs-roformer-rhythm-onnx` and `facebook/DeFormer`, with
+  `hf-mirror.com` as fallback). GitHub hosts `spotify/basic-pitch`, with
+  `cdn.jsdelivr.net` as fallback. Model selection and inference run locally.
+  No track audio, analysis results or hardware measurements are uploaded.
 - **Optional acquisition.** When you explicitly acquire a playlist track,
   separately installed `yt-dlp`/`FFmpeg` may contact the services you select
   (e.g. YouTube Music). Those requests are made by the external tools under

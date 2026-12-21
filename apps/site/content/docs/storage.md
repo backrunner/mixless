@@ -15,6 +15,26 @@ Your library database stores track metadata, analysis, cue points, and playlist 
 
 mixless does not upload audio for inference. The standard installer downloads verified BS-RoFormer 4stem and Basic Pitch ONNX models on first use. The <a href="https://mixless.alkinum.com/download?variant=bundled" data-sveltekit-reload>installer with models</a> includes those same models and loads them directly from the app, without a model download or a second cached copy. Stem and note inference runs locally on Apple Silicon without Python or a cloud model API; Intel Macs do not support this inference.
 
+## Six stems in the development build
+
+The default **4 stems** setting uses BS-RoFormer. Choose **6 stems** under **Preferences → General → Library → Stem mixer** for [Meta DeFormer](https://huggingface.co/facebook/DeFormer). The weights are licensed for **noncommercial use** under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Both installers download the selected DeFormer model separately. The app verifies the file before loading it.
+
+<figure>
+  <a href="/images/stem-mixer.webp" data-sveltekit-reload><img src="/images/stem-mixer.webp" width="1808" height="192" alt="Stem mixer with 6 stems selected and DeFormer-M available" loading="lazy" decoding="async"></a>
+  <figcaption>The model shown here applies to new separations. Finished tracks keep their stems.</figcaption>
+</figure>
+
+Six stems require Apple Silicon, Metal and macOS 14 or later. Before downloading a model, mixless checks how much memory is available for the current song.
+
+- Six stems default to DeFormer-S (184 MB), which needs at least 6 logical CPU cores and 8 GiB of memory. DeFormer-M (610 MB) can be selected in **Preferences → General → Library** on Macs with at least 10 logical cores and 16 GiB of memory. If memory runs low during separation, mixless can retry the song with S. An optional **Fast separation** toggle uses INT8 acceleration on supported Apple Silicon for faster processing with reduced precision.
+- If neither model fits, mixless switches to four stems once both decks and AutoMix stop. Long recordings at high sample rates can exceed the playback limit for both mixers. These songs play in the original stereo without changing the mixer for other songs.
+- After freeing up memory, select **6 stems** again to retry. A failed download can be retried in **Preferences → Storage**.
+- Prepare the selected model and music before going offline. The bundled installer includes the four-stem model and Basic Pitch. DeFormer needs a separate download.
+
+Prepare a six-stem playlist before a set. Separating a song for the first time can take several times its playing time. AutoMix waits for the requested analyses to finish. You can still load a deck manually and play the original audio while separation runs.
+
+Storage shows the stem audio, models and analysis for the active mixer. Clear one mode’s caches without losing the other mode’s separation or plans. Each mode keeps its own generated cues. Manual cues, original audio, artwork and waveform data belong to the song. Six-stem caches store five separate signals. The remaining instruments are rebuilt from the original during playback.
+
 ## Stem storage format
 
 In **Preferences → General → Library → Stem storage**, choose how newly generated stems are stored:
@@ -34,7 +54,7 @@ All three retain stereo at 44.1 kHz. Peaks above full scale are scaled before co
 
 Files are decoded to aligned float audio before they reach the playback engine. Cue points, loops, tempo, pitch and FX use that shared audio path. At unity stem gains, playback uses the original track. Lossy stems can leave audible artifacts when isolated or subtracted; WAV is the default for preserving the separated audio. Note and musical-structure analysis uses the original separated floats before compression.
 
-Changing the setting keeps existing caches and does not interrupt playback. To regenerate them in the new format, clear the relevant stem cache in **Preferences → Storage** and run analysis again. Library packages preserve each cache's format; compressed stems require a version of mixless with compressed-cache support on the receiving Mac. Imported stems can also play on Intel Macs without running separation.
+Changing the setting keeps existing caches and does not interrupt playback. To regenerate them in the new format, clear the relevant stem cache in **Preferences → Storage** and run analysis again. Library packages preserve each cache's format; compressed stems require a version of mixless with compressed-cache support on the receiving Mac. Intel Macs can play imported four-stem caches.
 
 ## Clear derived data
 
@@ -45,11 +65,11 @@ Open **Preferences → Storage** to inspect stem, analysis, waveform, artwork, a
   <figcaption>Before going offline, use Download next to Analysis models in the standard edition.</figcaption>
 </figure>
 
-Caches are not evicted automatically. Clearing derived caches does not remove source audio, playlists, or cue points. Analysis or downloaded models may need to be prepared again afterward. The model cache entry counts downloaded copies only; clearing it leaves models included in the app intact.
+Caches are not evicted automatically. Clearing derived caches keeps source audio, playlists and manual cues. Clearing analysis removes the automatic cues for that mode. Analysis or downloaded models may need to be prepared again afterward. The model cache counts downloaded copies only. Models included in the app stay in place.
 
 ## Prepare for offline use
 
-For a new Mac that will stay offline, transfer the installer with models and your local audio files to it. On Apple Silicon, you can then install, import music and run new stem analyses without downloading models. With the standard installer, download models from **Preferences → Storage** (or run one stem analysis) before disconnecting. Both variants use the same library, and automatic updates preserve the installed variant. Local playback and prepared analysis do not need a cloud service. Spotify metadata, missing artwork, optional audio acquisition, and update checks require their respective network services.
+For four stems on a new Mac that will stay offline, transfer the installer with models and your local audio files to it. On Apple Silicon, you can then install, import music and run new stem analyses without downloading models. With the standard installer, download models from **Preferences → Storage** (or run one stem analysis) before disconnecting. Both variants use the same library, and automatic updates preserve the installed variant. Local playback and prepared analysis do not need a cloud service. Spotify metadata, missing artwork, optional audio acquisition, and update checks require their respective network services.
 
 ## Opening data with an older version
 

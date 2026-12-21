@@ -93,6 +93,12 @@ The idle deck is prepared with its cue, tempo, key lock, EQ, and a closed level.
 
 When tempos are too far apart to beat-match, prepared stems let AutoMix fit separate entrance and exit curves for each part. It searches for an incoming downbeat, uses the measured remaining parts to carry the rhythm change, and adjusts each deck's level and EQ independently. Unsupported tonal overlaps and competing drum patterns stay separated. A transition name does not select a fixed set of curves; insufficient evidence keeps the conservative handoff available.
 
+### Six-stem planning in the development build
+
+With **6 stems** and **Stem & note analysis** enabled, prepare the playlist ahead of time. AutoMix waits for the requested analyses. Tracks that fail separation can still use full-track transitions. A manual deck load can play immediately.
+
+The six-stem planner checks the sound on both sides of the handoff. It can shift the bass exchange to avoid a dip, lift SFX briefly when it carries the high end of a drum hit, or turn down a clashing keyboard while leaving other instruments audible. It skips moves without enough signal. Switching mixers keeps manual cues and retrieves each mode’s own analysis, automatic cues and order cache.
+
 ## Take control
 
 **PAUSE**, **RESUME**, and **SKIP** are available while a plan runs. Adjusting a fader, EQ, or filter takes over that lane only; click the **Manual** transition status or **Resume Auto** in its detail popover to glide overridden lanes back to AutoMix. Master volume, gain, and master processing do not interrupt AutoMix. Loading a track manually takes over from AutoMix.

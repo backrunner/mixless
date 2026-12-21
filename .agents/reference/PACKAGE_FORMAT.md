@@ -33,7 +33,21 @@ Selected-playlist export replaces those playlists in the package and retains oth
 
 All referenced objects are extracted and verified in temporary managed storage before database publication. The database restore is one transaction across every source. Only new media is removed on a failed transaction; already-published content-addressed stem caches may remain and can be cleared in Storage. Audio is persisted under `package-media` beside the destination database, so the source package can be disconnected after import. Existing media with a matching target name must also match its content hash.
 
-Stems use the existing immutable cache, under its process/content locks. Imported manifests must match the current evidence and model signatures; all three stereo 44.1 kHz float32 WAVs must have matching duration and finite samples. Playback never needs the inference runtime or model files. Analysis and waveform payload versions retain their normal compatibility gates; use matching app versions to avoid recomputation of older analysis. Export includes caches that already exist; it does not generate missing analysis or stems. The result reports missing caches.
+The v1 container keeps one layout per exported track. A missing
+`six_stems` flag in the portable record selects the four-stem format.
+Export uses the selected layout and the checkpoint recorded with the
+analysis. It reports missing caches without running inference.
+
+The first cache object is `analysis.json`. The validated manifest determines
+the file extensions and order. V2 stores Vocals, Drums, Instruments and Bass.
+V3 stores Vocals, Drums, Bass, Keys and SFX. The six-stem mixer derives Other
+from the recording. WAV, FLAC and MP3 use the normal storage validation
+and scaling rules. The importer checks the layout, signatures and audio before
+installing the cache under its content lock. V1 three-stem payloads need
+regeneration. Model weights are never part of a track package.
+
+See [native inference](native-inference.md) for the separate analysis and
+cue tables. Portable playback does not require the separation models.
 
 ## Verification
 

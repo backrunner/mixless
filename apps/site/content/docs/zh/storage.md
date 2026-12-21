@@ -15,6 +15,26 @@ imageType: image/png
 
 mixless 不上传音频进行推理。标准版在首次使用时下载经过校验的 BS-RoFormer 4stem 和 Basic Pitch ONNX 模型。<a href="https://mixless.alkinum.com/download?variant=bundled" data-sveltekit-reload>内置模型版</a>携带相同模型，直接从应用中读取，无须下载，也不产生第二份模型缓存。分轨与音符推理在 Apple Silicon 上本地运行，不需要 Python 或云模型 API；Intel Mac 暂不支持这项推理。
 
+## 开发版的六轨模型
+
+默认的 **4 stems** 使用 BS-RoFormer。在 **Preferences → General → Library → Stem mixer** 中选择 **6 stems** 后，应用会使用 [Meta DeFormer](https://huggingface.co/facebook/DeFormer)。模型权重采用 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/deed.zh-hans) 许可，**仅限非商业用途**。两种安装包都需要单独下载选中的 DeFormer 模型，应用在加载前校验文件。
+
+<figure>
+  <a href="/images/stem-mixer.webp" data-sveltekit-reload><img src="/images/stem-mixer.webp" width="1808" height="192" alt="Stem mixer 已选中 6 stems，新分轨使用 DeFormer-M" loading="lazy" decoding="async"></a>
+  <figcaption>这里显示的是新分轨使用的模型。已处理的歌曲仍沿用原有分轨。</figcaption>
+</figure>
+
+六轨需要配备 Apple 芯片、支持 Metal 且运行 macOS 14 或更新版本的 Mac。下载模型前，mixless 会检查当前可用内存是否足够处理这首歌。
+
+- 六轨默认使用 DeFormer-S（184 MB），需要至少 6 个逻辑核心和 8 GiB 内存。可在 **Preferences → General → Library** 中手动切换至 DeFormer-M（610 MB，需要至少 10 个逻辑核心和 16 GiB 内存）；分轨时内存紧张，mixless 可以改用 S 重新分析这首歌。同时提供可选的 **Fast separation** 开关，在支持的 Apple Silicon 上启用 INT8 加速以换取更快速度（分离精度略有降低）。
+- 两个模型都无法运行时，mixless 会等两侧 Deck 和 AutoMix 停止后切回四轨。长时间、高采样率的录音可能超出两套混音器的回放上限，此时该曲直接播放立体声原曲，其他歌曲的混音模式保持不变。
+- 释放内存后可以再次点 **6 stems** 重试。下载失败时，可在 **Preferences → Storage** 中重新下载。
+- 离线使用前请先准备好模型和歌曲。内置模型版包含四轨模型和 Basic Pitch，DeFormer 需要另外下载。
+
+建议在演出前准备好六轨歌单。首次分轨的耗时可能是歌曲时长的数倍。AutoMix 会等待已请求的分析完成。期间仍可手动上碟，播放立体声原曲。
+
+Storage 显示当前模式的分轨音频、模型和分析。清理其中一套时会保留另一套的分轨和接歌数据。两边各自保存自动 Cue，歌曲原文件、手动 Cue、封面和波形共用。六轨模式只保存五路独立音频，回放时从原曲减去这五路得到余下的伴奏。
+
 ## 分轨存储格式
 
 在 **Preferences → General → Library → Stem storage** 中，选择新生成分轨的存储方式：
@@ -34,7 +54,7 @@ mixless 不上传音频进行推理。标准版在首次使用时下载经过校
 
 分轨在进入播放引擎前，先解码为对齐的浮点音频。Cue、循环、变速、变调和 FX 共用这条音频处理路径。所有分轨增益为原始值时，播放直接使用原曲。有损分轨在单独播放或相减消音时可能留下可听伪影；默认 WAV 用于保留分离后的音频。音符与音乐结构分析在压缩之前使用原始分离浮点数据。
 
-修改选项保留已有缓存，不打断播放。如需按新格式重新生成，可在 **Preferences → Storage** 清理相应分轨缓存后重新分析。资料库包保留各缓存的格式；接收端需使用支持压缩分轨的 mixless 版本。Intel Mac 也可以播放导入的分轨，无须执行分离。
+修改选项保留已有缓存，不打断播放。如需按新格式重新生成，可在 **Preferences → Storage** 清理相应分轨缓存后重新分析。资料库包保留各缓存的格式；接收端需使用支持压缩分轨的 mixless 版本。Intel Mac 可以播放导入的四轨缓存。
 
 ## 清理派生数据
 
@@ -45,11 +65,11 @@ mixless 不上传音频进行推理。标准版在首次使用时下载经过校
   <figcaption>使用标准版时，断网前可点击 Analysis models 右侧的 Download 下载模型。</figcaption>
 </figure>
 
-缓存不会自动淘汰。清理派生缓存不删除源音频、歌单或 Cue 点；之后可能需要重新准备分析或下载的模型。模型缓存条目只统计已下载的副本；清理它不会删除应用内置的模型。
+缓存不会自动淘汰。清理派生缓存会保留源音频、歌单和手动 Cue。清理分析会移除当前模式的自动 Cue，之后可能需要重新分析或下载模型。模型缓存只统计已下载的副本。清理缓存会保留应用内置的模型。
 
 ## 为离线使用做准备
 
-对于首次安装就需要离线使用的 Mac，将内置模型安装包和本地音频文件传入即可。在 Apple Silicon 上，可以离线安装、导入歌曲并进行新的分轨分析，无须先下载模型。标准版则可在断网前通过 **Preferences → Storage** 手动下载模型（或先完成一次分轨分析）。两种版本共用资料库，自动更新会保持已安装的版本类型。本地播放和已准备的分析不依赖云服务。Spotify 元数据、缺失封面、可选音频获取和更新检查需要各自的网络服务。
+如需在新 Mac 上离线使用四轨分析，将内置模型安装包和本地音频文件传入即可。在 Apple Silicon 上，可以离线安装、导入歌曲并进行新的分轨分析，无须先下载模型。标准版则可在断网前通过 **Preferences → Storage** 手动下载模型（或先完成一次分轨分析）。两种版本共用资料库，自动更新会保持已安装的版本类型。本地播放和已准备的分析不依赖云服务。Spotify 元数据、缺失封面、可选音频获取和更新检查需要各自的网络服务。
 
 ## 用旧版打开数据
 
