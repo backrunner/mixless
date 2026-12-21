@@ -49,7 +49,9 @@ pub(super) fn refine(
         return None;
     }
     let mut probes = Vec::new();
-    let mut cost = guard.began.elapsed().as_secs_f32() / 3.;
+    // Concurrent previews count as one wall-clock interval. Allow enough
+    // time to validate a proposal after the first optional probe.
+    let mut cost = (guard.began.elapsed().as_secs_f32() / 3.).max(guard.paired_preview_sec);
     // Stems first: when time is scarce, prefer a measured source-specific
     // correction. EQ probes remain available for mixtures and missing stems.
     for lane in [3, 4, 5, 6, 0, 1, 2] {

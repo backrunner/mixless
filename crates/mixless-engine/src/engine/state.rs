@@ -11,16 +11,22 @@ impl DeckSlot {
         }
     }
 
+    // Only the loudness overlay is shared. The planner and the rack
+    // retain independent faders for Other, Keys and SFX.
+    fn stem_trim(&self, index: usize, active: bool) -> f32 {
+        db_to_lin(self.tone_offset(if index < 4 { index + 3 } else { 5 }, active))
+    }
+
     pub(super) fn effective_stem(&self, index: usize, active: bool) -> f32 {
         (self.stem_gain[index].load(Ordering::Relaxed) as f32 / 1000.
-            * db_to_lin(self.tone_offset(index + 3, active)))
+            * self.stem_trim(index, active))
         .min(1.)
     }
 
     pub(super) fn effective_stem_stretched(&self, index: usize, active: bool) -> f32 {
         if self.stem_stretch_active.load(Ordering::Acquire) {
             (self.stem_stretch_gain[index].load(Ordering::Relaxed) as f32 / 1000.
-                * db_to_lin(self.tone_offset(index + 3, active)))
+                * self.stem_trim(index, active))
             .min(1.)
         } else {
             self.effective_stem(index, active)
@@ -30,7 +36,10 @@ impl DeckSlot {
     pub(super) fn new() -> Self {
         Self {
             stems: Mutex::new(None),
+            stem_status: Default::default(),
             stem_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
+            stem_muted: std::array::from_fn(|_| AtomicBool::new(false)),
+            stem_eq_centi: std::array::from_fn(|_| std::array::from_fn(|_| AtomicI32::new(0))),
             stem_stretch_gain: std::array::from_fn(|_| AtomicU32::new(1000)),
             stem_stretch_active: AtomicBool::new(false),
             beat_grid: Mutex::new(None),
@@ -211,14 +220,24 @@ impl Shared {
             } else {
                 0
             };
+            let (lanes, six_stem_model) = s.stem_origin();
             snap.decks[i] = DeckSnapshot {
-                stems_ready: s.stems_ready(),
-                bass_ready: s
-                    .stems
-                    .try_lock()
-                    .ok()
-                    .is_some_and(|v| v.as_ref().is_some_and(|v| v.audio.has_bass())),
+                stems_ready: lanes >= 3,
+                bass_ready: lanes >= 4,
+                six_stems_ready: lanes == 6,
+                six_stem_model,
+                stem_muted: std::array::from_fn(|j| s.stem_muted[j].load(Ordering::Relaxed)),
+                stem_eq_db: std::array::from_fn(|j| {
+                    std::array::from_fn(|band| {
+                        s.stem_eq_centi[j][band].load(Ordering::Relaxed) as f32 / 100.
+                    })
+                }),
                 stem_gain: std::array::from_fn(|j| s.effective_stem(j, self.compensation_active())),
+                // Read the controls even before PCM arrives. Availability
+                // gates gestures and processing, never the retained values.
+                extra_stem_gain: std::array::from_fn(|j| {
+                    s.effective_stem(j + 4, self.compensation_active())
+                }),
                 track_id: if id == 0 {
                     None
                 } else {

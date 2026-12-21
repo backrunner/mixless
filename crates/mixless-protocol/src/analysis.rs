@@ -244,3 +244,15 @@ pub struct Track {
     pub analyzed: bool,
     pub content_hash: String,
 }
+
+impl Track {
+    /// Present the analysis selected by a mixer without changing source
+    /// metadata or the library's stored four-stem fields.
+    pub fn project_analysis(&mut self, analysis: &TrackAnalysis) {
+        self.analyzed = true;
+        self.duration_ms = (analysis.duration_sec * 1000.).round() as u32;
+        self.bpm = Some(analysis.tempo.global_bpm);
+        self.key = analysis.key.clone();
+        self.camelot = analysis.camelot.clone();
+    }
+}

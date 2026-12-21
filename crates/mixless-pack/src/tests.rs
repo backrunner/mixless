@@ -85,8 +85,12 @@ fn stems(lib: &Library, processor: &Processor, id: TrackId) {
     let dir = processor.cache_path(&hash);
     fs::create_dir_all(&dir).unwrap();
     let analysis = StemAnalysis {
-        version: mixless_stems::VERSION,
-        separator_sha256: mixless_protocol::STEM_SEPARATOR_HASH.into(),
+        version: if processor.model().six() {
+            mixless_stems::six::VERSION
+        } else {
+            mixless_stems::VERSION
+        },
+        separator_sha256: processor.model().artifact().sha256.into(),
         notes_sha256: mixless_protocol::STEM_NOTES.sha256.into(),
         duration_sec: 0.1,
         residual_rms: 0.,
@@ -99,6 +103,9 @@ fn stems(lib: &Library, processor: &Processor, id: TrackId) {
             drum_low_onset: 0.,
             vocal_activity: 0.,
             note_chroma: [0.; 12],
+            power: processor.model().six().then(Box::default),
+            bass_rms: Some(0.),
+            bass_band_db: Some([-120.; 3]),
             ..Default::default()
         }],
         notes: vec![],
@@ -108,7 +115,11 @@ fn stems(lib: &Library, processor: &Processor, id: TrackId) {
         serde_json::to_vec(&analysis).unwrap(),
     )
     .unwrap();
-    for name in &mixless_stems::PORTABLE_FILES[1..] {
+    for name in if processor.model().six() {
+        &mixless_stems::SIX_PORTABLE_FILES[1..]
+    } else {
+        &mixless_stems::PORTABLE_FILES[1..]
+    } {
         let mut wav = hound::WavWriter::create(
             dir.join(name),
             hound::WavSpec {
@@ -129,10 +140,11 @@ fn stems(lib: &Library, processor: &Processor, id: TrackId) {
         .unwrap()
         .unwrap();
     base.stems = Some(analysis);
-    lib.finish_analysis(
+    lib.finish_analysis_for(
         &base,
         &lib.get_track(id).unwrap().content_hash,
         mixless_analyze::ANALYSIS_VERSION,
+        processor.model().six(),
     )
     .unwrap();
 }
@@ -592,49 +604,169 @@ fn non_finite_stems_cannot_replace_a_valid_package_snapshot() {
 
 #[test]
 fn compressed_stems_roundtrip_with_their_format_and_exact_playback_length() {
-    for (format, fixture) in [
-        ("flac", include_bytes!("fixtures/stem.flac").as_slice()),
-        ("mp3", include_bytes!("fixtures/stem.mp3").as_slice()),
-    ] {
-        let root = tempfile::tempdir().unwrap();
-        let lib = Library::open(&root.path().join("library.db")).unwrap();
-        let p = processor(root.path());
-        let id = track(&lib, root.path(), "compressed", 0.2);
-        stems(&lib, &p, id);
-        let hash = lib
-            .stem_hash(Path::new(&lib.get_track(id).unwrap().path))
+    use mixless_stems::StemModel::*;
+    for model in [Four, DeFormerM, DeFormerS] {
+        let n = if model.six() { 5 } else { 4 };
+        let version = if model.six() {
+            mixless_stems::SIX_STORAGE_VERSION
+        } else {
+            mixless_stems::STORAGE_VERSION
+        };
+        for (format, fixture) in [
+            ("flac", include_bytes!("fixtures/stem.flac").as_slice()),
+            ("mp3", include_bytes!("fixtures/stem.mp3").as_slice()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let lib = Library::open(&root.path().join("library.db")).unwrap();
+            let p = processor(root.path()).select(model);
+            let id = track(&lib, root.path(), "compressed", 0.2);
+            stems(&lib, &p, id);
+            let hash = lib
+                .stem_hash(Path::new(&lib.get_track(id).unwrap().path))
+                .unwrap();
+            let dir = p.cache_path(&hash);
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("analysis.json")).unwrap()).unwrap();
+            metadata["storage"] = serde_json::json!({
+                "version":version, "format": format, "frames": 4410, "gain": vec![1.; n],
+                "bytes": vec![fixture.len(); n], "blake3": vec![blake3::hash(fixture).to_hex().to_string(); n]
+            });
+            fs::write(
+                dir.join("analysis.json"),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
             .unwrap();
-        let dir = p.cache_path(&hash);
-        let mut metadata: serde_json::Value =
-            serde_json::from_slice(&fs::read(dir.join("analysis.json")).unwrap()).unwrap();
-        metadata["storage"] = serde_json::json!({
-            "version": 1, "format": format, "frames": 4410, "gain": vec![1.; 4],
-            "bytes": vec![fixture.len(); 4], "blake3": vec![blake3::hash(fixture).to_hex().to_string(); 4]
-        });
-        fs::write(
-            dir.join("analysis.json"),
-            serde_json::to_vec(&metadata).unwrap(),
-        )
-        .unwrap();
-        for stem in ["vocals", "drums", "instruments", "bass"] {
-            fs::remove_file(dir.join(format!("{stem}.wav"))).unwrap();
-            fs::write(dir.join(format!("{stem}.{format}")), fixture).unwrap();
+            for stem in if model.six() {
+                &["vocals", "drums", "bass", "keys", "sfx"][..]
+            } else {
+                &["vocals", "drums", "instruments", "bass"][..]
+            } {
+                fs::remove_file(dir.join(format!("{stem}.wav"))).unwrap();
+                fs::write(dir.join(format!("{stem}.{format}")), fixture).unwrap();
+            }
+            let path = root.path().join("compressed.mixpack");
+            assert_eq!(export_all(&lib, &p, &path).stems, 1);
+            let dest = tempfile::tempdir().unwrap();
+            let restored = Library::open(&dest.path().join("library.db")).unwrap();
+            let q = processor(dest.path());
+            assert_eq!(import_all(&restored, &q, &path).stems, 1);
+            let restored_id = restored.list_tracks().unwrap()[0].id;
+            for six in [false, true] {
+                assert_eq!(
+                    restored
+                        .load_analysis_for(restored_id, mixless_analyze::ANALYSIS_VERSION, six)
+                        .unwrap()
+                        .is_some(),
+                    six == model.six()
+                );
+            }
+            let q = q.select(model);
+            let pcm = q.playback(&hash, 4410, 44100).unwrap().unwrap();
+            assert_eq!(pcm.has_six(), model.six());
+            assert_eq!(pcm.bytes(), 4410 * if model.six() { 40 } else { 24 });
+            assert!(q
+                .cache_path(&hash)
+                .join(format!("vocals.{format}"))
+                .exists());
+            assert!(!q.cache_path(&hash).join("vocals.wav").exists());
+            // A second export/import preserves the encoding without transcoding.
+            let next = dest.path().join("next.mixpack");
+            assert_eq!(export_all(&restored, &q, &next).stems, 1);
         }
-        let path = root.path().join("compressed.mixpack");
-        assert_eq!(export_all(&lib, &p, &path).stems, 1);
-        let dest = tempfile::tempdir().unwrap();
-        let restored = Library::open(&dest.path().join("library.db")).unwrap();
-        let q = processor(dest.path());
-        assert_eq!(import_all(&restored, &q, &path).stems, 1);
-        let pcm = q.playback(&hash, 4410, 44100).unwrap().unwrap();
-        assert_eq!(pcm.bytes(), 4410 * 24);
-        assert!(q
-            .cache_path(&hash)
-            .join(format!("vocals.{format}"))
-            .exists());
-        assert!(!q.cache_path(&hash).join("vocals.wav").exists());
-        // A second export/import preserves the encoding without transcoding.
-        let next = dest.path().join("next.mixpack");
-        assert_eq!(export_all(&restored, &q, &next).stems, 1);
     }
+}
+
+#[test]
+fn six_stem_package_keeps_the_model_that_measured_the_song() {
+    use mixless_stems::StemModel::*;
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::open(&root.path().join("library.db")).unwrap();
+    let id = track(&lib, root.path(), "two-models", 0.2);
+    let p = processor(root.path());
+    stems(&lib, &p.select(DeFormerS), id);
+    stems(&lib, &p.select(DeFormerM), id);
+    let path = root.path().join("pinned.mixpack");
+    assert_eq!(export_all(&lib, &p.select(DeFormerS), &path).stems, 1);
+    let dest = tempfile::tempdir().unwrap();
+    let restored = Library::open(&dest.path().join("library.db")).unwrap();
+    let q = processor(dest.path());
+    assert_eq!(import_all(&restored, &q, &path).stems, 1);
+    let t = restored.list_tracks().unwrap().remove(0);
+    let a = restored
+        .load_analysis_for(t.id, mixless_analyze::ANALYSIS_VERSION, true)
+        .unwrap()
+        .unwrap();
+    let hash = restored.stem_hash(Path::new(&t.path)).unwrap();
+    assert_eq!(
+        a.stems.unwrap().separator_sha256,
+        DeFormerM.artifact().sha256
+    );
+    assert!(!q.select(DeFormerS).cache_path(&hash).exists());
+    assert_eq!(
+        q.select(DeFormerS)
+            .playback(&hash, 4410, 44100)
+            .unwrap()
+            .unwrap()
+            .six_stem_model(),
+        Some(DeFormerM)
+    );
+}
+
+#[test]
+fn legacy_three_lane_package_keeps_evidence_and_regenerates_audio() {
+    let src = tempfile::tempdir().unwrap();
+    let lib = Library::open(&src.path().join("library.db")).unwrap();
+    let p = processor(src.path());
+    let id = track(&lib, src.path(), "v1", 0.2);
+    stems(&lib, &p, id);
+    let path = src.path().join("legacy.mixpack");
+    export_all(&lib, &p, &path);
+    let mut pack = Container::open(&path, true).unwrap();
+    let key = pack.manifest.sources.keys().next().unwrap().clone();
+    let blob = pack.manifest.sources[&key].tracks[&id.0].record.clone();
+    let mut record: PortableTrack =
+        serde_json::from_slice(&pack.bytes(&blob, 64 << 20, &|| true).unwrap()).unwrap();
+    let old = record.analysis.as_mut().unwrap().1.stems.as_mut().unwrap();
+    old.version = 1;
+    for frame in &mut old.frames {
+        frame.bass_rms = None;
+        frame.bass_band_db = None;
+    }
+    let metadata = pack
+        .add(serde_json::to_vec(old).unwrap().as_slice(), &|| true)
+        .unwrap();
+    let record = pack
+        .add(serde_json::to_vec(&record).unwrap().as_slice(), &|| true)
+        .unwrap();
+    let entry = pack
+        .manifest
+        .sources
+        .get_mut(&key)
+        .unwrap()
+        .tracks
+        .get_mut(&id.0)
+        .unwrap();
+    entry.record = record;
+    let cached = entry.stems.as_mut().unwrap();
+    cached.truncate(4); // manifest + vocals, drums and instruments
+    cached[0] = metadata;
+    pack.commit().unwrap();
+    drop(pack);
+
+    let dest = tempfile::tempdir().unwrap();
+    let restored = Library::open(&dest.path().join("library.db")).unwrap();
+    let reader = processor(dest.path());
+    let stats = import_all(&restored, &reader, &path);
+    assert_eq!((stats.stems, stats.without_stems), (0, 1));
+    let row = restored.list_tracks().unwrap().remove(0);
+    let analysis = restored
+        .load_analysis(row.id, mixless_analyze::ANALYSIS_VERSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(analysis.stems.unwrap().version, 1);
+    assert!(restored
+        .load_analysis_for(row.id, mixless_analyze::ANALYSIS_VERSION, true)
+        .unwrap()
+        .is_none());
+    assert_eq!(reader.cache_usage(None), 0);
 }

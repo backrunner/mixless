@@ -168,7 +168,7 @@ impl gpui::Render for FxTip {
             .font_family(theme::FONT_UI)
             .text_size(px(11.))
             .child(if self.rows.is_empty() {
-                "Toggle FX panel"
+                "Toggle FX and stems"
             } else {
                 "AutoMix FX"
             })

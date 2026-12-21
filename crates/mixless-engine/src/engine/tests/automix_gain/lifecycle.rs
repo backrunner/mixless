@@ -234,3 +234,76 @@ fn manual_master_edit_cannot_be_overwritten_by_compensation_publication() {
         "stale compensation survived the edit"
     );
 }
+
+#[test]
+fn calibrated_six_stem_plan_does_not_keep_full_tracks_alive() {
+    use mixless_protocol::SixStemMix;
+    let engine = fixture_sources(false, None, DeckId::A, |_, _| {});
+    assert!(engine.try_select_stem_layout(true));
+    let mut stored = Vec::new();
+    for deck in [DeckId::A, DeckId::B] {
+        let id = TrackId(deck.index() as i64 + 1);
+        let dry = engine.stem_source(deck, id).unwrap();
+        let silence = || vec![0.; dry.samples.len()];
+        let audio = Arc::new(
+            crate::StemBuffer::six(
+                SR,
+                dry.samples.iter().map(|v| v * 0.75).collect(),
+                dry.samples.iter().map(|v| v * 0.25).collect(),
+                silence(),
+                silence(),
+                silence(),
+            )
+            .unwrap(),
+        );
+        stored.push(Arc::downgrade(&audio));
+        assert!(engine.attach_stems(deck, id, &dry, audio).unwrap());
+    }
+    let mut plan = blend_plan();
+    plan.requires_stems = true;
+    plan.six_stem_mix = Some(Box::new(SixStemMix {
+        outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
+        incoming: std::array::from_fn(|i| {
+            if i == 1 {
+                Polyline::constant(1.)
+            } else {
+                line(&[(0., 0.), (12., 0.), (16., 1.)])
+            }
+        }),
+    }));
+    let deck = DeckId::A;
+    engine.dispatch(Command::SetMaster { value: 1. }).unwrap();
+    engine
+        .dispatch(Command::SetCrossfader { value: -1. })
+        .unwrap();
+    engine
+        .cue_loaded_track(deck, TrackId(1), 4 * SR as u64)
+        .unwrap();
+    engine.dispatch(Command::PlayPause { deck }).unwrap();
+    engine.load_plan_on(plan, deck).unwrap();
+    engine.render_offline(5 * SR as usize);
+    // Prove this actually exercised a retained calibration.
+    assert!(engine.snapshot().decks[1].automix_gain_db > 1.);
+    engine.render_offline(5 * SR as usize);
+    assert!(!engine.snapshot().automix_on);
+    engine
+        .dispatch(Command::PlayPause { deck: DeckId::B })
+        .unwrap();
+    assert!(engine.try_select_stem_layout(false));
+    // Host cleanup before the next block must not transfer destruction
+    // to the callback. The subsequent pass can release both recordings.
+    engine.reclaim_retired_stems();
+    let mut rt = engine.rt.lock().unwrap();
+    let mut out = [0.; 256];
+    let counts =
+        super::super::allocation::measure(|| engine.shared.process_block(&mut rt, &mut out, 2));
+    assert_eq!(counts, [0; 3]);
+    drop(rt);
+    assert!(stored.iter().all(|s| s.strong_count() > 0));
+    engine.reclaim_retired_stems();
+    assert_eq!(
+        stored.iter().map(|s| s.strong_count()).collect::<Vec<_>>(),
+        [0, 0]
+    );
+    assert!(engine.stem_source(deck, TrackId(1)).is_some());
+}

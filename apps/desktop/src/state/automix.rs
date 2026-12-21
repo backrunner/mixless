@@ -526,7 +526,11 @@ impl UiState {
         let (ready, total) = crate::analysis::work_progress(&self.core, &self.automix_tracks);
         let (status, progress) = if ready < total {
             (
-                format!("Analyzing tracks {ready}/{total}"),
+                if self.core.six_stems() && self.core.settings.get().deep_analysis {
+                    format!("Preparing six stems {ready}/{total}")
+                } else {
+                    format!("Analyzing tracks {ready}/{total}")
+                },
                 Some(ready as f32 / total as f32),
             )
         } else {

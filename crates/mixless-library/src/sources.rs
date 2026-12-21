@@ -164,7 +164,13 @@ impl Library {
                 artwork_path=?8,analyzed=0,bpm=NULL,key=NULL,camelot=NULL WHERE id=?1",
                 params![expected.id.0, hash, meta.title, meta.artist, meta.album, meta.duration_ms,
                     meta.isrc, artwork])?;
-            for table in ["track_analysis", "track_waveforms", "cue_versions"] {
+            for table in [
+                "track_analysis",
+                "track_analysis_six",
+                "track_waveforms",
+                "cue_versions",
+                "cue_versions_six",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE track_id=?1"),
                     [expected.id.0],

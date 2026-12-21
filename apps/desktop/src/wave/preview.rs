@@ -63,6 +63,7 @@ impl Preview {
 }
 #[derive(Clone)]
 struct Key {
+    six: bool,
     track: TrackId,
     hash: String,
     analyzed: bool,
@@ -71,7 +72,8 @@ struct Key {
 }
 impl Key {
     fn covers(&self, other: &Self) -> bool {
-        self.track == other.track
+        self.six == other.six
+            && self.track == other.track
             && self.hash == other.hash
             && self.analyzed == other.analyzed
             && self.revision == other.revision
@@ -100,6 +102,7 @@ impl PreviewStore {
     ) -> Option<Arc<Preview>> {
         let mut state = self.0.lock().unwrap();
         let key = Key {
+            six: core.six_stems(),
             track: track.id,
             hash: track.content_hash.clone(),
             analyzed: track.analyzed,
@@ -110,7 +113,8 @@ impl PreviewStore {
         // last preview on screen instead of blanking the row.
         let stale = match state.entries.get(&track.id) {
             Some((old, p)) if old.covers(&key) => return Some(p.clone()),
-            Some((_, p)) => Some(p.clone()),
+            Some((old, p)) if old.six == key.six => Some(p.clone()),
+            Some(_) => None,
             None => None,
         };
         if state
@@ -141,7 +145,7 @@ impl PreviewStore {
                         let sample_rate =
                             core.library.cue_sample_rate(key.track).ok()?.unwrap_or(0);
                         let cues = if sample_rate > 0 {
-                            core.library.cues(key.track).ok()?
+                            core.library.cues_for(key.track, key.six).ok()?
                         } else {
                             vec![]
                         };

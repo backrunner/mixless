@@ -1,58 +1,121 @@
+mod maintenance;
 #[cfg(stems_ort)]
-use crate::Inference;
+use std::time::Duration;
+
+use crate::StemModel;
 use crate::{cache, check, Error, Progress, Result};
-use mixless_protocol::StemAnalysis;
 #[cfg(stems_ort)]
-use mixless_protocol::{StemKind, StemNote};
+use crate::{pipeline::Pipeline, Inference};
+use mixless_protocol::StemAnalysis;
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
 };
 
-/// Clearing waits behind an in-flight analysis, but not for a whole queue.
-const LOCK_WAIT: Duration = Duration::from_secs(15);
-
-fn busy(error: Error) -> Error {
-    match error {
-        Error::Cancelled => {
-            Error::Model("Stem analysis is running; retry after it finishes".into())
-        }
-        error => error,
-    }
-}
-
 /// A bounded pool of independent model sessions; waiting jobs do not decode PCM.
+#[derive(Clone)]
 pub struct Processor {
+    model: StemModel,
+    exact: bool,
+    root: PathBuf,
     models: PathBuf,
+    model_root: PathBuf,
     bundled_models: Option<PathBuf>,
     pub(crate) cache: PathBuf,
     #[cfg_attr(not(stems_ort), allow(dead_code))]
-    download: bool,
-    states: Vec<Mutex<State>>,
-    storage: Mutex<crate::StorageFormat>,
+    pub(crate) download: bool,
+    pools: Arc<[Vec<Mutex<State>>; 3]>,
+    storage: Arc<Mutex<crate::StorageFormat>>,
+    six_stem_fast: Arc<AtomicBool>,
 }
 #[derive(Default)]
 struct State {
     #[cfg(stems_ort)]
-    inference: Option<Inference>,
+    inference: Option<Pipeline>,
     failed: Option<(Instant, String)>,
 }
 
 impl Processor {
     pub fn new(models: PathBuf, cache: PathBuf, download: bool) -> Self {
+        let pool = |n: usize| (0..n).map(|_| Mutex::new(State::default())).collect();
         Self {
+            model: StemModel::Four,
+            exact: false,
+            root: cache.clone(),
+            model_root: models.clone(),
             models,
             bundled_models: None,
             cache,
             download,
-            storage: Mutex::new(crate::StorageFormat::default()),
-            states: (0..mixless_protocol::BackgroundWorkers::detected().stems)
-                .map(|_| Mutex::new(State::default()))
-                .collect(),
+            storage: Arc::new(Mutex::new(crate::StorageFormat::default())),
+            six_stem_fast: Arc::new(AtomicBool::new(false)),
+            pools: Arc::new([
+                pool(mixless_protocol::BackgroundWorkers::detected().stems),
+                pool(1),
+                pool(1),
+            ]),
         }
     }
+
+    /// Capture the choice in a handle. Switching preferences never redirects
+    /// an in-flight writer or mutates a session used by another job.
+    pub fn select(&self, model: StemModel) -> Self {
+        let cache = if model.six() {
+            self.root.join("six")
+        } else {
+            self.root.clone()
+        };
+        let models = if model.six() {
+            self.model_root.join("six")
+        } else {
+            self.model_root.clone()
+        };
+        Self {
+            model,
+            models,
+            cache,
+            exact: false,
+            ..self.clone()
+        }
+    }
+    pub fn model(&self) -> StemModel {
+        self.model
+    }
+
+    /// Bind a reader to the recording the planner measured. A change in the
+    /// preferred model only affects future inference, even if both are cached.
+    pub fn for_evidence(&self, evidence: Option<&StemAnalysis>) -> Option<Self> {
+        if !self.model.six() {
+            return (!evidence.is_some_and(StemAnalysis::six_lanes)).then(|| self.clone());
+        }
+        let id = cache::Identity::detect(evidence?)?;
+        if !id.0.six() {
+            return None;
+        }
+        Some(Self {
+            exact: true,
+            ..self.select(id.0)
+        })
+    }
+    #[cfg(stems_ort)]
+    pub(crate) fn bundle(&self) -> Option<&Path> {
+        self.bundled_models.as_deref()
+    }
+    pub(crate) fn identity(&self) -> cache::Identity {
+        cache::Identity::current(self.model)
+    }
+    fn states(&self) -> &[Mutex<State>] {
+        &self.pools[match self.model {
+            StemModel::Four => 0,
+            StemModel::DeFormerM => 1,
+            StemModel::DeFormerS => 2,
+        }]
+    }
+
     /// Applies to newly generated cache entries; existing audio stays immutable.
     pub fn set_storage_format(&self, format: crate::StorageFormat) {
         *self.storage.lock().expect("stem storage format") = format;
@@ -60,8 +123,21 @@ impl Processor {
     pub fn storage_format(&self) -> crate::StorageFormat {
         *self.storage.lock().expect("stem storage format")
     }
+
+    /// Opt-in INT8 acceleration for new six-stem separations on supported Metal 4 GPUs.
+    pub fn set_six_stem_fast(&self, fast: bool) {
+        let prev = self.six_stem_fast.swap(fast, Ordering::AcqRel);
+        if prev != fast {
+            self.select(StemModel::DeFormerM).release_models();
+            self.select(StemModel::DeFormerS).release_models();
+        }
+    }
+
+    pub fn six_stem_fast(&self) -> bool {
+        self.six_stem_fast.load(Ordering::Acquire)
+    }
     pub fn parallelism(&self) -> usize {
-        self.states.len()
+        self.states().len()
     }
 
     /// Prefer immutable app resources; cache cleanup only touches downloads.
@@ -71,13 +147,23 @@ impl Processor {
     }
 
     pub fn has_bundled_models(&self) -> bool {
-        self.bundled_models.is_some()
+        !self.model.six() && self.bundled_models.is_some()
     }
 
     /// Cheap non-hashing check for UI readiness (bundled or already downloaded).
     pub fn models_ready(&self) -> bool {
         #[cfg(stems_ort)]
         {
+            if self.model.six() {
+                let model = self.model.artifact();
+                return std::fs::metadata(self.models.join(model.name))
+                    .is_ok_and(|m| m.is_file() && m.len() == model.max_size)
+                    && self
+                        .bundle()
+                        .unwrap_or(&self.models)
+                        .join(mixless_protocol::STEM_NOTES.name)
+                        .is_file();
+            }
             crate::models::all_present(&self.models, self.bundled_models.as_deref())
         }
         #[cfg(not(stems_ort))]
@@ -96,13 +182,25 @@ impl Processor {
     ) -> Result<()> {
         #[cfg(stems_ort)]
         {
-            crate::models::ensure(
-                &self.models,
-                self.bundled_models.as_deref(),
-                self.download,
-                progress,
-                active,
-            )?;
+            if self.model.six() {
+                crate::resources::check_model(self.model, 240.)?;
+                crate::models::ensure_deformer(
+                    self.model,
+                    &self.models,
+                    self.bundle(),
+                    self.download,
+                    progress,
+                    active,
+                )?;
+            } else {
+                crate::models::ensure(
+                    &self.models,
+                    self.bundled_models.as_deref(),
+                    self.download,
+                    progress,
+                    active,
+                )?;
+            }
             self.retry();
             Ok(())
         }
@@ -116,19 +214,36 @@ impl Processor {
     }
 
     pub fn cache_path(&self, content_hash: &str) -> PathBuf {
-        self.cache.join(cache::key(content_hash))
+        self.cache.join(self.identity().key(content_hash))
     }
     pub fn cached(&self, content_hash: &str, duration: f32) -> Result<Option<StemAnalysis>> {
-        let current = cache::read(&self.cache_path(content_hash), duration)?;
-        if current.is_none() && !crate::inference_supported() {
-            cache::read_legacy(
-                &self.cache.join(cache::key_version(content_hash, 1)),
-                duration,
-            )
-        } else {
-            Ok(current)
-        }
+        Ok(self.cached_entry(content_hash, duration)?.map(|(_, a)| a))
     }
+
+    pub(crate) fn readers(&self) -> impl Iterator<Item = cache::Identity> + '_ {
+        cache::Identity::family(self.model)
+            .into_iter()
+            .filter(|v| !self.exact || v.0 == self.model)
+    }
+    pub(crate) fn cached_entry(
+        &self,
+        hash: &str,
+        duration: f32,
+    ) -> Result<Option<(PathBuf, StemAnalysis)>> {
+        for v in self.readers() {
+            if v.1 == 1 && crate::inference_supported() {
+                continue;
+            }
+            let path = self.cache.join(v.key(hash));
+            if let Some(a) = v.read(&path, duration)? {
+                return Ok(Some((path, a)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Analysis explicitly requests the current separator. Cached playback
+    /// and package import can still use a compatible older generation.
     pub fn analyze(
         &self,
         content_hash: &str,
@@ -139,10 +254,19 @@ impl Processor {
     ) -> Result<StemAnalysis> {
         crate::priority::background();
         check(active)?;
-        if let Some(a) = self.cached(content_hash, duration)? {
+        if let Some(a) = self
+            .identity()
+            .read(&self.cache_path(content_hash), duration)?
+        {
             return Ok(a);
         }
-        self.run(content_hash, duration, load, progress, active)
+        let result = self.run(content_hash, duration, load, progress, active);
+        // A layout switch can request release while the model slot is busy.
+        // Retry after run has dropped the slot, including cancelled inference.
+        if !active() || matches!(result, Err(Error::Capacity(_))) {
+            self.release_models();
+        }
+        result
     }
 
     #[cfg(stems_ort)]
@@ -161,10 +285,13 @@ impl Processor {
         let _content = crate::lock::acquire(
             &self
                 .cache
-                .join(format!(".{}.lock", cache::key(content_hash))),
+                .join(format!(".{}.lock", self.identity().key(content_hash))),
             active,
         )?;
-        if let Some(a) = self.cached(content_hash, duration)? {
+        if let Some(a) = self
+            .identity()
+            .read(&self.cache_path(content_hash), duration)?
+        {
             return Ok(a);
         }
         if !duration.is_finite() || duration > 20. * 60. || duration <= 0. {
@@ -174,12 +301,30 @@ impl Processor {
         }
         // A loaded session can keep serving its recording even if model files
         // were removed. Busy slots are resolved by the normal cancellable wait.
-        let has_session = self.states.iter().any(|slot| match slot.try_lock() {
+        let mut has_session = self.states().iter().any(|slot| match slot.try_lock() {
             Ok(state) => state.inference.is_some(),
             Err(std::sync::TryLockError::WouldBlock) => true,
             Err(_) => false,
         });
-        if !has_session {
+        if self.model.six() {
+            if has_session && crate::resources::check_model(self.model, duration).is_err() {
+                // An idle MLX pool may itself be occupying the missing
+                // headroom. Return it to macOS before choosing a smaller model.
+                self.release_models();
+                has_session = false;
+            }
+            crate::resources::check_model(self.model, duration)?;
+        }
+        if !has_session && self.model.six() {
+            crate::models::ensure_deformer(
+                self.model,
+                &self.models,
+                self.bundle(),
+                self.download,
+                progress,
+                active,
+            )?;
+        } else if !has_session {
             crate::models::check_presence(
                 &self.models,
                 self.bundled_models.as_deref(),
@@ -193,7 +338,7 @@ impl Processor {
             }
         }
         let mut waiting = false;
-        let _memory = crate::resources::acquire(duration, active, || {
+        let _memory = crate::resources::acquire(self.model, duration, active, || {
             if !waiting {
                 progress(Progress::WaitingForResources);
                 waiting = true;
@@ -203,7 +348,7 @@ impl Processor {
         let mut state = loop {
             check(active)?;
             let mut available = None;
-            for slot in &self.states {
+            for slot in self.states() {
                 match slot.try_lock() {
                     Ok(state) => {
                         available = Some(state);
@@ -228,25 +373,29 @@ impl Processor {
         let threads = state
             .inference
             .as_ref()
-            .map_or_else(Inference::configured_threads, |i| i.threads);
+            .map_or_else(Inference::configured_threads, Pipeline::threads);
         let _cpu = mixless_protocol::BackgroundWorkers::acquire_cpu(threads, active)
             .ok_or(Error::Cancelled)?;
-        cache::reserve(&self.cache, (duration as f64 * 44100. * 32.).ceil() as u64)?;
+        cache::reserve(
+            &self.cache,
+            (duration as f64 * 44100. * if self.model.six() { 40. } else { 32. }).ceil() as u64,
+        )?;
+        if self.model.six()
+            && state
+                .inference
+                .as_ref()
+                .is_some_and(|p| p.six_fast() != self.six_stem_fast())
+        {
+            state.inference = None;
+        }
         if state.inference.is_none() {
-            match Inference::load_with_cache(
-                &self.models,
-                self.bundled_models.as_deref(),
-                self.download,
-                Some(&self.cache.join(".coreml")),
-                progress,
-                active,
-            ) {
+            match Pipeline::load(self, progress, active) {
                 Ok(i) => {
                     state.inference = Some(i);
                     state.failed = None;
                 }
                 Err(e) => {
-                    if !matches!(e, Error::Cancelled) {
+                    if !matches!(e, Error::Cancelled | Error::Capacity(_)) {
                         state.failed = Some((Instant::now(), e.to_string()));
                     }
                     return Err(e);
@@ -262,10 +411,16 @@ impl Processor {
             ));
         }
         let format = self.storage_format();
-        let stems = inference.separate(&audio.samples, audio.sample_rate, progress, active)?;
+        let stems = inference.separate(
+            self.model,
+            &audio.samples,
+            audio.sample_rate,
+            progress,
+            active,
+        )?;
         drop(audio);
         let path = self.cache_path(content_hash);
-        // Overlap 4-stem parallel audio staging (into a private `.partial` tempdir)
+        // Overlap parallel audio staging (into a private `.partial` tempdir)
         // with Basic Pitch GPU transcription and spectral evidence extraction.
         // Nothing is published until `analysis.valid(duration)` passes.
         let cancelled = std::sync::atomic::AtomicBool::new(false);
@@ -281,25 +436,7 @@ impl Processor {
         let (analysis_res, staged_res) = std::thread::scope(|scope| {
             let stage = scope.spawn(|| cache::stage_audio(&path, &stems, format, &bg_active));
             let res = (|| -> Result<StemAnalysis> {
-                let mut notes = Vec::new();
-                for (index, name, stem) in [
-                    (0, "vocals", StemKind::Vocals),
-                    (2, "instruments", StemKind::Instruments),
-                ] {
-                    notes.extend(
-                        inference
-                            .transcribe(&stems.audio[index], name, progress, &fg_active)?
-                            .into_iter()
-                            .map(|n| StemNote {
-                                stem,
-                                start_sec: n.start_sec,
-                                end_sec: n.end_sec,
-                                midi: n.midi,
-                                confidence: n.confidence,
-                            }),
-                    );
-                }
-                let analysis = crate::evidence::extract(&stems, notes);
+                let analysis = inference.evidence(&stems, progress, &fg_active)?;
                 if !analysis.valid(duration) {
                     return Err(Error::Model("Incomplete or invalid stem analysis".into()));
                 }
@@ -332,112 +469,11 @@ impl Processor {
         ))
     }
 
-    /// Byte total of cached stems — every entry, or only the given content
-    /// hashes. Hashes may repeat across playlists, so they are deduplicated.
-    pub fn cache_usage(&self, content_hashes: Option<&[String]>) -> u64 {
-        match content_hashes {
-            Some(hashes) => hashes
-                .iter()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .map(|hash| cache::dir_bytes(&self.cache_path(hash)))
-                .sum(),
-            None => cache::dir_bytes(&self.cache),
-        }
-    }
-
-    /// Delete cached stems — every entry, or only the given content hashes.
-    /// A running analysis keeps ownership of the process lock; this waits
-    /// briefly rather than interrupting it.
-    pub fn clear_cache(&self, content_hashes: Option<&[String]>) -> Result<u64> {
-        std::fs::create_dir_all(&self.cache)?;
-        let deadline = Instant::now() + LOCK_WAIT;
-        let _process = crate::lock::acquire(&self.cache.join(".analysis.lock"), &|| {
-            Instant::now() < deadline
-        })
-        .map_err(busy)?;
-        match content_hashes {
-            Some(hashes) => {
-                let mut freed = 0;
-                for hash in hashes.iter().collect::<HashSet<_>>() {
-                    let path = self.cache_path(hash);
-                    freed += cache::dir_bytes(&path);
-                    if path.exists() {
-                        std::fs::remove_dir_all(path)?;
-                    }
-                }
-                Ok(freed)
-            }
-            None => cache::clear_all(&self.cache),
-        }
-    }
-
-    /// Delete downloaded inference models; they download again on next use.
-    /// An already-loaded session is unaffected until it is released.
-    pub fn clear_models(&self) -> Result<u64> {
-        std::fs::create_dir_all(&self.models)?;
-        let deadline = Instant::now() + LOCK_WAIT;
-        let _lock = crate::lock::acquire(&self.models.join(".models.lock"), &|| {
-            Instant::now() < deadline
-        })
-        .map_err(busy)?;
-        let mut freed = 0;
-        for entry in std::fs::read_dir(&self.models)?.flatten() {
-            let path = entry.path();
-            if entry.file_name().to_str() == Some(".models.lock") || !path.is_file() {
-                continue;
-            }
-            freed += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            std::fs::remove_file(&path)?;
-        }
-        self.release_models();
-        Ok(freed)
-    }
-
-    /// Explicit maintenance only. Retain referenced current-model entries; remove
-    /// orphaned/retired entries and abandoned staging while publishers are idle.
-    pub fn prune_cache(&self, hashes: &[String]) -> Result<u64> {
-        std::fs::create_dir_all(&self.cache)?;
-        let until = Instant::now() + LOCK_WAIT;
-        let _process = crate::lock::acquire(&self.cache.join(".analysis.lock"), &|| {
-            Instant::now() < until
-        })
-        .map_err(busy)?;
-        let keep: HashSet<_> = hashes.iter().map(|h| cache::key(h)).collect();
-        let mut freed = 0;
-        for entry in std::fs::read_dir(&self.cache)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let published = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-            let staged = name.starts_with(".stems-")
-                || name.starts_with(".import-")
-                || name.ends_with(".partial");
-            if entry.file_type()?.is_dir() && ((published && !keep.contains(name)) || staged) {
-                freed += cache::dir_bytes(&entry.path());
-                std::fs::remove_dir_all(entry.path())?;
-            }
-        }
-        Ok(freed)
-    }
-
-    pub fn invalidate(&self, content_hash: &str) -> Result<()> {
-        std::fs::create_dir_all(&self.cache)?;
-        let _process = crate::lock::acquire(&self.cache.join(".analysis.lock"), &|| true)?;
-        let path = self.cache_path(content_hash);
-        if path.exists() {
-            std::fs::remove_dir_all(path)?;
-        }
-        self.retry();
-        Ok(())
-    }
     pub fn model_dir(&self) -> &Path {
         &self.models
     }
     pub fn retry(&self) {
-        for slot in &self.states {
+        for slot in self.states() {
             if let Ok(mut state) = slot.try_lock() {
                 state.failed = None;
             }
@@ -445,7 +481,7 @@ impl Processor {
     }
     pub fn release_models(&self) {
         #[cfg(stems_ort)]
-        for slot in &self.states {
+        for slot in self.states() {
             if let Ok(mut state) = slot.try_lock() {
                 state.inference = None;
             }
@@ -454,193 +490,4 @@ impl Processor {
 }
 
 #[cfg(all(test, stems_ort))]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "Requires MIXLESS_TEST_BUNDLED_MODELS with real pinned weights; runs native inference offline"]
-    fn bundled_models_analyze_new_audio_offline_after_download_cache_cleanup() {
-        let bundled = PathBuf::from(
-            std::env::var_os("MIXLESS_TEST_BUNDLED_MODELS").expect("model directory"),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let downloads = dir.path().join("models");
-        let processor = Processor::new(downloads.clone(), dir.path().join("stems"), false)
-            .with_bundled_models(Some(bundled.clone()));
-        let frames = 44100 * 8;
-        let samples = (0..frames)
-            .flat_map(|i| {
-                let value = (i as f32 * 440. * std::f32::consts::TAU / 44100.).sin() * 0.1;
-                [value, value]
-            })
-            .collect();
-        let audio = Arc::new(mixless_engine::AudioBuffer {
-            samples,
-            frames: frames as u64,
-            sample_rate: 44100,
-            loudness: Default::default(),
-        });
-        let mut progress = Vec::new();
-        let result = processor
-            .analyze(
-                "bundled-offline-smoke",
-                8.,
-                || Ok(audio),
-                &mut |p| progress.push(p),
-                &|| true,
-            )
-            .unwrap();
-        assert!(crate::is_current(&result));
-        assert!(progress.contains(&Progress::Saving));
-        assert!(!progress
-            .iter()
-            .any(|p| matches!(p, Progress::Downloading { .. })));
-        assert!(
-            !downloads.exists(),
-            "bundled inference must not populate downloaded models"
-        );
-        assert_eq!(processor.clear_models().unwrap(), 0);
-        assert!(bundled
-            .join(mixless_protocol::STEM_SEPARATORS[0].name)
-            .is_file());
-        crate::verify_bundled_models(&bundled).unwrap();
-    }
-
-    #[test]
-    #[ignore = "Requires MIXLESS_TEST_BUNDLED_MODELS with real pinned weights; verifies standard HTTP download, inference and offline reuse"]
-    fn standard_models_download_over_http_and_analyze_new_audio() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let source = PathBuf::from(
-            std::env::var_os("MIXLESS_TEST_BUNDLED_MODELS").expect("model directory"),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let serve_dir = source.clone();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        listener.set_nonblocking(true).unwrap();
-        let server = std::thread::spawn(move || {
-            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut sock, _)) => {
-                        sock.set_nonblocking(false).unwrap();
-                        sock.set_read_timeout(Some(Duration::from_secs(10)))
-                            .unwrap();
-                        let mut req = Vec::new();
-                        let mut buf = [0u8; 2048];
-                        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                            let Ok(n) = sock.read(&mut buf) else { break };
-                            if n == 0 {
-                                break;
-                            }
-                            req.extend_from_slice(&buf[..n]);
-                        }
-                        let line = String::from_utf8_lossy(&req)
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .to_owned();
-                        let target = line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .trim_start_matches('/');
-                        let file_path = serve_dir.join(target);
-                        if let Ok(mut file) = std::fs::File::open(&file_path) {
-                            let len = file.metadata().unwrap().len();
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
-                            );
-                            if sock.write_all(header.as_bytes()).is_ok() {
-                                let _ = std::io::copy(&mut file, &mut sock);
-                            }
-                        } else {
-                            let _ = sock.write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let downloads = dir.path().join("models");
-        let cache = dir.path().join("stems");
-        let prev_base = std::env::var_os("MIXLESS_MODEL_BASE_URL");
-        // SAFETY: This ignored test runs with --test-threads=1 against isolated paths.
-        unsafe {
-            std::env::set_var("MIXLESS_MODEL_BASE_URL", format!("http://{addr}"));
-        }
-        let result = (|| -> Result<()> {
-            let processor = Processor::new(downloads.clone(), cache.clone(), true);
-            assert!(!processor.has_bundled_models());
-            assert!(!processor.models_ready());
-
-            let frames = 44100 * 8;
-            let samples: Vec<f32> = (0..frames)
-                .flat_map(|i| {
-                    let value = (i as f32 * 440. * std::f32::consts::TAU / 44100.).sin() * 0.1;
-                    [value, value]
-                })
-                .collect();
-            let audio = Arc::new(mixless_engine::AudioBuffer {
-                samples,
-                frames: frames as u64,
-                sample_rate: 44100,
-                loudness: Default::default(),
-            });
-            let mut progress = Vec::new();
-            let analysis = processor.analyze(
-                "standard-download-smoke",
-                8.,
-                || Ok(audio.clone()),
-                &mut |p| progress.push(p),
-                &|| true,
-            )?;
-            assert!(crate::is_current(&analysis));
-            assert!(progress
-                .iter()
-                .any(|p| matches!(p, Progress::Downloading { .. })));
-            assert!(processor.models_ready());
-
-            // Verify downloaded models execute through the standard verification helper
-            // and remain usable offline after the server stops.
-            stop.store(true, std::sync::atomic::Ordering::Release);
-            let offline =
-                Processor::new(downloads.clone(), dir.path().join("stems-offline"), false);
-            assert!(offline.models_ready());
-            let mut offline_progress = Vec::new();
-            let analysis2 = offline.analyze(
-                "standard-offline-reuse",
-                8.,
-                || Ok(audio),
-                &mut |p| offline_progress.push(p),
-                &|| true,
-            )?;
-            assert!(crate::is_current(&analysis2));
-            assert!(!offline_progress
-                .iter()
-                .any(|p| matches!(p, Progress::Downloading { .. })));
-
-            assert!(offline.clear_models()? > 269_000_000);
-            assert!(!offline.models_ready());
-            Ok(())
-        })();
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        server.join().unwrap();
-        unsafe {
-            match prev_base {
-                Some(val) => std::env::set_var("MIXLESS_MODEL_BASE_URL", val),
-                None => std::env::remove_var("MIXLESS_MODEL_BASE_URL"),
-            }
-        }
-        result.unwrap();
-    }
-}
+mod tests;

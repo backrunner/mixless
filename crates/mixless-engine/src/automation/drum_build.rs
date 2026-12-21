@@ -7,7 +7,7 @@ use mixless_protocol::DrumBuild;
 pub(super) struct Build {
     start: usize,
     pcm: Arc<[[f32; 2]]>,
-    source: Arc<crate::StemBuffer>,
+    source: std::sync::Weak<crate::StemBuffer>,
 }
 
 impl Build {
@@ -23,7 +23,7 @@ impl Build {
         let n = plan.overlap_end_bar();
         let begin = n - spec.lead_bars();
         if !plan.requires_stems
-            || plan.stem_mix.is_none()
+            || plan.stem_lines(false).is_none()
             || begin < plan.incoming_start_bar
             || !spec.hit_sec.is_finite()
             || spec.hit_sec < plan.t_in_b
@@ -57,14 +57,14 @@ impl Build {
         Ok(Some(Self {
             start,
             pcm: pcm.into(),
-            source,
+            source: Arc::downgrade(&source),
         }))
     }
 
     pub(super) fn matches(&self, slot: &DeckSlot) -> bool {
         slot.stems.lock().ok().is_some_and(|v| {
             v.as_ref()
-                .is_some_and(|s| Arc::ptr_eq(&s.audio, &self.source))
+                .is_some_and(|s| Arc::as_ptr(&s.audio) == self.source.as_ptr())
         })
     }
 }
@@ -218,5 +218,57 @@ mod tests {
         assert!(hit.iter().any(|x| x[0].abs() > 0.1));
         assert!(hit.iter().all(|x| x[1] == 0. && x[0].abs() <= 0.801));
         assert!(attack(&src, 0.95, 48000).is_none());
+    }
+
+    #[test]
+    fn repeat_keeps_the_hit_but_can_release_its_source() {
+        use mixless_protocol::SixStemMix;
+        let (engine, mut plan) = super::super::tests::setup(DeckId::A);
+        let id = TrackId(2);
+        let src = engine.stem_source(DeckId::B, id).unwrap();
+        let blank = || vec![0.; src.samples.len()];
+        let stems = Arc::new(
+            crate::StemBuffer::six(
+                48000,
+                blank(),
+                src.samples.clone(),
+                blank(),
+                blank(),
+                blank(),
+            )
+            .unwrap(),
+        );
+        let weak = Arc::downgrade(&stems);
+        assert!(engine.attach_stems(DeckId::B, id, &src, stems).unwrap());
+        plan.summary.as_mut().unwrap().length_bars = 2;
+        plan.clock = Polyline {
+            nodes: vec![(0., 0.), (2., 4.)],
+        };
+        plan.incoming_source = plan.clock.clone();
+        plan.t_in_b = 0.;
+        plan.transition_mode = Some(mixless_protocol::TransitionMode::BeatBlend);
+        plan.incoming_start_bar = 0.;
+        plan.lanes = Default::default();
+        plan.bar_map = mixless_protocol::BarMap::OneToOne;
+        plan.insert_a = None;
+        plan.send_fx = None;
+        plan.requires_stems = true;
+        plan.stem_mix = None;
+        plan.six_stem_mix = Some(Box::new(SixStemMix {
+            outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
+            incoming: std::array::from_fn(|_| Polyline::constant(1.)),
+        }));
+        plan.drum_build = Some(DrumBuild {
+            hit_sec: 0.2,
+            pickup: false,
+        });
+        let b = &engine.shared.decks[1];
+        let build = Build::prepare(&plan, b, 48000).unwrap().unwrap();
+        assert!(build.matches(b));
+        engine.clear_stems(DeckId::B);
+        engine.reclaim_retired_stems();
+        assert!(!build.matches(b));
+        assert!(build.pcm.iter().any(|x| x[0].abs() > 0.05));
+        assert_eq!(weak.strong_count(), 0);
     }
 }

@@ -160,6 +160,11 @@ pub fn best_cycle_while_scheduled(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cache = if cfg!(feature = "trace") { None } else { cache };
     active()?;
+    // Retain the queue and leave the pair cache untouched during a switch.
+    if tracks.iter().any(|track| !options.accepts(track)) {
+        progress(1, 1);
+        return Some((0..tracks.len()).collect());
+    }
     let session = crate::memo::Session::new(tracks);
     let _scope = session.enter();
     let n = tracks.len();

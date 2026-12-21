@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 mod deep;
+mod layout;
 mod playback;
 mod reanalysis;
 mod sources;
@@ -44,6 +45,7 @@ pub enum StemStatus {
 
 #[derive(Clone)]
 pub struct PreparedTrack {
+    pub(crate) six: bool,
     pub track: Track,
     pub analysis: Arc<TrackAnalysis>,
     pub wave: Arc<mixless_protocol::Waveform>,
@@ -86,6 +88,7 @@ pub(crate) fn hash_analysis(analysis: &TrackAnalysis) -> Result<[u8; 32], String
 
 #[derive(Default)]
 pub struct AnalysisJobs {
+    layout: layout::Layout,
     states: Mutex<HashMap<TrackId, Status>>,
     stem_states: Mutex<HashMap<TrackId, StemStatus>>,
     locks: Mutex<HashMap<TrackId, Arc<Mutex<()>>>>,
@@ -98,6 +101,9 @@ pub struct AnalysisJobs {
     prepared: Mutex<VecDeque<PreparedTrack>>,
     decoded: Mutex<VecDeque<(TrackId, String, Arc<mixless_engine::AudioBuffer>)>>,
     pub revision: AtomicU64,
+    /// Six-stem orders may be computed while long jobs report progress.
+    /// A percentage update alone never changes their musical evidence.
+    pub readiness: AtomicU64,
     pub content_revision: AtomicU64,
     pub loaded: Mutex<[Option<PreparedTrack>; 2]>,
     playback_revision: Mutex<[Option<(std::sync::Weak<mixless_engine::AudioBuffer>, String)>; 2]>,
@@ -169,6 +175,14 @@ impl AnalysisJobs {
         self.states.lock().expect("analysis states").clone()
     }
 
+    pub(crate) fn stem_status(&self, id: TrackId) -> Option<StemStatus> {
+        self.stem_states
+            .lock()
+            .expect("stem states")
+            .get(&id)
+            .cloned()
+    }
+
     pub fn stem_statuses(&self) -> HashMap<TrackId, StemStatus> {
         self.stem_states.lock().expect("stem states").clone()
     }
@@ -176,6 +190,9 @@ impl AnalysisJobs {
     fn set_stems(&self, id: TrackId, status: StemStatus) {
         let mut states = self.stem_states.lock().expect("stem states");
         if states.get(&id) != Some(&status) {
+            if !matches!(status, StemStatus::Running(_)) {
+                self.readiness.fetch_add(1, Ordering::Release);
+            }
             states.insert(id, status);
             self.revision.fetch_add(1, Ordering::Release);
         }
@@ -183,7 +200,9 @@ impl AnalysisJobs {
 
     pub fn status(&self, track: &Track) -> Status {
         match self.states.lock().expect("analysis states").get(&track.id) {
-            Some(Status::Ready(hash)) if !track.analyzed || *hash != track.content_hash => {
+            Some(Status::Ready(hash))
+                if (!track.analyzed && !self.layout.six()) || *hash != track.content_hash =>
+            {
                 Status::Checking
             }
             Some(status) => status.clone(),
@@ -195,6 +214,7 @@ impl AnalysisJobs {
         let mut states = self.states.lock().expect("analysis states");
         if states.get(&id) != Some(&status) {
             states.insert(id, status);
+            self.readiness.fetch_add(1, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -204,6 +224,7 @@ impl AnalysisJobs {
         // Source resolution already published a typed, actionable failure.
         if !matches!(states.get(&id), Some(Status::MissingFile(_))) {
             states.insert(id, Status::Failed(error));
+            self.readiness.fetch_add(1, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -262,7 +283,7 @@ pub fn schedule(core: &std::sync::Arc<AppCore>, tracks: &[Track]) {
     let mut pending = Vec::new();
     for track in tracks {
         let stale = matches!(states.get(&track.id), Some(Status::Ready(hash))
-            if !track.analyzed || hash != &track.content_hash);
+            if (!track.analyzed&&!core.six_stems()) || hash != &track.content_hash);
         if !states.contains_key(&track.id) || stale {
             states.insert(track.id, Status::Queued);
             pending.push(track.id);
@@ -301,11 +322,9 @@ pub fn schedule(core: &std::sync::Arc<AppCore>, tracks: &[Track]) {
     }
 }
 
-/// Coalesce duplicate requests per track, while independent tracks run in parallel.
-/// Whether any track in the set still needs analysis or stem separation, so
-/// AUTO can hold its start and say what it is waiting for.
+/// Only AutoMix waits. Manual deck loads can always play the original.
 pub fn needs_work(core: &AppCore, tracks: &[TrackId]) -> bool {
-    work_progress(core, tracks).0 < tracks.len()
+    core.pending_stem_model().is_some() || work_progress(core, tracks).0 < tracks.len()
 }
 
 /// A terminal decode/analysis failure cannot be resolved by waiting longer.
@@ -317,9 +336,16 @@ pub fn preparation_error(core: &AppCore, tracks: &[TrackId]) -> Option<String> {
     })
 }
 
-/// Tracks ready for AutoMix, including any scheduled stem separation.
+/// Tracks ready for AutoMix in the active layout.
 pub fn work_progress(core: &AppCore, tracks: &[TrackId]) -> (usize, usize) {
     let statuses = core.analysis.statuses();
+    if core.six_stems() && !core.settings.get().deep_analysis {
+        let ready = tracks
+            .iter()
+            .filter(|id| matches!(statuses.get(id), Some(Status::Ready(_))))
+            .count();
+        return (ready, tracks.len());
+    }
     let stems = core.analysis.stem_statuses();
     let ready = tracks
         .iter()
@@ -337,6 +363,7 @@ pub fn work_progress(core: &AppCore, tracks: &[TrackId]) -> (usize, usize) {
     (ready, tracks.len())
 }
 
+/// Coalesce duplicate requests per track, while independent tracks run in parallel.
 pub fn prepare(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     let lock = core
         .analysis
@@ -357,7 +384,14 @@ pub fn prepare(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     ) {
         core.analysis.set(id, Status::Checking);
     }
-    let result = prepare_inner(core, id);
+    let (result, _publish) = loop {
+        let six = core.six_stems();
+        let result = prepare_inner(core, id, six);
+        let publish = core.analysis.layout.publish.lock().expect("stem layout");
+        if core.six_stems() == six {
+            break (result, publish);
+        }
+    };
     match &result {
         Ok(prepared) => {
             if core.analysis.status(&prepared.track)
@@ -418,7 +452,7 @@ fn remember_audio(core: &AppCore, track: &Track, buf: Arc<mixless_engine::AudioB
     }
 }
 
-fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
+fn prepare_inner(core: &AppCore, id: TrackId, six: bool) -> Result<PreparedTrack, String> {
     let track = playback::current_track(core, id)?;
     let path = Path::new(&track.path);
     let hash = track.content_hash.clone();
@@ -428,27 +462,65 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
         .lock()
         .expect("prepared cache")
         .iter()
-        .find(|p| p.track.id == id && p.track.content_hash == hash && track.analyzed)
+        .find(|p| {
+            p.six == six
+                && p.track.id == id
+                && p.track.content_hash == hash
+                && (track.analyzed || six)
+        })
     {
         let mut prepared = prepared.clone();
         prepared.track = track;
+        if six {
+            prepared.track.project_analysis(&prepared.analysis);
+        }
         return Ok(prepared);
     }
     // Cache hits must not flicker a finished row: only a real decode/analysis
     // below may publish a busy status over Ready.
-    let cached = if track.analyzed && hash == track.content_hash {
+    let cached = if track.analyzed || six {
         core.library
-            .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
+            .load_analysis_for(id, mixless_analyze::ANALYSIS_VERSION, six)
             .ok()
             .flatten()
     } else {
         None
     };
+    // The six-stem cache can arrive first (portable packs or a previous
+    // basic analysis revision). Always rebuild from dry audio before
+    // applying replacement evidence. Never modify the four-stem payload.
+    let evidence = (|| {
+        if !six {
+            return None;
+        }
+        let processor = core.stem_processor()?;
+        let identity = core.library.known_stem_hash(&hash).ok()??;
+        let duration = cached
+            .as_ref()
+            .map_or(track.duration_ms as f32 / 1000., |a| a.duration_sec);
+        if let Some(previous) = cached.as_ref().and_then(|a| a.stems.as_ref())
+            && let Some(reader) = processor.for_evidence(Some(previous))
+            && reader.cached(&identity, duration).ok().flatten().is_some()
+        {
+            return None;
+        }
+        let found = processor.cached(&identity, duration).ok()??;
+        if !mixless_stems::six::compatible(&found)
+            || cached
+                .as_ref()
+                .and_then(|a| a.stems.as_ref())
+                .is_some_and(|old| old.separator_sha256 == found.separator_sha256)
+        {
+            return None;
+        }
+        Some(found)
+    })();
+    let cached = if evidence.is_some() { None } else { cached };
     let cached_wave = core.library.load_waveform(id).ok().flatten();
     let (analysis, wave) = if let (Some(analysis), Some(wave)) = (&cached, &cached_wave) {
         (analysis.clone(), Arc::new(wave.clone()))
     } else {
-        if cached.is_none() {
+        if cached.is_none() && !six {
             core.library
                 .begin_analysis(id, &hash)
                 .map_err(|e| e.to_string())?;
@@ -457,7 +529,10 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
         // Publish the spectral cache before musical analysis. A manual load
         // can now use it while this track's beat/phrase analysis is still running.
         let audio = playback::audio(core, &track)?;
-        let analysis = cached.unwrap_or_else(|| core.analyzer.analyze_buffer(id, &audio.buf).0);
+        let mut analysis = cached.unwrap_or_else(|| core.analyzer.analyze_buffer(id, &audio.buf).0);
+        if let Some(stems) = evidence {
+            mixless_analyze::Analyzer::apply_stems(&mut analysis, stems);
+        }
         let wave = audio.wave;
         if core
             .library
@@ -468,7 +543,7 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
             return Err("File changed during analysis; retry".into());
         }
         core.library
-            .finish_analysis(&analysis, &hash, mixless_analyze::ANALYSIS_VERSION)
+            .finish_analysis_for(&analysis, &hash, mixless_analyze::ANALYSIS_VERSION, six)
             .map_err(|e| e.to_string())?;
         core.library
             .save_waveform(id, &hash, &wave)
@@ -476,7 +551,7 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
         (analysis, wave)
     };
     let track = core.library.get_track(id).map_err(|e| e.to_string())?;
-    if track.content_hash != hash || !track.analyzed {
+    if track.content_hash != hash || (!track.analyzed && !six) {
         return Err("Track revision changed during analysis".into());
     }
     // Automatic cues are versioned independently of ANALYSIS_VERSION. Reanalyzing
@@ -484,14 +559,16 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
     // cleared cue slots once automatic cues have been generated for this track.
     if !core
         .library
-        .automatic_cues_current(id)
+        .automatic_cues_current_for(id, six)
         .map_err(|e| e.to_string())?
     {
         core.library
-            .replace_auto_cues(id, &mixless_analyze::automatic_cues(&analysis))
+            .replace_auto_cues_for(id, &mixless_analyze::automatic_cues(&analysis), six)
             .map_err(|e| e.to_string())?;
     }
-    core.library.write_track_metadata_if_possible(id);
+    if !six {
+        core.library.write_track_metadata_if_possible(id);
+    }
     let track = core.library.get_track(id).map_err(|e| e.to_string())?;
     if track.content_hash != hash {
         // Tag writeback verified the audio stream is unchanged; keep loaded deck
@@ -507,7 +584,12 @@ fn prepare_inner(core: &AppCore, id: TrackId) -> Result<PreparedTrack, String> {
             }
         }
     }
+    let mut track = track;
+    if six {
+        track.project_analysis(&analysis);
+    }
     let prepared = PreparedTrack {
+        six,
         track,
         analysis: Arc::new(analysis),
         wave,
@@ -525,6 +607,9 @@ fn replace_cached(core: &AppCore, prepared: &PreparedTrack) {
     const TRACK_LIMIT: usize = 32;
     const SECONDS_LIMIT: f32 = 2. * 60. * 60.;
     let mut cache = core.analysis.prepared.lock().expect("prepared cache");
+    if prepared.six != core.six_stems() {
+        return;
+    }
     cache.retain(|p| p.track.id != prepared.track.id);
     cache.push_back(prepared.clone());
     while cache.len() > 1
@@ -559,8 +644,11 @@ pub struct ReadyLoad {
     pub stems: Option<Arc<mixless_engine::StemBuffer>>,
 }
 impl ReadyLoad {
-    pub fn four_stems_ready(&self) -> bool {
-        self.stems.as_ref().is_some_and(|s| s.has_bass())
+    pub fn plan_stems_ready(&self) -> bool {
+        self.stems.as_ref().is_some_and(|s| {
+            self.prepared.supports_stems(s.has_bass(), s.has_six())
+                && self.prepared.same_origin(s.six_stem_model())
+        })
     }
 }
 
@@ -568,18 +656,12 @@ impl ReadyLoad {
 pub fn ready_load(core: &Arc<AppCore>, id: TrackId) -> Result<ReadyLoad, String> {
     let prepared = prepare(core, id)?;
     let buf = decode(core, &prepared)?;
-    let stems = core.stems.as_ref().and_then(|processor| {
-        processor
-            .playback(
-                &core
-                    .library
-                    .stem_hash(Path::new(&prepared.track.path))
-                    .ok()?,
-                buf.frames,
-                buf.sample_rate,
-            )
-            .ok()
-            .flatten()
+    let stems = prepared.stem_reader(core).and_then(|processor| {
+        let hash = core
+            .library
+            .stem_hash(Path::new(&prepared.track.path))
+            .ok()?;
+        stems::read(core, &processor, &hash, &buf).ok().flatten()
     });
     Ok(ReadyLoad {
         prepared,
@@ -601,7 +683,10 @@ pub fn publish_load(
     } = ready;
     let id = prepared.track.id;
     let track = &prepared.track;
-    let cues = core.library.cues(id).map_err(|e| e.to_string())?;
+    let cues = core
+        .library
+        .cues_for(id, prepared.six)
+        .map_err(|e| e.to_string())?;
     if core
         .library
         .verified_content_hash(Path::new(&track.path))
@@ -619,6 +704,9 @@ pub fn publish_load(
         .automix_commit
         .lock()
         .map_err(|_| "Automix commit lock poisoned")?;
+    if prepared.six != core.six_stems() {
+        return Ok(false);
+    }
     let source = Arc::downgrade(&buf);
     let committed = core
         .engine
@@ -664,9 +752,7 @@ pub fn publish_load(
     drop(_load);
     if let Some(stems) = stems {
         if let Some(source) = source.upgrade() {
-            core.engine
-                .attach_stems(deck, id, &source, stems)
-                .map_err(|e| e.to_string())?;
+            stems::publish(core, deck, id, &source, stems).map_err(|e| e.to_string())?;
         }
     } else {
         // No disk reads in this publication path; preparation completion will
@@ -706,11 +792,26 @@ mod tests {
     }
 
     #[test]
-    fn preparation_waits_for_work_but_not_terminal_failures() {
+    fn both_mixers_wait_for_requested_evidence_but_not_terminal_failures() {
         let (_dir, core, tracks) = crate::automix::tests::fixture();
         let id = tracks[0];
+        let original = core.analysis.statuses()[&id].clone();
+        core.analysis.set(id, Status::Queued);
+        assert!(needs_work(&core, &tracks));
+        core.analysis.set(id, original);
         core.analysis.set_stems(id, StemStatus::Queued);
         assert!(needs_work(&core, &tracks));
+        core.analysis
+            .layout
+            .set_for_test(mixless_stems::StemModel::DeFormerM);
+        assert!(needs_work(&core, &tracks));
+        core.analysis
+            .set_stems(id, StemStatus::Running("Separating".into()));
+        assert!(needs_work(&core, &tracks));
+        let revision = core.analysis.readiness.load(Ordering::Acquire);
+        core.analysis
+            .set_stems(id, StemStatus::Running("Separating 90%".into()));
+        assert_eq!(revision, core.analysis.readiness.load(Ordering::Acquire));
         core.analysis
             .set_stems(id, StemStatus::Failed("separator unavailable".into()));
         assert!(!needs_work(&core, &tracks));

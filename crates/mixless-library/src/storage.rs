@@ -61,6 +61,13 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 impl Library {
     /// Payload bytes kept for the whole library or one playlist's members.
     pub fn cache_usage(&self, playlist: Option<PlaylistId>) -> Result<CacheUsage, LibraryError> {
+        self.cache_usage_for(playlist, false)
+    }
+    pub fn cache_usage_for(
+        &self,
+        playlist: Option<PlaylistId>,
+        six: bool,
+    ) -> Result<CacheUsage, LibraryError> {
         let conn = self.conn.lock().expect("library mutex");
         let tracks: i64 = match playlist {
             Some(id) => {
@@ -72,7 +79,15 @@ impl Library {
         };
         Ok(CacheUsage {
             tracks: tracks as usize,
-            analysis_bytes: payload_bytes(&conn, "track_analysis", playlist)?,
+            analysis_bytes: payload_bytes(
+                &conn,
+                if six {
+                    "track_analysis_six"
+                } else {
+                    "track_analysis"
+                },
+                playlist,
+            )?,
             waveform_bytes: payload_bytes(&conn, "track_waveforms", playlist)?,
         })
     }
@@ -92,6 +107,22 @@ impl Library {
             Ok((TrackId(r.get::<_, i64>(0)?), r.get::<_, String>(1)?))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn clear_six_analysis(&self, playlist: Option<PlaylistId>) -> Result<u64, LibraryError> {
+        let mut conn = self.conn.lock().expect("library mutex");
+        let tx = conn.transaction()?;
+        let freed = payload_bytes(&tx, "track_analysis_six", playlist)?;
+        let scope = if playlist.is_some() {
+            format!(" WHERE track_id IN {MEMBERS}")
+        } else {
+            String::new()
+        };
+        let args = || rusqlite::params_from_iter(playlist.map(|p| p.0));
+        tx.execute(&format!("DELETE FROM track_analysis_six{scope}"), args())?;
+        tx.execute(&format!("DELETE FROM cue_versions_six{scope}"), args())?;
+        tx.commit()?;
+        Ok(freed)
     }
 
     /// Drop analysis payloads and mark the tracks un-analysed so a later visit
@@ -278,6 +309,154 @@ mod tests {
             waveform_path: None,
             partial: false,
         }
+    }
+
+    #[test]
+    fn crossed_evidence_cannot_replace_or_escape_a_cache_partition() {
+        use mixless_protocol::StemAnalysis;
+        let (_dir, lib, ids) = fixture();
+        let id = ids[0];
+        let hash = lib.get_track(id).unwrap().content_hash;
+        let mut a = analysis(id);
+        for six in [false, true] {
+            a.stems = None;
+            lib.finish_analysis_for(&a, &hash, 33, six).unwrap();
+            a.stems = Some(StemAnalysis {
+                version: if six { 2 } else { StemAnalysis::SIX_VERSION },
+                separator_sha256: "test".into(),
+                notes_sha256: "test".into(),
+                duration_sec: a.duration_sec,
+                residual_rms: 0.,
+                frames: vec![],
+                notes: vec![],
+            });
+            assert!(matches!(
+                lib.finish_analysis_for(&a, &hash, 33, six),
+                Err(LibraryError::StemLayout)
+            ));
+            if !six {
+                assert!(matches!(
+                    lib.save_analysis(&a, &hash, 33),
+                    Err(LibraryError::StemLayout)
+                ));
+            }
+            assert!(lib
+                .load_analysis_for(id, 33, six)
+                .unwrap()
+                .unwrap()
+                .stems
+                .is_none());
+            let table = if six {
+                "track_analysis_six"
+            } else {
+                "track_analysis"
+            };
+            lib.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE {table} SET payload=?1 WHERE track_id=?2"),
+                    params![serde_json::to_string(&a).unwrap(), id.0],
+                )
+                .unwrap();
+            assert!(matches!(
+                lib.load_analysis_for(id, 33, six),
+                Err(LibraryError::StemLayout)
+            ));
+            assert!(matches!(
+                lib.portable_track_for(&lib.get_track(id).unwrap(), six),
+                Err(LibraryError::StemLayout)
+            ));
+        }
+    }
+
+    #[test]
+    fn six_stem_metadata_survives_mode_changes_without_replacing_four() {
+        let (dir, lib, ids) = fixture();
+        let id = ids[0];
+        let hash = lib.get_track(id).unwrap().content_hash;
+        let mut a = analysis(id);
+        a.tempo.global_bpm = 129.;
+        lib.finish_analysis_for(&a, &hash, 33, false).unwrap();
+        a.tempo.global_bpm = 131.;
+        lib.finish_analysis_for(&a, &hash, 33, true).unwrap();
+        assert!(lib.finish_analysis_for(&a, "stale", 33, true).is_err());
+        drop(lib);
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        for (six, bpm) in [(false, 129.), (true, 131.)] {
+            let analysis = lib.load_analysis_for(id, 33, six).unwrap().unwrap();
+            assert_eq!(analysis.tempo.global_bpm, bpm);
+            assert!(lib.load_analysis_for(id, 32, six).unwrap().is_none());
+            assert_eq!(
+                lib.portable_track_for(&lib.get_track(id).unwrap(), six)
+                    .unwrap()
+                    .analysis
+                    .unwrap()
+                    .1
+                    .tempo
+                    .global_bpm,
+                bpm
+            );
+        }
+        assert_eq!(lib.get_track(id).unwrap().bpm, Some(129.));
+        lib.reset_analysis_for(id, false, true).unwrap();
+        assert!(lib.load_analysis_for(id, 33, true).unwrap().is_none());
+        assert!(lib.load_analysis(id, 33).unwrap().is_some());
+        lib.finish_analysis_for(&a, &hash, 33, true).unwrap();
+        let bytes = lib.cache_usage_for(None, true).unwrap().analysis_bytes;
+        assert!(bytes > 0);
+        assert_eq!(lib.clear_six_analysis(None).unwrap(), bytes);
+        assert!(lib.load_analysis(id, 33).unwrap().is_some());
+        assert!(lib.get_track(id).unwrap().analyzed);
+    }
+
+    #[test]
+    fn portable_metadata_and_generated_markers_stay_with_their_analysis() {
+        let (dir, lib, ids) = fixture();
+        let id = ids[0];
+        let track = lib.get_track(id).unwrap();
+        let dst = Library::open(&dir.path().join("restored.db")).unwrap();
+        let mut a = analysis(id);
+        let mut restored = id;
+        for (six, bpm, frame) in [(true, 121., 61), (false, 124., 41), (true, 126., 62)] {
+            a.tempo.global_bpm = bpm;
+            lib.finish_analysis_for(&a, &track.content_hash, 33, six)
+                .unwrap();
+            lib.replace_auto_cues_for(
+                id,
+                &[Cue {
+                    index: 2,
+                    kind: CueKind::In,
+                    frame,
+                    user_set: false,
+                }],
+                six,
+            )
+            .unwrap();
+            let record = lib.portable_track_for(&track, six).unwrap();
+            assert_eq!(record.track.bpm, Some(bpm));
+            restored = dst
+                .restore_portable_sources(&[("source", &[id.0], vec![])], |_, _| Ok(record.clone()))
+                .unwrap()[0];
+            if frame == 61 {
+                assert!(!lib.get_track(id).unwrap().analyzed);
+                assert!(!dst.get_track(restored).unwrap().analyzed);
+            }
+        }
+        assert_eq!(dst.get_track(restored).unwrap().bpm, Some(124.));
+        for (six, bpm, frame) in [(true, 126., 62), (false, 124., 41)] {
+            let row = dst
+                .portable_track_for(&dst.get_track(restored).unwrap(), six)
+                .unwrap();
+            assert_eq!(row.track.bpm, Some(bpm));
+            assert_eq!(row.cues[0].frame, frame);
+        }
+        dst.clear_analysis(None).unwrap();
+        let row = dst
+            .portable_track_for(&dst.get_track(restored).unwrap(), true)
+            .unwrap();
+        assert_eq!(row.track.bpm, Some(126.));
+        assert_eq!(row.cues[0].frame, 62);
     }
 
     fn wave() -> Waveform {

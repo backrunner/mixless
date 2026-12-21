@@ -2,6 +2,8 @@
 use crate::decode::AudioBuffer;
 use crate::source::SampleSource;
 
+mod six;
+
 const TAPS: usize = 48;
 const PHASES: usize = 128;
 const RATE_STEPS: usize = 21;
@@ -66,19 +68,47 @@ impl Resampler {
         let next_first = (next_rate * (PHASES + 1) + phase_index) * TAPS;
         let next_second = next_first + TAPS;
         let center = frame.floor() as i64;
+        let row = |i| &self.kernels[i..i + TAPS];
+        let (a, b, c, d) = (row(first), row(second), row(next_first), row(next_second));
+        let weight = |tap: usize| {
+            let lower = a[tap] + fraction * (b[tap] - a[tap]);
+            let upper = c[tap] + fraction * (d[tap] - c[tap]);
+            lower + rate_fraction * (upper - lower)
+        };
         let mut left = 0.0;
         let mut right = 0.0;
-        for tap in 0..TAPS {
-            let index = (center + tap as i64 - (TAPS / 2 - 1) as i64)
-                .clamp(0, buffer.frames() as i64 - 1) as usize;
-            let lower = self.kernels[first + tap]
-                + fraction * (self.kernels[second + tap] - self.kernels[first + tap]);
-            let upper = self.kernels[next_first + tap]
-                + fraction * (self.kernels[next_second + tap] - self.kernels[next_first + tap]);
-            let weight = lower + rate_fraction * (upper - lower);
-            let sample = buffer.sample(index);
-            left += sample[0] * weight;
-            right += sample[1] * weight;
+        let start = center - (TAPS / 2 - 1) as i64;
+        // A six-stem source can mix an entire kernel at the current
+        // gains. Keep clamped reads at the edges and on legacy sources.
+        let window = if start >= 0 && start as usize + TAPS <= buffer.frames() as usize {
+            buffer.tap_window::<TAPS>(start as usize)
+        } else {
+            None
+        };
+        if let Some(samples) = window {
+            // Generate the coefficients independently of the serial
+            // dot product, without reordering any channel accumulations.
+            let mut coefficients = [0.; TAPS];
+            let weights = if rate_fraction == 0. && fraction == 0. {
+                a
+            } else {
+                for (tap, w) in coefficients.iter_mut().enumerate() {
+                    *w = weight(tap);
+                }
+                &coefficients
+            };
+            for (sample, w) in samples.iter().zip(weights) {
+                left += sample[0] * w;
+                right += sample[1] * w;
+            }
+        } else {
+            for tap in 0..TAPS {
+                let index = (start + tap as i64).clamp(0, buffer.frames() as i64 - 1) as usize;
+                let w = weight(tap);
+                let sample = buffer.sample(index);
+                left += sample[0] * w;
+                right += sample[1] * w;
+            }
         }
         let blend = ((speed.abs() - 1.0) * 20.0).min(1.0) as f32;
         if blend < 1.0 {

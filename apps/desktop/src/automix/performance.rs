@@ -88,7 +88,7 @@ impl Performer {
         &mut self,
         seconds: f32,
         filter_amount: f32,
-        stem_gain: [f32; 4],
+        stem_gain: [f32; 6],
         eq_db: [f32; 3],
         deck: DeckId,
     ) -> Vec<Command> {
@@ -153,7 +153,7 @@ impl Performer {
         out
     }
 
-    fn observe_touch(&mut self, filter_amount: f32, stem_gain: [f32; 4], eq_db: [f32; 3]) {
+    fn observe_touch(&mut self, filter_amount: f32, stem_gain: [f32; 6], eq_db: [f32; 3]) {
         // Detect a touch even on the tick after a gesture ends. Otherwise the
         // neutral restoration would overwrite the user's last-beat adjustment.
         for lane in self.active.clone() {
@@ -177,7 +177,7 @@ impl Performer {
         &mut self,
         deck: DeckId,
         filter_amount: f32,
-        stem_gain: [f32; 4],
+        stem_gain: [f32; 6],
         eq_db: [f32; 3],
     ) -> Vec<Command> {
         self.observe_touch(filter_amount, stem_gain, eq_db);
@@ -225,16 +225,16 @@ mod tests {
         for manual in [-96., 2.] {
             let mut p = make();
             assert!(
-                p.tick(1., 0., [1.; 4], [0.; 3], DeckId::A)
+                p.tick(1., 0., [1.; 6], [0.; 3], DeckId::A)
                     .iter()
                     .any(|c| matches!(c, Command::SetEq { db, .. } if *db < 0.))
             );
             assert!(
-                p.tick(2., 0., [1.; 4], [0., 0., manual], DeckId::A)
+                p.tick(2., 0., [1.; 6], [0., 0., manual], DeckId::A)
                     .is_empty()
             );
             assert!(
-                p.release_owned(DeckId::A, 0., [1.; 4], [0., 0., manual])
+                p.release_owned(DeckId::A, 0., [1.; 6], [0., 0., manual])
                     .is_empty()
             );
         }
@@ -267,15 +267,15 @@ mod tests {
     fn user_touch_on_one_lane_surrenders_only_that_lane() {
         let mut p = Performer::new(moves());
         // Inside both moves: user has grabbed the filter.
-        let out = p.tick(1.2, 0.4, [1., 1., 1., 1.], [0.; 3], DeckId::A);
+        let out = p.tick(1.2, 0.4, [1.; 6], [0.; 3], DeckId::A);
         assert!(
             out.is_empty()
                 || out
                     .iter()
                     .all(|c| !matches!(c, Command::SetChannelFilter { .. }))
         );
-        p.tick(1.4, 0.4, [1., 1., 1., 1.], [0.; 3], DeckId::A);
-        let out = p.tick(2.2, 0.45, [1., 1., 1., 1.], [0.; 3], DeckId::A);
+        p.tick(1.4, 0.4, [1.; 6], [0.; 3], DeckId::A);
+        let out = p.tick(2.2, 0.45, [1.; 6], [0.; 3], DeckId::A);
         // Filter lane surrendered: no filter commands ever, drums still move.
         assert!(
             out.iter()
@@ -299,8 +299,8 @@ mod tests {
     #[test]
     fn user_touch_on_the_final_tick_is_not_reset_to_neutral() {
         let mut p = Performer::new(moves());
-        p.tick(1.5, 0., [1.; 4], [0.; 3], DeckId::A);
-        let out = p.tick(3.1, 0.7, [1.; 4], [0.; 3], DeckId::A);
+        p.tick(1.5, 0., [1.; 6], [0.; 3], DeckId::A);
+        let out = p.tick(3.1, 0.7, [1.; 6], [0.; 3], DeckId::A);
         assert!(
             !out.iter()
                 .any(|c| matches!(c, Command::SetChannelFilter { .. }))
@@ -312,7 +312,7 @@ mod tests {
     fn a_finished_move_restores_neutral_once() {
         let mut p = Performer::new(moves());
         assert!(
-            p.tick(1.5, 0., [1., 1., 1., 1.], [0.; 3], DeckId::A)
+            p.tick(1.5, 0., [1.; 6], [0.; 3], DeckId::A)
                 .iter()
                 .any(|c| matches!(
                     c,
@@ -321,9 +321,9 @@ mod tests {
         );
         // Inside the drum pull: the drums lane is now mid-move too. The
         // filter snapshot echoes our last send — no takeover.
-        p.tick(2.2, 0.125, [1., 1., 1., 1.], [0.; 3], DeckId::A);
+        p.tick(2.2, 0.125, [1.; 6], [0.; 3], DeckId::A);
         // Past every move's end: each touched lane gets one neutral command.
-        let out = p.tick(4., 0.3, [1., 0., 1., 1.], [0.; 3], DeckId::A);
+        let out = p.tick(4., 0.3, [1., 0., 1., 1., 1., 1.], [0.; 3], DeckId::A);
         let restored: Vec<_> = out
             .iter()
             .filter(|c| match c {
@@ -334,16 +334,13 @@ mod tests {
             .collect();
         assert_eq!(restored.len(), 2, "{out:?}");
         // ...and never again.
-        assert!(
-            p.tick(4.5, 0., [1., 1., 1., 1.], [0.; 3], DeckId::A)
-                .is_empty()
-        );
+        assert!(p.tick(4.5, 0., [1.; 6], [0.; 3], DeckId::A).is_empty());
     }
 
     #[test]
     fn delayed_tick_after_handoff_does_not_reset_the_transition() {
         let mut p = Performer::new(moves());
-        p.tick(1.5, 0., [1.; 4], [0.; 3], DeckId::A);
+        p.tick(1.5, 0., [1.; 6], [0.; 3], DeckId::A);
         p.handoff();
         assert!(p.release(DeckId::A).is_empty());
     }
@@ -352,7 +349,7 @@ mod tests {
     fn release_restores_only_lanes_currently_moving() {
         let mut p = Performer::new(moves());
         // Before the drum pull's window only the filter is mid-move.
-        p.tick(1.5, 0., [1., 1., 1., 1.], [0.; 3], DeckId::A);
+        p.tick(1.5, 0., [1.; 6], [0.; 3], DeckId::A);
         let out = p.release(DeckId::A);
         assert_eq!(out.len(), 1);
         assert!(matches!(

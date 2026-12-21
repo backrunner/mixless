@@ -126,6 +126,7 @@ pub fn extract(stems: &Stems, mut notes: Vec<StemNote>) -> StemAnalysis {
         let vocal_activity = ((20. * v.max(1e-8).log10() + 55.) / 25.).clamp(0., 1.)
             * (v / (rest * 0.25 + 0.004)).clamp(0., 1.);
         frames.push(StemFrame {
+            power: None,
             start_sec: start as f32 / 44100.,
             end_sec: end as f32 / 44100.,
             rms,

@@ -158,6 +158,23 @@ pub enum Command {
         stem: crate::StemKind,
         value: f32,
     },
+    /// Existing four-knob controllers keep one backing control on a six-lane deck.
+    SetStemBacking {
+        deck: DeckId,
+        value: f32,
+    },
+    /// Mute does not overwrite the MIX setting or EQ.
+    SetStemMuted {
+        deck: DeckId,
+        stem: crate::StemKind,
+        muted: bool,
+    },
+    SetStemEq {
+        deck: DeckId,
+        stem: crate::StemKind,
+        band: crate::EqBand,
+        db: f32,
+    },
     SetCrossfader {
         value: f32,
     },

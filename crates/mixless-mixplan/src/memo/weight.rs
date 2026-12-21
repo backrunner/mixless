@@ -15,6 +15,7 @@ pub fn plan(p: &MixPlan) -> usize {
     // Exhaustive destructuring makes future heap-owning fields an audit point.
     let MixPlan {
         stem_mix,
+        six_stem_mix,
         stages,
         summary: _,
         incoming_offset_end: _,
@@ -91,6 +92,14 @@ pub fn plan(p: &MixPlan) -> usize {
         + stem_mix
             .as_ref()
             .map_or(0, |s| s.outgoing.iter().chain(&s.incoming).map(line).sum())
+        + six_stem_mix.as_ref().map_or(0, |s| {
+            std::mem::size_of_val(s.as_ref())
+                + s.outgoing
+                    .iter()
+                    .chain(&s.incoming)
+                    .map(line)
+                    .sum::<usize>()
+        })
         + stages.capacity() * std::mem::size_of::<MixStage>()
         + stages.iter().map(|s| s.label.capacity()).sum::<usize>()
         + failure_reason.as_ref().map_or(0, String::capacity)

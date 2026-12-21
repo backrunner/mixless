@@ -479,10 +479,29 @@ pub(crate) fn target_value(target: &MidiTarget, s: &EngineSnapshot) -> f64 {
                 .get(*index as usize)
                 .is_some_and(|v| v.is_some()),
         ) as f32,
+        StemOther { .. } => {
+            if d.unwrap().stems_ready {
+                d.unwrap().stem_gain[2]
+            } else {
+                0.
+            }
+        }
+        StemMute { stem, .. } => {
+            let d = d.unwrap();
+            u8::from(d.stem_available(*stem) && d.stem_muted[stem.index()]) as f32
+        }
+        StemEq { stem, band, .. } => {
+            let d = d.unwrap();
+            if d.stem_available(*stem) {
+                mixless_protocol::stem_eq_position(d.stem_eq_db[stem.index()][band.index()])
+            } else {
+                0.
+            }
+        }
         Stem { stem, .. } => {
             let d = d.unwrap();
             if d.stem_available(*stem) {
-                d.stem_gain[stem.index()]
+                d.stem_levels()[stem.index()]
             } else {
                 0.
             }

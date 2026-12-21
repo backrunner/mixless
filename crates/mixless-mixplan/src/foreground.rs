@@ -73,13 +73,7 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
             let mut eq_c = PolylineCursor::new(&eq.mid);
             let mut lp_c = PolylineCursor::new(&filter.lp_hz);
             let mut hp_c = PolylineCursor::new(&filter.hp_hz);
-            let mut stem_c = p.stem_mix.as_ref().map(|s| {
-                PolylineCursor::new(if side == 0 {
-                    &s.outgoing[0]
-                } else {
-                    &s.incoming[0]
-                })
-            });
+            let mut stem_c = p.stem_lines(side == 1).map(|s| PolylineCursor::new(&s[0]));
             (0..=(n * 16.) as usize)
                 .map(|i| i as f32 / 16.)
                 .filter(|u| side == 0 || *u >= p.incoming_start_bar)
@@ -167,10 +161,7 @@ fn preserved_inner(
     // beginning of the word and reveals its middle.
     let l = &p.lanes;
     let reference_b = l.gain_b.sample(n);
-    let stem_in_line = p
-        .stem_mix
-        .as_ref()
-        .map(|s| &s.incoming[StemKind::Vocals.index()]);
+    let stem_in_line = p.stem_lines(true).map(|s| &s[StemKind::Vocals.index()]);
     let projected = |u: f32, deck: usize, part: usize| {
         let row = grid?.get(u)?;
         let x = row.route.crossfader;
@@ -258,10 +249,7 @@ fn preserved_inner(
     }
     let a = ctx.outgoing;
     let peaks = crate::drops::peaks(a);
-    let stem_out_line = p
-        .stem_mix
-        .as_ref()
-        .map(|s| &s.outgoing[StemKind::Vocals.index()]);
+    let stem_out_line = p.stem_lines(false).map(|s| &s[StemKind::Vocals.index()]);
     let mut out_hints = [0usize; 6];
     let mut src_out = PolylineCursor::new(&p.outgoing_source);
     let mut voice_gain = |u: f32| {
@@ -286,9 +274,8 @@ fn preserved_inner(
     };
     // A continuing drum layer does not own the old melodic foreground.
     let bed_stem_line = p
-        .stem_mix
-        .as_ref()
-        .map(|s| &s.outgoing[StemKind::Instruments.index()]);
+        .stem_lines(false)
+        .map(|s| &s[StemKind::Instruments.index()]);
     let mut bed_hints = [0usize; 3];
     let mut bed_gain = |u: f32| {
         if let Some(v) = projected(u, 0, 2) {
@@ -298,6 +285,7 @@ fn preserved_inner(
         let (xf, br) = sb(&l.xfader, &mut bed_hints[0], u);
         let fader = ((1. - xf) * 0.5).clamp(0., 1.);
         let stem = bed_stem_line.map_or(1., |s| ss(s, &mut bed_hints[1], u, br));
+        let stem = crate::six::signal::backing_gain(p, a, false, u, stem);
         if stem == 0. || fader == 0. {
             return 0.;
         }

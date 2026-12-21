@@ -27,6 +27,7 @@ pub struct PlaylistStorage {
 
 #[derive(Default)]
 pub struct StorageReport {
+    pub model: mixless_stems::StemModel,
     pub stems: u64,
     pub models: u64,
     pub artwork: u64,
@@ -61,7 +62,13 @@ fn dir_bytes(path: &Path) -> u64 {
 
 /// Scan the data directory off the UI thread; large stem caches take a moment.
 pub fn report(core: &AppCore) -> Result<StorageReport, String> {
-    let usage = core.library.cache_usage(None).map_err(|e| e.to_string())?;
+    let model = core.stem_model();
+    let processor = core.stems.as_ref().map(|s| s.select(model));
+    let six = model.six();
+    let usage = core
+        .library
+        .cache_usage_for(None, six)
+        .map_err(|e| e.to_string())?;
     let summaries = core.library.list_playlists().map_err(|e| e.to_string())?;
     let mut playlists = Vec::with_capacity(summaries.len());
     for summary in &summaries {
@@ -80,7 +87,7 @@ pub fn report(core: &AppCore) -> Result<StorageReport, String> {
             .collect();
         let usage = core
             .library
-            .cache_usage(Some(id))
+            .cache_usage_for(Some(id), six)
             .map_err(|e| e.to_string())?;
         playlists.push(PlaylistStorage {
             id: summary.id,
@@ -88,16 +95,16 @@ pub fn report(core: &AppCore) -> Result<StorageReport, String> {
             tracks: usage.tracks,
             bytes: usage.analysis_bytes
                 + usage.waveform_bytes
-                + core
-                    .stems
+                + processor
                     .as_ref()
                     .map_or(0, |s| s.cache_usage(Some(&stem_hashes)))
                 + core.library.artwork_bytes(Some(&hashes)),
         });
     }
     Ok(StorageReport {
-        stems: core.stems.as_ref().map_or(0, |s| s.cache_usage(None)),
-        models: core.stems.as_ref().map_or(0, |s| dir_bytes(s.model_dir())),
+        model,
+        stems: processor.as_ref().map_or(0, |s| s.cache_usage(None)),
+        models: processor.as_ref().map_or(0, |s| s.model_usage()),
         artwork: core.library.artwork_bytes(None),
         waveforms: usage.waveform_bytes,
         analysis: usage.analysis_bytes,
@@ -109,10 +116,25 @@ pub fn report(core: &AppCore) -> Result<StorageReport, String> {
 
 /// Run one user-requested cleanup on a worker thread and return freed bytes.
 /// Analysis state is forgotten so cleared tracks recompute on their next visit.
-pub fn clear(core: &AppCore, kind: ClearKind) -> Result<u64, String> {
+pub fn clear(
+    core: &AppCore,
+    kind: ClearKind,
+    model: mixless_stems::StemModel,
+) -> Result<u64, String> {
+    // The confirmation belongs to the scanned layout, even if an automatic
+    // fallback finishes while this cleanup is running.
+    if core.stem_model() != model {
+        return Err("Stem mode changed. Refresh storage and try again.".into());
+    }
+    let processor = core.stems.as_ref().map(|s| s.select(model));
+    let stems = || {
+        processor
+            .as_ref()
+            .ok_or_else(|| "Stem analysis is not available".to_string())
+    };
     let freed = match kind {
-        ClearKind::Stems => stems(core)?.clear_cache(None).map_err(|e| e.to_string())?,
-        ClearKind::Models => stems(core)?.clear_models().map_err(|e| e.to_string())?,
+        ClearKind::Stems => stems()?.clear_cache(None).map_err(|e| e.to_string())?,
+        ClearKind::Models => stems()?.clear_models().map_err(|e| e.to_string())?,
         ClearKind::Artwork => core
             .library
             .clear_artwork(None)
@@ -122,12 +144,16 @@ pub fn clear(core: &AppCore, kind: ClearKind) -> Result<u64, String> {
             .clear_waveforms(None)
             .map_err(|e| e.to_string())?,
         ClearKind::Analysis => {
-            let freed = core
-                .library
-                .clear_analysis(None)
-                .map_err(|e| e.to_string())?;
+            let freed = if model.six() {
+                core.library.clear_six_analysis(None)
+            } else {
+                core.library.clear_analysis(None)
+            }
+            .map_err(|e| e.to_string())?;
             let keys = core.library.cache_keys(None).map_err(|e| e.to_string())?;
-            forget(core, keys);
+            if core.six_stems() == model.six() {
+                forget(core, keys);
+            }
             freed
         }
         ClearKind::Playlist(id) => {
@@ -141,15 +167,17 @@ pub fn clear(core: &AppCore, kind: ClearKind) -> Result<u64, String> {
                 .library
                 .clear_waveforms(Some(playlist))
                 .map_err(|e| e.to_string())?
-                + core
-                    .library
-                    .clear_analysis(Some(playlist))
-                    .map_err(|e| e.to_string())?
+                + if model.six() {
+                    core.library.clear_six_analysis(Some(playlist))
+                } else {
+                    core.library.clear_analysis(Some(playlist))
+                }
+                .map_err(|e| e.to_string())?
                 + core
                     .library
                     .clear_artwork(Some(&hashes))
                     .map_err(|e| e.to_string())?;
-            if let Some(stems) = &core.stems {
+            if let Some(stems) = &processor {
                 let stem_hashes: Vec<String> = core
                     .library
                     .stem_cache_keys(Some(playlist))
@@ -161,17 +189,13 @@ pub fn clear(core: &AppCore, kind: ClearKind) -> Result<u64, String> {
                     .clear_cache(Some(&stem_hashes))
                     .map_err(|e| e.to_string())?;
             }
-            forget(core, keys);
+            if core.six_stems() == model.six() {
+                forget(core, keys);
+            }
             freed
         }
     };
     Ok(freed)
-}
-
-fn stems(core: &AppCore) -> Result<&mixless_stems::Processor, String> {
-    core.stems
-        .as_ref()
-        .ok_or_else(|| "Stem analysis is not available".into())
 }
 
 /// Drop in-memory analysis for cleared tracks so a later visit recomputes it.
@@ -209,6 +233,26 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outdated_storage_confirmation_cannot_clear_another_layout() {
+        use mixless_stems::StemModel;
+        let (_dir, core, ids) = crate::automix::tests::fixture();
+        let id = ids[0];
+        let saved = || {
+            core.library
+                .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
+                .unwrap()
+        };
+        let before = saved().expect("four-stem fixture");
+        core.force_six_for_test();
+        assert!(clear(&core, ClearKind::Analysis, StemModel::Four).is_err());
+        clear(&core, ClearKind::Analysis, StemModel::DeFormerM).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&saved().unwrap()).unwrap(),
+            serde_json::to_vec(&before).unwrap()
+        );
+    }
 
     #[test]
     fn format_bytes_stays_compact() {

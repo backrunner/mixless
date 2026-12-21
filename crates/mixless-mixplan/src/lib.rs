@@ -50,6 +50,7 @@ mod scheduling;
 pub use order::parallel::with_playback_workers;
 pub mod score;
 mod send_fx;
+pub mod six;
 mod smooth;
 mod spectrum;
 mod stem_mix;
@@ -97,6 +98,9 @@ pub struct PlannerOptions {
     /// Both decks will play aligned stem buffers, enabling drum-layered blends
     /// where tonal material would otherwise clash.
     pub stem_playback: bool,
+    /// Own arrangement, scoring and automation for DeFormer evidence.
+    /// Kept distinct from PCM availability, including during preparation.
+    pub six_stems: bool,
     /// Automatic headline accents require Active; explicit strategies remain available.
     pub live_moves: LiveMoves,
     /// Recently chosen strategies in the current set (most recent last), used to
@@ -116,12 +120,33 @@ impl Default for PlannerOptions {
             earliest_outgoing_sec: 0.0,
             outgoing_entry_sec: 0.0,
             stem_playback: false,
+            six_stems: false,
             live_moves: LiveMoves::Subtle,
             recent_strategies: Vec::new(),
             set_arc: order::SetArc::Flow,
         }
     }
 }
+impl PlannerOptions {
+    // Smooth candidate scoring and finalization must use the same mixer.
+    fn arrange_stems(&self, ctx: &PlanContext<'_>, plan: &mut MixPlan) {
+        if self.six_stems {
+            six::arrange(ctx, plan, self.stem_playback);
+        } else {
+            stem_mix::arrange(ctx, plan, self.stem_playback);
+        }
+    }
+
+    // Dry tracks are universal. A mode change can supersede a whole set
+    // while another task is preparing its pairs.
+    fn accepts(&self, track: &TrackAnalysis) -> bool {
+        track
+            .stems
+            .as_ref()
+            .is_none_or(|s| s.six_lanes() == self.six_stems)
+    }
+}
+
 #[derive(Default)]
 pub struct Planner {
     pub options: PlannerOptions,
@@ -288,7 +313,7 @@ impl Planner {
         collect: bool,
         results: &mut Vec<MixPlan>,
     ) {
-        stem_mix::arrange(ctx, &mut plan, self.options.stem_playback);
+        self.options.arrange_stems(ctx, &mut plan);
         eq::arrange(ctx, &mut plan);
         send_fx::arrange(ctx, &mut plan);
         let tuning = score::tuning(&plan, ctx);
@@ -315,6 +340,9 @@ impl Planner {
             // engine accepts before the plan is handed out.
             level::sanitize(&mut plan);
             plan.source_sample_rates = [ctx.outgoing.sample_rate, ctx.incoming.sample_rate];
+            if self.options.six_stems {
+                six::finish(ctx, &mut plan, self.options.stem_playback);
+            }
             results.push(plan);
         }
     }
@@ -331,6 +359,9 @@ impl Planner {
         };
         let (a, b) = (ctx.outgoing, ctx.incoming);
         for track in [a, b] {
+            if !self.options.accepts(track) {
+                return fail("Stem analysis belongs to another mixer");
+            }
             if let Err(message) = memo::validate_track(track, validate_track_analysis) {
                 return fail(message);
             }

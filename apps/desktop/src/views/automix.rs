@@ -100,7 +100,7 @@ impl Transition {
                 } else {
                     x <= -0.999
                 })
-                || (deck.stems_ready && deck.stem_gain.iter().all(|gain| *gain <= 0.001))
+                || deck.all_stems_closed()
         };
         let status = if snapshot.automix_paused {
             "Paused".into()

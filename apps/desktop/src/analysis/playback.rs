@@ -172,7 +172,11 @@ pub fn load_manual(
         .playback_revision
         .lock()
         .expect("source revision")[deck.index()] = Some((source, track.content_hash.clone()));
-    for cue in core.library.cues(id).map_err(|e| e.to_string())? {
+    for cue in core
+        .library
+        .cues_for(id, core.six_stems())
+        .map_err(|e| e.to_string())?
+    {
         core.engine.set_cue_frame(deck, cue.index, cue.frame);
         let _ = core.engine.dispatch(mixless_protocol::Command::SetCueKind {
             track_id: id,

@@ -218,6 +218,7 @@ fn bundle(root: &Path, args: &[String]) -> Result<(), Box<dyn std::error::Error>
 <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSEnvironment</key><dict><key>ORT_DISABLE_TELEMETRY</key><string>1</string></dict>
 <key>MixlessReleaseChannel</key><string>{channel}</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

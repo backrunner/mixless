@@ -9,24 +9,24 @@ description = "Native offline stem separation and note inference"
 [dependencies]
 mixless-protocol.workspace = true
 mixless-engine.workspace = true
-mixless-net = { path = "../mixless-net" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 blake3.workspace = true
-sha2 = "0.11"
 hound = "3"
 rustfft = "6"
 fs2 = "0.4"
 tempfile = "3"
 symphonia.workspace = true
-libflac-sys = { version = "0.3.4", default-features = false, features = ["build-flac"] }
-mp3lame-encoder = "0.3.0"
 
 # ONNX Runtime ships no x86_64-apple-darwin prebuilt (dropped by upstream and
 # pyke ort after 1.23). Inference is gated off there; cached stems still play.
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+mixless-net = { path = "../mixless-net" }
+sha2 = "0.11"
+libflac-sys = { version = "0.3.4", default-features = false, features = ["build-flac"] }
+mp3lame-encoder = "0.3.0"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-27"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
@@ -36,6 +36,14 @@ onnx-protobuf = "0.2.3"
 protobuf = "=3.4.0"
 libloading = "0.9"
 libc = "0.2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+matrixmultiply = "0.3.11"
+
+# The playback-only build still exercises all cache formats in tests.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dev-dependencies]
+libflac-sys = { version = "0.3.4", default-features = false, features = ["build-flac"] }
+mp3lame-encoder = "0.3.0"
 
 [dev-dependencies]
 mixless-library.workspace = true

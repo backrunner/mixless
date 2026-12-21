@@ -14,35 +14,22 @@ mod tone;
 
 const HOP: f32 = 0.2;
 
-#[derive(Clone)]
+/// The preview owns both input pairs. The published plan only needs to
+/// recognize them, even if the host keeps it around after the handoff.
 pub(super) struct Sources {
-    // Retain the identities so a replaced buffer cannot reuse its address.
     audio: [Arc<AudioBuffer>; 2],
-    stems: [Option<Arc<crate::StemBuffer>>; 2],
+    stems: [Option<Arc<stems::PreparedStems>>; 2],
+    pub(super) ids: SourceIds,
 }
-impl Sources {
-    pub(super) fn capture(slots: [&DeckSlot; 2]) -> Option<Self> {
-        Some(Self {
-            audio: [
-                slots[0].buffer.lock().ok()?.clone()?,
-                slots[1].buffer.lock().ok()?.clone()?,
-            ],
-            stems: [
-                slots[0]
-                    .stems
-                    .lock()
-                    .ok()?
-                    .as_ref()
-                    .map(|s| s.audio.clone()),
-                slots[1]
-                    .stems
-                    .lock()
-                    .ok()?
-                    .as_ref()
-                    .map(|s| s.audio.clone()),
-            ],
-        })
-    }
+
+/// A weak reference keeps the allocation's identity unique while allowing
+/// the full recording and each lane to be released on the host.
+#[derive(Clone)]
+pub(super) struct SourceIds {
+    audio: [std::sync::Weak<AudioBuffer>; 2],
+    stems: [Option<std::sync::Weak<crate::StemBuffer>>; 2],
+}
+impl SourceIds {
     pub(super) fn matches(&self, slots: [&DeckSlot; 2]) -> bool {
         slots.iter().enumerate().all(|(d, slot)| {
             let Ok(audio) = slot.buffer.lock() else {
@@ -51,17 +38,48 @@ impl Sources {
             let Ok(stems) = slot.stems.lock() else {
                 return false;
             };
-            audio
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(a, &self.audio[d]))
+            let dry = self.audio[d].as_ptr();
+            audio.as_ref().is_some_and(|a| Arc::as_ptr(a) == dry)
                 && match (&self.stems[d], stems.as_ref()) {
                     (None, None) => true,
                     (Some(a), Some(b)) => {
-                        Arc::ptr_eq(a, &b.audio) && Arc::ptr_eq(&self.audio[d], &b.source)
+                        a.as_ptr() == Arc::as_ptr(&b.audio) && dry == Arc::as_ptr(&b.source)
                     }
                     _ => false,
                 }
         })
+    }
+}
+
+impl Sources {
+    pub(super) fn capture(slots: [&DeckSlot; 2]) -> Option<Self> {
+        let audio = [
+            slots[0].buffer.lock().ok()?.clone()?,
+            slots[1].buffer.lock().ok()?.clone()?,
+        ];
+        let aligned = |d: usize| {
+            slots[d]
+                .stems
+                .lock()
+                .ok()?
+                .as_ref()
+                .filter(|s| Arc::ptr_eq(&s.source, &audio[d]))
+                .cloned()
+        };
+        let stems = [aligned(0), aligned(1)];
+        let ids = SourceIds {
+            audio: audio.each_ref().map(Arc::downgrade),
+            stems: stems
+                .each_ref()
+                .map(|s| s.as_ref().map(|s| Arc::downgrade(&s.audio))),
+        };
+        Some(Self { audio, stems, ids })
+    }
+
+    pub(super) fn lanes(&self) -> [usize; 2] {
+        self.stems
+            .each_ref()
+            .map(|s| s.as_ref().map_or(0, |s| s.audio.lanes()))
     }
 }
 
@@ -74,6 +92,7 @@ struct Guard<'a> {
     start_frame: f64,
     revision: u64,
     began: std::time::Instant,
+    paired_preview_sec: f32,
 }
 // A device has a live deadline. Offline renders use a caller-driven
 // transport and should not change their mix with host scheduling.
@@ -99,7 +118,7 @@ impl Guard<'_> {
             * self.slot.rate_micro.load(Ordering::Relaxed) as f64
             / 1_000_000.
             * 0.25;
-        self.sources.matches(self.slots)
+        self.sources.ids.matches(self.slots)
             && self.shared.automation.gain_revision.load(Ordering::Acquire) == self.revision
             && !(now > self.initial_frame && now + lead > self.start_frame)
     }
@@ -175,7 +194,7 @@ pub(super) fn compile(
     let Some(sources) = sources else {
         return;
     };
-    let guard = Guard {
+    let mut guard = Guard {
         slot: slots[0],
         slots,
         sources,
@@ -184,11 +203,18 @@ pub(super) fn compile(
         start_frame: dense.start_frame,
         revision,
         began: std::time::Instant::now(),
+        paired_preview_sec: 0.,
     };
-    let Some(base) = render::render(dense, slots, shared, false, &guard) else {
-        return;
+    // A second preview owns its own effects, time stretchers and meters.
+    // Keep the smaller memory tier on the single-preview path.
+    let spare = if dense.plan.six_stem_mix.is_some()
+        && mixless_protocol::BackgroundWorkers::memory_bytes().is_some_and(|n| n >= 16 << 30)
+    {
+        mixless_protocol::BackgroundWorkers::try_acquire_helper()
+    } else {
+        None
     };
-    let Some(mut reference) = render::render(dense, slots, shared, true, &guard) else {
+    let Some((base, mut reference)) = render::initial(dense, &mut guard, spare) else {
         return;
     };
     let dt = ((HOP * dense.sample_rate as f32) as usize / STEP).max(1) as f32 * STEP as f32
@@ -303,7 +329,7 @@ pub(super) fn compile(
     if changed && guard.current() {
         dense.points = best.points;
         dense.gain_revision = Some(guard.revision);
-        dense.gain_sources = Some(guard.sources);
+        dense.source_ids = Some(guard.sources.ids);
     }
 }
 

@@ -78,6 +78,19 @@ impl Default for Preparation {
 }
 
 impl Preparation {
+    pub(crate) fn reset_stem_plans(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        self.input_revision.fetch_add(1, Ordering::AcqRel);
+        *self.sequence.lock().expect("set plan") = Sequence::default();
+        *self.plans.lock().expect("pair plans") = Default::default();
+        *self.arranged.lock().expect("ordered tracks") = None;
+        self.recent_strategies
+            .lock()
+            .expect("recent strategies")
+            .clear();
+        self.preview_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn recent_strategies(&self) -> Vec<mixless_protocol::StrategyId> {
         self.recent_strategies
             .lock()
@@ -256,6 +269,12 @@ fn prepare(core: &Arc<AppCore>, tracks: Vec<TrackId>, force: bool, input: bool) 
     }
     drop(sequence);
     drop(current);
+    // A half-separated playlist can suggest cuts that disappear when the
+    // next source becomes available. Defer the six-stem forecast until
+    // the playlist evidence is stable, including any terminal failures.
+    if core.six_stems() && crate::analysis::needs_work(core, &tracks) {
+        return;
+    }
     // Analysis completions coalesce. A same-set refresh keeps the last complete
     // forecast visible, rather than blanking and republishing each pair.
     let sender = core.mix_preparation.sender.get_or_init(|| {
@@ -291,7 +310,10 @@ fn prepare(core: &Arc<AppCore>, tracks: Vec<TrackId>, force: bool, input: bool) 
 }
 
 fn stem_playback_ready(core: &AppCore, track: &crate::analysis::PreparedTrack) -> bool {
-    core.stems.as_ref().is_some_and(|processor| {
+    if track.check_stem_capacity().is_err() {
+        return false;
+    }
+    track.stem_reader(core).is_some_and(|processor| {
         let Ok(hash) = core
             .library
             .stem_hash(std::path::Path::new(&track.track.path))
@@ -303,7 +325,9 @@ fn stem_playback_ready(core: &AppCore, track: &crate::analysis::PreparedTrack) -
             .ok()
             .flatten()
             .as_ref()
-            .is_some_and(mixless_stems::is_current)
+            .is_some_and(|pcm| {
+                track.supports_stems(pcm.version >= 2, pcm.version == mixless_stems::six::VERSION)
+            })
     })
 }
 
@@ -434,11 +458,17 @@ pub(super) fn plan_sequence(
         // A future set cannot pretend a manual OUT has already been missed.
         // Leave the dependent suffix unplanned if the incoming mix consumes it.
         let ready = earliest + STAGING_SECONDS * offset_a.rate;
-        if core.library.cues(a.track.id).ok()?.iter().any(|cue| {
-            cue.user_set
-                && cue.kind == mixless_protocol::CueKind::Out
-                && cue.frame as f32 / a.analysis.sample_rate.max(1) as f32 <= ready
-        }) {
+        if core
+            .library
+            .cues_for(a.track.id, a.six)
+            .ok()?
+            .iter()
+            .any(|cue| {
+                cue.user_set
+                    && cue.kind == mixless_protocol::CueKind::Out
+                    && cue.frame as f32 / a.analysis.sample_rate.max(1) as f32 <= ready
+            })
+        {
             break;
         }
         let next_idx = (j + 1) % tracks.len();
@@ -491,7 +521,6 @@ pub(super) fn plan_sequence(
 }
 
 #[cfg(test)]
-#[path = "preparation/tests.rs"]
 mod tests;
 
 #[cfg(test)]
@@ -509,6 +538,7 @@ pub(crate) fn best_order_key(core: &AppCore, tracks: &[TrackId]) -> String {
         .collect();
     let options = mixless_mixplan::PlannerOptions {
         harmonic_key_shift: true,
+        six_stems: core.six_stems(),
         live_moves: core.settings.get().live_moves,
         ..Default::default()
     };

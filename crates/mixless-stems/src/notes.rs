@@ -26,6 +26,17 @@ impl Inference {
         progress: &mut impl FnMut(Progress),
         active: &impl Fn() -> bool,
     ) -> Result<Vec<Note>> {
+        self.notes.transcribe(stereo, stem, progress, active)
+    }
+}
+impl crate::worker::ModelSession {
+    pub(super) fn transcribe(
+        &mut self,
+        stereo: &[f32],
+        stem: &'static str,
+        progress: &mut impl FnMut(Progress),
+        active: &impl Fn() -> bool,
+    ) -> Result<Vec<Note>> {
         let mono: Vec<_> = stereo
             .chunks_exact(2)
             .map(|s| (s[0] + s[1]) * 0.5)
@@ -46,7 +57,7 @@ impl Inference {
                     *sample = mono[at as usize];
                 }
             }
-            let out = self.notes.run(
+            let out = self.run(
                 "serving_default_input_2:0",
                 Tensor::from_array(([1usize, SAMPLES, 1], audio))?,
                 &[

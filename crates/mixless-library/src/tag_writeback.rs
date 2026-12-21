@@ -142,7 +142,7 @@ impl Library {
             "UPDATE tracks SET content_hash=?2 WHERE id=?1",
             params![id.0, after],
         )?;
-        for table in ["track_analysis", "track_waveforms"] {
+        for table in ["track_analysis", "track_analysis_six", "track_waveforms"] {
             tx.execute(
                 &format!(
                     "UPDATE {table} SET content_hash=?2 WHERE track_id=?1 AND content_hash=?3"

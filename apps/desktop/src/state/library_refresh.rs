@@ -123,11 +123,19 @@ impl UiState {
                     if let Ok(latest) = self.core.analysis.latest.lock() {
                         for track in &mut rows.tracks {
                             if let Some(updated) = latest.get(&track.id).filter(|updated| {
-                                !track.analyzed
+                                (!track.analyzed || self.core.six_stems())
                                     && (track.content_hash.is_empty()
                                         || track.content_hash == updated.content_hash)
                             }) {
-                                *track = updated.clone();
+                                if self.core.six_stems() && !track.content_hash.is_empty() {
+                                    track.analyzed = updated.analyzed;
+                                    track.bpm = updated.bpm;
+                                    track.key = updated.key.clone();
+                                    track.camelot = updated.camelot.clone();
+                                    track.duration_ms = updated.duration_ms;
+                                } else {
+                                    *track = updated.clone();
+                                }
                             }
                         }
                     }

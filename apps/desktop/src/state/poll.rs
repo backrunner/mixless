@@ -82,6 +82,12 @@ impl UiState {
             changed = true;
         }
         changed |= self.poll_automix();
+        if (!self.automix_active || self.automix_waiting)
+            && !self.snapshot.automix_on
+            && self.snapshot.decks.iter().all(|d| !d.playing)
+        {
+            self.core.poll_stem_mode();
+        }
         let midi_commands = self
             .core
             .midi
@@ -100,13 +106,27 @@ impl UiState {
             filter.annotate(&mut snapshot);
         }
         if let Some(DragCtl::Knob {
-            ctl: KnobCtl::Stem(deck, stem),
+            ctl: KnobCtl::Stem(deck, stem) | KnobCtl::StemEq(deck, stem, _),
             ..
         }) = self.drag.as_ref()
             && (self.snapshot.deck(*deck).track_id != snapshot.deck(*deck).track_id
+                || self.snapshot.deck(*deck).six_stems_ready
+                    != snapshot.deck(*deck).six_stems_ready
                 || !snapshot.deck(*deck).stem_available(*stem))
         {
             self.end_drag();
+        }
+        for deck in [DeckId::A, DeckId::B] {
+            let rack = &mut self.racks[deck.index()];
+            let next = snapshot.deck(deck);
+            if self.snapshot.deck(deck).track_id != next.track_id
+                || self.snapshot.deck(deck).six_stems_ready != next.six_stems_ready
+            {
+                rack.hover = None;
+                rack.selected = mixless_protocol::StemKind::Vocals;
+            } else if next.stems_ready && !next.stem_available(rack.selected) {
+                rack.selected = mixless_protocol::StemKind::Vocals;
+            }
         }
         if self.automix_active {
             if let Some(deck) = super::automix::newly_playing_deck(&self.snapshot, &snapshot) {

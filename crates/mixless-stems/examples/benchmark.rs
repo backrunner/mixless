@@ -1,6 +1,8 @@
 //! Same native models and preprocessing as the desktop, bypassing audio caches.
 #[cfg(stems_ort)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     use std::{path::PathBuf, time::Instant};
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 3 {

@@ -77,9 +77,7 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
                 // Only a deliberate instrument-lane reduction counts here.
                 if (0.001..0.02).contains(&old)
                     && old < new * 0.25
-                    && p.stem_mix
-                        .as_ref()
-                        .is_some_and(|m| m.outgoing[2].sample(u) <= 0.5)
+                    && super::outgoing_backing(p, a, u) <= 0.5
                 {
                     under_voice += du;
                 }

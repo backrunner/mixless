@@ -5,7 +5,15 @@ mod navigation;
 impl UiState {
     pub(crate) fn knob_enabled(&self, ctl: KnobCtl) -> bool {
         match ctl {
-            KnobCtl::Stem(deck, stem) => self.deck(deck).stem_available(stem),
+            KnobCtl::Stem(deck, stem) => {
+                self.deck(deck).six_stems_ready == self.core.six_stems()
+                    && self.deck(deck).stem_available(stem)
+            }
+            KnobCtl::StemEq(deck, stem, _) => {
+                self.core.six_stems()
+                    && self.deck(deck).six_stems_ready
+                    && self.deck(deck).stem_available(stem)
+            }
             _ => true,
         }
     }
@@ -16,6 +24,7 @@ impl UiState {
         }
         let value = match ctl {
             KnobCtl::Stem(_, _) => 1.,
+            KnobCtl::StemEq(..) => 0.,
             KnobCtl::Master => 0.8,
             KnobCtl::MasterGain => 0.0,
             KnobCtl::MasterProcessor(p) => p.value(Default::default()),
@@ -59,12 +68,16 @@ impl UiState {
         if !self.knob_enabled(ctl) {
             return;
         }
+        if let KnobCtl::Stem(deck, stem) = ctl {
+            self.racks[deck.index()].selected = stem;
+        }
         let (min, max, _) = ctl.range();
         let val = self.knob_value(ctl).clamp(min, max);
         self.drag = Some(DragCtl::Knob {
             ctl,
             start_y: y,
             start_val: val,
+            moved: false,
         });
     }
 
@@ -151,7 +164,12 @@ impl UiState {
         });
     }
 
+    #[cfg(test)]
     pub fn drag_move(&mut self, x: f32, y: f32) {
+        self.drag_with_precision(x, y, false);
+    }
+
+    pub fn drag_with_precision(&mut self, x: f32, y: f32, fine: bool) {
         match self.drag.take() {
             Some(DragCtl::MasterEq { band, bounds }) => {
                 self.drag_master_eq(band, bounds, x, y);
@@ -161,20 +179,60 @@ impl UiState {
                 ctl,
                 start_y,
                 start_val,
+                moved,
             }) => {
                 if !self.knob_enabled(ctl) {
                     return;
                 }
                 let (min, max, step) = ctl.range();
-                let dv = ((start_y - y) / 120.0) * (max - min);
-                let v = (start_val + dv).clamp(min, max);
-                let v = (v / step).round() * step;
-                self.set_knob_value(ctl, v.clamp(min, max));
-                self.drag = Some(DragCtl::Knob {
-                    ctl,
-                    start_y,
-                    start_val,
-                });
+                if self.core.six_stems() && matches!(ctl, KnobCtl::Stem(..) | KnobCtl::StemEq(..)) {
+                    if !moved && (start_y - y).abs() < 3. {
+                        self.drag = Some(DragCtl::Knob {
+                            ctl,
+                            start_y,
+                            start_val,
+                            moved,
+                        });
+                        return;
+                    }
+                    // Accumulate unrounded travel. Shift can change while the
+                    // mouse is down without changing the current angle.
+                    let eq = matches!(ctl, KnobCtl::StemEq(..));
+                    let t = if eq {
+                        mixless_protocol::stem_eq_position(start_val)
+                    } else {
+                        start_val
+                    };
+                    let t = (t + (start_y - y) / if fine { 640. } else { 160. }).clamp(0., 1.);
+                    let raw = if eq {
+                        mixless_protocol::stem_eq_db(t)
+                    } else {
+                        t
+                    };
+                    let value = if eq && !fine && (t - 0.5).abs() < 0.018 {
+                        0.
+                    } else {
+                        (raw / step).round() * step
+                    };
+                    self.set_knob_value(ctl, value.clamp(min, max));
+                    self.drag = Some(DragCtl::Knob {
+                        ctl,
+                        start_y: y,
+                        start_val: raw,
+                        moved: true,
+                    });
+                } else {
+                    let dv = ((start_y - y) / 120.0) * (max - min);
+                    let v = (start_val + dv).clamp(min, max);
+                    let v = (v / step).round() * step;
+                    self.set_knob_value(ctl, v.clamp(min, max));
+                    self.drag = Some(DragCtl::Knob {
+                        ctl,
+                        start_y,
+                        start_val,
+                        moved: true,
+                    });
+                }
             }
             Some(DragCtl::Fader {
                 ctl,
@@ -302,7 +360,8 @@ impl UiState {
 
     pub fn knob_value(&self, ctl: KnobCtl) -> f32 {
         match ctl {
-            KnobCtl::Stem(d, stem) => self.deck(d).stem_gain[stem.index()],
+            KnobCtl::Stem(d, stem) => self.deck(d).stem_levels()[stem.index()],
+            KnobCtl::StemEq(d, stem, band) => self.deck(d).stem_eq_db[stem.index()][band.index()],
             KnobCtl::Master => self.snapshot.master,
             KnobCtl::MasterGain => self.snapshot.master_gain_db,
             KnobCtl::MasterProcessor(p) => p.value(self.snapshot.master_chain),
@@ -323,6 +382,12 @@ impl UiState {
             return;
         }
         match ctl {
+            KnobCtl::StemEq(deck, stem, band) => self.dispatch(Command::SetStemEq {
+                deck,
+                stem,
+                band,
+                db: v,
+            }),
             KnobCtl::Stem(deck, stem) => self.dispatch(Command::SetStemGain {
                 deck,
                 stem,

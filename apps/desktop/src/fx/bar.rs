@@ -11,7 +11,13 @@ use crate::{
 };
 
 impl UiState {
-    fn fx_slot(&self, cx: &mut gpui::Context<Self>, deck: DeckId, slot: usize) -> gpui::AnyElement {
+    pub(super) fn fx_slot(
+        &self,
+        cx: &mut gpui::Context<Self>,
+        deck: DeckId,
+        slot: usize,
+    ) -> gpui::AnyElement {
+        let rack = self.core.six_stems();
         let fx = self.fx[deck.index()][slot].clone();
         let on = fx.on;
         let held = self.momentary_fx_active(deck, slot);
@@ -34,10 +40,15 @@ impl UiState {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(14.))
+                .when(rack, |e| e.w(px(17.)).h(px(22.)))
+                .when(!rack, |e| e.size(px(14.)))
                 .rounded(px(3.))
-                .text_size(px(7.))
-                .text_color(theme::MUTED)
+                .text_size(px(if rack { 8. } else { 7. }))
+                .text_color(if rack {
+                    gpui::rgb(0xd5d1c8)
+                } else {
+                    theme::MUTED
+                })
                 .hover(|s| s.bg(theme::PANEL_RAISED))
                 .child(arrow_glyph);
             let state = cx.entity();
@@ -64,16 +75,30 @@ impl UiState {
                 .border_color(if active {
                     theme::with_alpha(dc, 0.65)
                 } else {
-                    theme::LINE.into()
+                    if rack {
+                        gpui::rgb(0x38383e).into()
+                    } else {
+                        theme::LINE.into()
+                    }
                 })
                 .bg(if active {
                     theme::with_alpha(dc, if held { 0.30 } else { 0.16 })
                 } else {
-                    theme::PANEL_INSET.into()
+                    if rack {
+                        gpui::rgb(0x101012).into()
+                    } else {
+                        theme::PANEL_INSET.into()
+                    }
                 })
-                .text_size(px(9.))
+                .text_size(px(if rack { 10. } else { 9. }))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(if active { dc } else { theme::MUTED })
+                .text_color(if active {
+                    dc
+                } else if rack {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                })
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .hover(|s| s.bg(theme::PANEL_RAISED))
@@ -98,29 +123,53 @@ impl UiState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(40.))
+                .w(px(if rack { 39. } else { 40. }))
                 .h(px(22.))
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if held {
-                    theme::with_alpha(theme::WARN, 0.75)
+                    theme::with_alpha(if rack { dc } else { theme::WARN }, 0.75)
                 } else {
-                    theme::LINE.into()
+                    if rack {
+                        gpui::rgb(0x38383e).into()
+                    } else {
+                        theme::LINE.into()
+                    }
                 })
                 .bg(if held {
-                    theme::with_alpha(theme::WARN, 0.24)
+                    theme::with_alpha(if rack { dc } else { theme::WARN }, 0.24)
                 } else {
-                    theme::PANEL_INSET.into()
+                    if rack {
+                        gpui::rgb(0x101012).into()
+                    } else {
+                        theme::PANEL_INSET.into()
+                    }
                 })
-                .text_size(px(8.))
+                .text_size(px(if rack { 9. } else { 8. }))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(if held { theme::WARN } else { theme::MUTED })
+                .text_color(if held {
+                    if rack { dc } else { theme::WARN }
+                } else if rack {
+                    gpui::rgb(0xb3b0aa)
+                } else {
+                    theme::MUTED
+                })
                 .hover(|s| s.bg(theme::PANEL_RAISED))
                 .on_mouse_down(MouseButton::Left, down)
                 .child("HOLD")
         };
 
+        let ctl = KnobCtl::FxMix(deck, slot);
+        let key = ctl.element_key();
+        let inspected = rack && self.rack_inspect(deck) == Some(key);
         let mix = gpui::div()
+            .id(("rack-fx-mix", key))
+            .when(rack, |el| {
+                el.on_hover(cx.listener(move |s, hover: &bool, _, cx| {
+                    s.rack_hover(deck, key, *hover);
+                    cx.notify();
+                }))
+            })
             .flex()
             .when(deck == DeckId::B, |el| el.flex_row_reverse())
             .flex_1()
@@ -130,22 +179,34 @@ impl UiState {
             .child(
                 gpui::div()
                     .flex_none()
-                    .text_size(px(7.))
+                    .text_size(px(if rack { 9. } else { 7. }))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(if automated {
+                    .text_color(if inspected {
+                        theme::TEXT
+                    } else if automated {
                         theme::LED_GREEN
                     } else {
-                        theme::MUTED
+                        if rack {
+                            gpui::rgb(0xaaa69f)
+                        } else {
+                            theme::MUTED
+                        }
                     })
-                    .child(if automated { "AUTO" } else { "MIX" }),
+                    .child(if inspected {
+                        format!("{:.0}%", fx.mix * 100.)
+                    } else if automated {
+                        "AUTO".into()
+                    } else {
+                        "MIX".into()
+                    }),
             )
             .child(gpui::div().flex_none().child(knob(
                 KnobSpec {
-                    ctl: KnobCtl::FxMix(deck, slot),
+                    ctl,
                     value: fx.mix,
                     min: 0.0,
                     max: 1.0,
-                    diameter: 18.0,
+                    diameter: if rack { 19. } else { 18. },
                     color: if active { dc } else { gpui::rgb(0x5a5a60) },
                     label: "",
                     bipolar: false,
@@ -159,21 +220,50 @@ impl UiState {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .gap_1()
-            .h(px(60.))
-            .px(px(6.))
-            .py_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(if active {
-                theme::with_alpha(dc, 0.50)
-            } else {
-                theme::LINE_SOFT.into()
-            })
-            .bg(if active {
-                theme::with_alpha(gpui::rgb(0x0a0a0c), 0.9)
-            } else {
-                theme::PANEL_INSET.into()
+            .map(|el| {
+                if rack {
+                    el.gap(px(6.))
+                        .h_full()
+                        .relative()
+                        .px(px(6.))
+                        .py(px(5.))
+                        .when(slot != 0, |el| {
+                            if deck == DeckId::A {
+                                el.border_l_1()
+                            } else {
+                                el.border_r_1()
+                            }
+                        })
+                        .border_color(theme::PANEL_INSET)
+                        .when(active, |el| {
+                            el.bg(theme::with_alpha(dc, 0.045)).child(
+                                gpui::div()
+                                    .absolute()
+                                    .left(px(7.))
+                                    .right(px(7.))
+                                    .bottom_0()
+                                    .h(px(1.))
+                                    .bg(dc),
+                            )
+                        })
+                } else {
+                    el.gap_1()
+                        .h(px(60.))
+                        .px(px(6.))
+                        .py_1()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if active {
+                            theme::with_alpha(dc, 0.50)
+                        } else {
+                            theme::LINE_SOFT.into()
+                        })
+                        .bg(if active {
+                            theme::with_alpha(gpui::rgb(0x0a0a0c), 0.9)
+                        } else {
+                            theme::PANEL_INSET.into()
+                        })
+                }
             })
             .child(
                 gpui::div()
@@ -181,7 +271,7 @@ impl UiState {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap(px(if rack { 2. } else { 4. }))
                     .when(deck == DeckId::B, |el| el.flex_row_reverse())
                     .child(arrow(cx, -1))
                     .child(kind_btn)
@@ -193,20 +283,16 @@ impl UiState {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap(px(if rack { 2. } else { 4. }))
                     .when(deck == DeckId::B, |el| el.flex_row_reverse())
                     .child(mix)
-                    .child(div_fx_edit(deck, slot, cx))
+                    .child(div_fx_edit(deck, slot, rack, cx))
                     .child(hold),
             )
             .into_any_element()
     }
 
-    pub fn render_fxbar(
-        &self,
-        cx: &mut gpui::Context<Self>,
-        _center_width: f32,
-    ) -> gpui::AnyElement {
+    pub(super) fn render_four_fxbar(&self, cx: &mut gpui::Context<Self>) -> gpui::AnyElement {
         let live = crate::fx::activity::active(&self.snapshot);
         let ch_a = {
             let dc = theme::deck_color(DeckId::A);
@@ -290,13 +376,28 @@ impl UiState {
     }
 }
 
-fn div_fx_edit(deck: DeckId, slot: usize, cx: &mut gpui::Context<UiState>) -> gpui::AnyElement {
+fn div_fx_edit(
+    deck: DeckId,
+    slot: usize,
+    rack: bool,
+    cx: &mut gpui::Context<UiState>,
+) -> gpui::AnyElement {
     gpui::div()
         .id(("fx-edit", deck.index() * 8 + slot))
-        .text_size(px(9.))
-        .text_color(theme::MUTED)
+        .when(rack, |el| {
+            el.flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(17.))
+                .h(px(22.))
+                .text_size(px(12.))
+                .text_color(gpui::rgb(0xaaa69f))
+        })
+        .when(!rack, |el| {
+            el.text_size(px(9.)).text_color(theme::MUTED).px_1()
+        })
         .cursor_pointer()
-        .px_1()
         .child("⋯")
         .on_click(cx.listener(move |s, _, _, cx| {
             s.end_drag();

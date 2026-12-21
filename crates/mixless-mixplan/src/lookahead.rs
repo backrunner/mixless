@@ -36,6 +36,8 @@ impl Planner {
         incoming_exit_cues: &[Cue],
         following_entry_cues: &[Cue],
     ) -> MixPlan {
+        // Stale evidence from a preceding mode cannot influence this departure.
+        let following = following.filter(|track| self.options.accepts(track));
         let tracks: Vec<_> = [Some(ctx.outgoing), Some(ctx.incoming), following]
             .into_iter()
             .flatten()

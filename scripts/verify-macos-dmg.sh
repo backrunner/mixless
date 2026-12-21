@@ -52,6 +52,7 @@ binary = app / "Contents/MacOS/mixless"
 with (app / "Contents/Info.plist").open("rb") as source:
     info = plistlib.load(source)
 assert info["LSMinimumSystemVersion"] == "12.0", info["LSMinimumSystemVersion"]
+assert info["LSEnvironment"]["ORT_DISABLE_TELEMETRY"] == "1"
 architectures = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
 assert set(architectures) == {"arm64", "x86_64"}, architectures
 for architecture in architectures:

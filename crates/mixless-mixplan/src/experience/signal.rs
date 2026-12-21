@@ -27,6 +27,9 @@ pub(crate) fn measure_reference(t: &TrackAnalysis) -> Option<f32> {
         .frames
         .iter()
         .map(|f| {
+            if let Some(power) = f.power.as_ref() {
+                return (0..3).map(|b| power.projected(b, [1.; 6])).sum();
+            }
             f.band_db
                 .iter()
                 .flatten()
@@ -184,6 +187,14 @@ impl<'a> Sampler<'a> {
         u: f32,
         fader: f32,
     ) -> Option<Sample> {
+        if self.plan.six_stem_mix.is_some() {
+            let s = crate::six::signal::measure(self.plan, t, side, u);
+            return Some(Sample {
+                raw: s.dry,
+                heard: s.heard,
+                voice: s.voice,
+            });
+        }
         let d = &mut self.decks[side];
         let source = if side == 0 && !self.plan.outgoing_source.nodes.is_empty()
             || side == 1 && !self.plan.incoming_source.nodes.is_empty()

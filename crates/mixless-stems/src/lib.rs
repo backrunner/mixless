@@ -1,5 +1,9 @@
 //! Offline native inference. Never call from the UI or audio callback.
 mod cache;
+#[cfg(stems_ort)]
+mod deformer;
+pub mod six;
+pub use mixless_protocol::StemModel;
 mod codec;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod coreml;
@@ -10,6 +14,8 @@ mod mlx_graph;
 mod models;
 #[cfg(stems_ort)]
 mod notes;
+#[cfg(stems_ort)]
+mod pipeline;
 mod playback;
 mod portable;
 mod priority;
@@ -17,6 +23,16 @@ mod processor;
 mod resample;
 #[cfg(stems_ort)]
 mod resources;
+#[cfg(stems_ort)]
+pub use resources::{recommendation, six_stems_supported};
+#[cfg(not(stems_ort))]
+pub fn six_stems_supported() -> bool {
+    false
+}
+#[cfg(not(stems_ort))]
+pub fn recommendation(_: f32) -> StemModel {
+    StemModel::Four
+}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod runtime;
 #[cfg(stems_ort)]
@@ -29,9 +45,25 @@ mod storage;
 #[cfg(stems_ort)]
 mod worker;
 pub use evidence::VERSION;
-pub use portable::FILES as PORTABLE_FILES;
+pub use portable::{FILES as PORTABLE_FILES, SIX_FILES as SIX_PORTABLE_FILES};
 pub use processor::Processor;
-pub use storage::{StorageFormat, STORAGE_VERSION};
+pub use storage::{StorageFormat, SIX_STORAGE_VERSION, STORAGE_VERSION};
+
+/// Suppress the native ORT uploader before the first environment is created.
+/// The runtime API alone acts too late to prevent startup and shutdown work.
+/// Launch Services and Cargo set this for the bundle and test harnesses.
+/// Directly invoked binaries must do it themselves.
+///
+/// # Safety
+/// Call at process entry, before starting any threads or using ONNX Runtime.
+/// Never change the environment from a model worker.
+pub unsafe fn disable_inference_telemetry() {
+    #[cfg(stems_ort)]
+    if std::env::var("ORT_DISABLE_TELEMETRY").as_deref() != Ok("1") {
+        // SAFETY: the caller guarantees single-threaded process startup.
+        unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
+    }
+}
 
 /// False on Intel macOS: no ONNX Runtime build exists for
 /// x86_64-apple-darwin, so separation jobs fail there — cached stems and
@@ -126,6 +158,9 @@ fn run_verification_smoke(inference: &mut Inference) -> Result<()> {
 }
 
 pub fn is_current(analysis: &mixless_protocol::StemAnalysis) -> bool {
+    if analysis.version == six::VERSION {
+        return six::compatible(analysis);
+    }
     analysis.version == VERSION
         && analysis.separator_sha256 == models::SEPARATOR_HASH
         && analysis.notes_sha256 == models::NOTES_HASH
@@ -135,6 +170,9 @@ pub fn is_current(analysis: &mixless_protocol::StemAnalysis) -> bool {
 /// v2 adds bass PCM, but preserves the v1 combined-instrument measurements.
 /// Rebuilding PCM must not apply those measurements to adjusted bars twice.
 pub fn compatible_evidence(analysis: &mixless_protocol::StemAnalysis) -> bool {
+    if analysis.version == six::VERSION {
+        return six::compatible(analysis);
+    }
     matches!(analysis.version, 1 | 2)
         && analysis.separator_sha256 == models::SEPARATOR_HASH
         && analysis.notes_sha256 == models::NOTES_HASH
@@ -158,6 +196,12 @@ pub enum Error {
     Wav(#[from] hound::Error),
     #[error("{0}")]
     Model(String),
+    #[error("Cached stem audio failed verification")]
+    DamagedAudio,
+    #[error("Metal inference failed: {0}")]
+    Accelerator(String),
+    #[error("Insufficient resources for the selected stem model")]
+    Capacity(StemModel),
     #[error("Analysis cancelled")]
     Cancelled,
 }

@@ -184,6 +184,7 @@ pub(super) fn arrange(core: &Arc<AppCore>, playlist: Vec<TrackId>) -> Vec<TrackI
         // Score the transitions the set will really play.
         let options = mixless_mixplan::PlannerOptions {
             harmonic_key_shift: true,
+            six_stems: core.six_stems(),
             stem_playback: known
                 .iter()
                 .all(|i| stem_playback_ready(&core, prepared[*i].as_ref().unwrap())),
@@ -223,7 +224,11 @@ pub(super) fn arrange(core: &Arc<AppCore>, playlist: Vec<TrackId>) -> Vec<TrackI
             }
             return;
         }
-        let cache_key = stable()
+        // A terminal failure can unblock playback, but a partial six-stem
+        // forecast must not become a persistent order.
+        let persistent =
+            !options.six_stems || options.stem_playback || !core.settings.get().deep_analysis;
+        let cache_key = (stable() && persistent)
             .then(|| {
                 let tracks: Vec<_> = prepared.iter().flatten().cloned().collect();
                 super::order_cache::key(&tracks, &options).ok()
@@ -252,7 +257,7 @@ pub(super) fn arrange(core: &Arc<AppCore>, playlist: Vec<TrackId>) -> Vec<TrackI
                 .store(false, Ordering::Release);
             job.lookup_done.store(true, Ordering::Release);
         }
-        let pairs = (!hit)
+        let pairs = (!hit && persistent)
             .then(|| {
                 let tracks: Vec<_> = prepared.iter().flatten().cloned().collect();
                 super::pair_cache::Pairs::load(&core.library, &tracks, &options)

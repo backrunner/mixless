@@ -177,6 +177,7 @@ pub(crate) fn app_core_with_session(session: crate::downgrade::Session) -> Arc<A
             )
             .with_bundled_models(bundled_models());
             processor.set_storage_format(initial.stem_storage);
+            processor.set_six_stem_fast(initial.six_stem_fast);
             processor
         }),
         shutting_down: false.into(),
@@ -194,6 +195,7 @@ pub(crate) fn app_core_with_session(session: crate::downgrade::Session) -> Arc<A
         library_notice: None,
         update: Mutex::new(None),
     });
+    core.init_stem_mode(initial.six_stems);
     core.attach_controller_runtime();
     core
 }
@@ -233,6 +235,7 @@ pub enum DragCtl {
         ctl: KnobCtl,
         start_y: f32,
         start_val: f32,
+        moved: bool,
     },
     Fader {
         ctl: FaderCtl,
@@ -274,6 +277,7 @@ pub enum DragCtl {
 #[derive(Clone, Copy, Debug)]
 pub enum KnobCtl {
     Stem(DeckId, mixless_protocol::StemKind),
+    StemEq(DeckId, mixless_protocol::StemKind, EqBand),
     Master,
     MasterGain,
     MasterProcessor(crate::master::MasterParam),
@@ -299,7 +303,8 @@ impl KnobCtl {
         use crate::fx::FxParam;
         use crate::master::MasterParam;
         match self {
-            KnobCtl::Stem(d, s) => 1 + d.index() * 4 + s.index(),
+            KnobCtl::Stem(d, s) => 1 + d.index() * 6 + s.index(),
+            KnobCtl::StemEq(d, s, b) => 190 + (d.index() * 6 + s.index()) * 3 + b.index(),
             KnobCtl::Master => 16,
             KnobCtl::MasterGain => 17,
             KnobCtl::Key(d) => 18 + d.index(),
@@ -350,6 +355,7 @@ impl KnobCtl {
     pub fn range(self) -> (f32, f32, f32) {
         match self {
             KnobCtl::Stem(_, _) => (0., 1., 0.01),
+            KnobCtl::StemEq(..) => (-12., 3., 0.1),
             KnobCtl::Master => (0.0, 1.0, 0.01),
             KnobCtl::MasterGain => (-12.0, 12.0, 0.1),
             KnobCtl::MasterProcessor(_) => (0., 1., 0.001),
@@ -443,6 +449,7 @@ pub struct UiState {
     pub busy: bool,
     pub picker_open: bool,
     pub show_fx: bool,
+    pub(crate) racks: [crate::fx::rack::DeckRack; 2],
     pub wave_layout: WaveLayout,
     pub fx: [[FxState; FxSlot::INSERTS.len()]; 2],
     pub fx_editor: Option<(DeckId, usize)>,
@@ -464,7 +471,7 @@ pub struct UiState {
     pub cue_role_editor: [Option<(usize, TrackId)>; 2],
     transport_press: Option<transport::TransportPress>,
     pub drag: Option<DragCtl>,
-    pub pending_drag: Option<(f32, f32)>,
+    pub pending_drag: Option<(f32, f32, bool)>,
     pub(super) wheel_scrub: Option<(DeckId, std::time::Instant)>,
     /// `(deck, slot, was_on)` for the FX button currently held by the mouse.
     /// The root mouse-up capture restores `was_on` even when the pointer leaves
@@ -571,6 +578,7 @@ impl UiState {
             busy: false,
             picker_open: false,
             show_fx: true,
+            racks: Default::default(),
             wave_layout: WaveLayout::Top,
             fx: [
                 mixless_protocol::default_fx(),

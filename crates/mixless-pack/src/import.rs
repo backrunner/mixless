@@ -70,7 +70,7 @@ pub fn import(
             }
             validate_record(&record)?;
             progress(format!(
-                "Restoring {} · {}",
+                "Restoring {}  {}",
                 report.tracks + 1,
                 record.track.title
             ));
@@ -87,14 +87,16 @@ pub fn import(
                 .map_or(record.track.duration_ms as f32 / 1000., |(_, a)| {
                     a.duration_sec
                 });
-            if entry
-                .stems
-                .as_ref()
-                .is_some_and(|s| s.len() != 4 && s.len() != 5)
-            {
+            if entry.stems.as_ref().is_some_and(|s| {
+                if record.six_stems {
+                    s.len() != 6
+                } else {
+                    !matches!(s.len(), 4 | 5)
+                }
+            }) {
                 return Err(Error::Invalid("Invalid stem cache file count".into()));
             }
-            if let Some(cached) = entry.stems.as_ref().filter(|s| s.len() == 5) {
+            if let Some(cached) = entry.stems.as_ref().filter(|s| s.len() != 4) {
                 if cached[0].size > 64 * 1024 * 1024 {
                     return Err(Error::Invalid("Stem metadata exceeds 64 MiB".into()));
                 }
@@ -102,22 +104,46 @@ pub fn import(
                 fs::create_dir(&cache)?;
                 extract_file(&mut pack, &cached[0], &cache.join("analysis.json"), &active)?;
                 let names = Processor::portable_files(&cache)?;
+                if names.len() != cached.len() {
+                    return Err(Error::Invalid(
+                        "Stem layout does not match the analysis".into(),
+                    ));
+                }
                 for (blob, name) in cached[1..].iter().zip(&names[1..]) {
                     extract_file(&mut pack, blob, &cache.join(name), &active)?;
                 }
                 Processor::validate_portable_cache(&cache, duration, &active)?;
-                let evidence = serde_json::from_slice(&fs::read(cache.join("analysis.json"))?)?;
+                let evidence: mixless_protocol::StemAnalysis =
+                    serde_json::from_slice(&fs::read(cache.join("analysis.json"))?)?;
+                if record.six_stems != (evidence.version == mixless_stems::six::VERSION) {
+                    return Err(Error::Invalid(
+                        "Package contains mismatched stem layouts".into(),
+                    ));
+                }
                 if let Some((_, analysis)) = &mut record.analysis {
-                    analysis.stems = Some(evidence);
+                    if record.six_stems
+                        && analysis.stems.as_ref().is_some_and(|source| {
+                            source.separator_sha256 != evidence.separator_sha256
+                                || source.notes_sha256 != evidence.notes_sha256
+                                || source.version != evidence.version
+                        })
+                    {
+                        return Err(Error::Invalid(
+                            "Package stem model differs from its track analysis".into(),
+                        ));
+                    }
+                    // A basic-only record still needs its notes and bar
+                    // weights enhanced on first preparation.
+                    if !record.six_stems || analysis.stems.is_some() {
+                        analysis.stems = Some(evidence);
+                    }
                 }
                 report.stems += 1;
             } else {
-                // Legacy three-lane PCM is regenerated. Keep its evidence so
-                // the background upgrade cannot weight adjusted bars twice.
-                if entry.stems.is_none() {
-                    if let Some((_, analysis)) = &mut record.analysis {
-                        analysis.stems = None;
-                    }
+                // Keep v1 measurements until the PCM upgrade adds bass.
+                // Discarding them would weight the same bars twice.
+                if let (None, Some((_, analysis))) = (&entry.stems, &mut record.analysis) {
+                    analysis.stems = None;
                 }
                 report.without_stems += 1;
             }
@@ -152,7 +178,7 @@ pub fn import(
         } else {
             None
         };
-        if entry.stems.as_ref().is_some_and(|s| s.len() == 5) {
+        if entry.stems.as_ref().is_some_and(|s| s.len() != 4) {
             stems.install_portable_cache(
                 &library.stem_hash(Path::new(&record.track.path))?,
                 *duration,

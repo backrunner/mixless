@@ -15,6 +15,15 @@ pub struct ControllerAudioRestore {
     pub suggested: AudioConfig,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SixStemModel {
+    #[default]
+    #[serde(rename = "deformer_s")]
+    DeFormerS,
+    #[serde(rename = "deformer_m")]
+    DeFormerM,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -29,6 +38,9 @@ pub struct Settings {
     pub library_selection_saved: bool,
     pub fx_auto_fade: bool,
     pub deep_analysis: bool,
+    pub six_stems: bool,
+    pub six_stem_model: SixStemModel,
+    pub six_stem_fast: bool,
     pub stem_storage: mixless_stems::StorageFormat,
     pub quantize: bool,
     pub filter_resonance: bool,
@@ -64,6 +76,9 @@ impl Default for Settings {
             library_selection_saved: false,
             fx_auto_fade: true,
             deep_analysis: true,
+            six_stems: false,
+            six_stem_model: SixStemModel::DeFormerS,
+            six_stem_fast: false,
             stem_storage: mixless_stems::StorageFormat::Wav,
             quantize: true,
             filter_resonance: true,
@@ -244,6 +259,8 @@ mod tests {
         assert_eq!(settings.jog_sensitivity, 1.);
         assert_eq!(settings.deck_elapsed, [false; 2]);
         assert_eq!(settings.stem_storage, mixless_stems::StorageFormat::Wav);
+        assert_eq!(settings.six_stem_model, SixStemModel::DeFormerS);
+        assert!(!settings.six_stem_fast);
         assert_eq!(settings.cue_mix, 0.);
         assert!(settings.fx_auto_fade);
         assert!(settings.automix_follow_playlist);
@@ -318,5 +335,23 @@ mod tests {
         assert!(invalid.update(|s| s.show_fx = false).is_err());
         assert!(invalid.get().show_fx);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn choosing_six_is_separate_from_existing_analysis_preferences() {
+    for enabled in [true, false] {
+        let old: Settings =
+            serde_json::from_value(serde_json::json!({"deep_analysis":enabled})).unwrap();
+        assert_eq!(old.deep_analysis, enabled);
+        assert!(!old.six_stems);
+        let updated = Settings {
+            six_stems: true,
+            ..old
+        };
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&serde_json::to_vec(&updated).unwrap()).unwrap(),
+            updated
+        );
     }
 }

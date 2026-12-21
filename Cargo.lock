@@ -3616,6 +3616,7 @@ name = "mixless-desktop"
 version = "0.2.0"
 dependencies = [
  "async-channel",
+ "blake3",
  "dirs 7.0.0",
  "fs2",
  "gpui",
@@ -3767,6 +3768,7 @@ dependencies = [
  "libc",
  "libflac-sys",
  "libloading 0.9.1",
+ "matrixmultiply",
  "mixless-engine",
  "mixless-library",
  "mixless-net",

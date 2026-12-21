@@ -2,6 +2,7 @@
 use super::*;
 use meter::{Meter, Reading};
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Preview {
     pub readings: Vec<Reading>,
     pub history: Vec<Reading>,
@@ -9,10 +10,38 @@ pub(super) struct Preview {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Output {
     pub levels: Vec<meter::Metric>,
     pub bands: Vec<[f64; 3]>,
     pub step_lag: usize,
+}
+
+/// The uncorrected mix and the reference depend on the same pinned inputs
+/// but have independent DSP state. Share the deadline, source and edit guards
+/// and return the spare CPU permit before the first validation render.
+pub(super) fn initial(
+    dense: &DensePlan,
+    guard: &mut Guard<'_>,
+    spare: Option<mixless_protocol::BackgroundCpuPermit<'_>>,
+) -> Option<(Preview, Preview)> {
+    let preview = |reference| render(dense, guard.slots, guard.shared, reference, guard);
+    if let Some(_permit) = spare {
+        let pair = std::thread::scope(|scope| {
+            let helper = std::thread::Builder::new()
+                .name("six-gain-reference".into())
+                .spawn_scoped(scope, || preview(true))
+                .ok()?;
+            let base = preview(false);
+            Some((base, helper.join().ok().flatten()))
+        });
+        if let Some((base, reference)) = pair {
+            guard.paired_preview_sec = guard.began.elapsed().as_secs_f32();
+            return Some((base?, reference?));
+        }
+    }
+    // Four stems, a busy host or a failed thread launch.
+    Some((preview(false)?, preview(true)?))
 }
 
 pub(super) fn render(
@@ -36,9 +65,9 @@ pub(super) fn render(
     );
     for (d, source) in slots.into_iter().enumerate() {
         let slot = &dest.decks[d];
-        let audio = source.buffer.lock().ok()?.clone()?;
+        let audio = &guard.sources.audio[d];
         *slot.buffer.lock().ok()? = Some(audio.clone());
-        *slot.stems.lock().ok()? = source.stems.lock().ok()?.clone();
+        *slot.stems.lock().ok()? = guard.sources.stems[d].clone();
         *slot.beat_grid.lock().ok()? = source.beat_grid.lock().ok()?.clone();
         slot.frames.store(audio.frames, Ordering::Relaxed);
         slot.src_sr.store(audio.sample_rate, Ordering::Relaxed);
@@ -69,11 +98,23 @@ pub(super) fn render(
             slot.eq_db[i].store(source.eq_db[i].load(Ordering::Relaxed), Ordering::Relaxed);
             slot.eq_kill[i].store(source.eq_kill[i].load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        for i in 0..4 {
+        for i in 0..6 {
             slot.stem_gain[i].store(
                 source.stem_gain[i].load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
+            slot.stem_muted[i].store(
+                source.stem_muted[i].load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            for b in 0..3 {
+                slot.stem_eq_centi[i][b].store(
+                    source.stem_eq_centi[i][b].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        for i in 0..4 {
             let saved = source.inserts[i].save();
             slot.inserts[i].revision.store(
                 source.inserts[i].revision.load(Ordering::Acquire),
@@ -105,7 +146,7 @@ pub(super) fn render(
         // planned FX and every strategy decision remain identical.
         for point in &mut preview.points {
             for deck in &mut point.decks {
-                deck.stems = deck.stems.map(|_| [1000; 4]);
+                deck.stems = deck.stems.map(|_| [1000; 6]);
                 deck.eq = [9600; 3];
                 deck.filter = 500;
                 deck.compensation = 0;

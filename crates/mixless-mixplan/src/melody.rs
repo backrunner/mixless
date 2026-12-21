@@ -334,7 +334,7 @@ pub(crate) fn preserved_for_shape(
 /// Verify the audible envelope after crossfader routing and gain compensation,
 /// including legacy stem arrangements that did not use this fitter.
 pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<'_>) -> bool {
-    let Some(mix) = &p.stem_mix else {
+    let (Some(out), Some(input)) = (p.stem_lines(false), p.stem_lines(true)) else {
         return true;
     };
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
@@ -346,14 +346,14 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
             0,
             ctx.outgoing,
             &p.outgoing_source,
-            &mix.outgoing[2],
+            &out[2],
             &p.lanes.gain_a,
         ),
         (
             1,
             ctx.incoming,
             &p.incoming_source,
-            &mix.incoming[2],
+            &input[2],
             &p.lanes.gain_b,
         ),
     ] {
@@ -372,6 +372,7 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
             let x = (xf + 1.) * 0.5;
             let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
             let s = ss(stem, &mut hints[1], u, br);
+            let s = crate::six::signal::backing_gain(p, t, d == 1, u, s);
             if s == 0. || fader == 0. {
                 return 0.;
             }

@@ -16,8 +16,8 @@ impl Render for UiState {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let draw_started = crate::performance::begin();
         let active_decks = self.snapshot.decks.iter().filter(|d| d.playing).count();
-        if let Some((x, y)) = self.pending_drag.take() {
-            self.drag_move(x, y);
+        if let Some((x, y, fine)) = self.pending_drag.take() {
+            self.drag_with_precision(x, y, fine);
         }
         self.poll();
         if window.focused(cx).is_none()
@@ -28,7 +28,8 @@ impl Render for UiState {
         if self.package.export_open && !self.package.focus.contains_focused(window, cx) {
             self.package.focus.focus(window, cx);
         }
-        if self.needs_continuous_repaint() {
+        let moving = self.show_fx && self.advance_racks();
+        if moving || self.needs_continuous_repaint() {
             window.request_animation_frame();
         }
         // Register global drag capture during this canvas's paint phase.
@@ -48,8 +49,11 @@ impl Render for UiState {
                     drag_state.update(cx, |state, _cx| {
                         if state.drag.is_some() {
                             if ev.dragging() {
-                                state.pending_drag =
-                                    Some((ev.position.x.into(), ev.position.y.into()));
+                                state.pending_drag = Some((
+                                    ev.position.x.into(),
+                                    ev.position.y.into(),
+                                    ev.modifiers.shift,
+                                ));
                             } else {
                                 state.end_drag();
                             }
@@ -64,7 +68,11 @@ impl Render for UiState {
                     release_state.update(cx, |state, cx| {
                         let was_dragging = state.drag.is_some();
                         if was_dragging {
-                            state.drag_move(ev.position.x.into(), ev.position.y.into());
+                            state.drag_with_precision(
+                                ev.position.x.into(),
+                                ev.position.y.into(),
+                                ev.modifiers.shift,
+                            );
                             state.end_drag();
                         }
                         let ended_momentary = state.end_momentary_fx();

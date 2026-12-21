@@ -1513,6 +1513,7 @@ pub(super) fn direct(
     let mut plan = MixPlan {
         source_sample_rates: [a.sample_rate, b.sample_rate],
         stem_mix: None,
+        six_stem_mix: None,
         stages,
         summary: Some(MixPlanSummary {
             pair: (a.track_id, b.track_id),
@@ -1871,7 +1872,7 @@ pub(super) fn direct(
         crate::stem_mix::separate_tonal(&mut plan).or_else(|| miss!())?;
     }
     if stem_pair && !composed {
-        crate::stem_mix::arrange(ctx, &mut plan, true);
+        options.arrange_stems(ctx, &mut plan);
     }
     if composition_candidate && !composed && crate::level::worst_dip(&plan, a, b) > 9. {
         return miss!();
@@ -1917,7 +1918,7 @@ pub(super) fn direct(
         }
         // The stem that identifies the track may leave well before the last
         // residual lane. Charge that lost residence, not just nominal time.
-        let heard_exit = crate::experience::foreground_exit(&plan);
+        let heard_exit = crate::experience::foreground_exit(&plan, a);
         let lost = crate::drops::brief(a, heard_exit, options.outgoing_entry_sec)
             - crate::drops::brief(a, end, options.outgoing_entry_sec);
         if let Some(summary) = &mut plan.summary {

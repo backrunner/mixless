@@ -63,7 +63,7 @@ fn notes(t: &TrackAnalysis) -> Vec<StemNote> {
     for note in s
         .notes
         .iter()
-        .filter(|n| n.stem == StemKind::Instruments && n.confidence >= 0.5)
+        .filter(|n| matches!(n.stem, StemKind::Instruments | StemKind::Keys) && n.confidence >= 0.5)
     {
         let Some(pulse) = pulse(t, note.start_sec) else {
             return vec![];

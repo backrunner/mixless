@@ -60,7 +60,7 @@ fn step(
     let fragment = crate::experience::vocal_fragment(&plan, b);
     Step {
         fragment,
-        rushed: crate::drops::brief(a, crate::experience::foreground_exit(&plan), entry) > 0.1,
+        rushed: crate::drops::brief(a, crate::experience::foreground_exit(&plan, a), entry) > 0.1,
         emergency: unavailable
             || plan.failure_reason.is_some()
             || crate::experience::needs_repair(&plan, a, b)

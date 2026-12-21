@@ -73,6 +73,7 @@ fn base() -> MixPlan {
 
 fn restore(t: &TrackAnalysis, p: &mut MixPlan, manual: f32) {
     let planner = Planner::with_options(crate::PlannerOptions {
+        six_stems: t.stems.as_ref().is_some_and(|s| s.six_lanes()),
         harmonic_key_shift: true,
         stem_playback: true,
         ..Default::default()
@@ -125,6 +126,69 @@ fn solo_recovery_preserves_overlap_and_finishes_with_neutral_controls() {
         let seconds = p.clock.sample(pair[1].0) - p.clock.sample(pair[0].0);
         assert!((pair[1].1 - pair[0].1).abs() <= seconds + 1e-5);
     }
+}
+
+fn six_source() -> TrackAnalysis {
+    let mut t = source();
+    let s = t.stems.as_mut().unwrap();
+    s.version = StemAnalysis::SIX_VERSION;
+    for f in &mut s.frames {
+        f.power = Some(Box::default());
+    }
+    assert!(s.valid(t.duration_sec));
+    t
+}
+
+#[test]
+fn solo_masks_remain_in_the_six_stem_mixer_and_wait_for_a_flat_incoming_deck() {
+    let t = six_source();
+    for existing in [false, true] {
+        let mut p = base();
+        if existing {
+            let mut mix = crate::six::unity();
+            mix.incoming[StemKind::Keys.index()] = Polyline {
+                nodes: vec![(0., 0.), (2., 1.)],
+            };
+            p.six_stem_mix = Some(Box::new(mix));
+        }
+        restore(&t, &mut p, 0.);
+        assert_eq!(p.incoming_offset_end.pitch_semitones, 0.);
+        assert!(p.requires_stems && p.stem_mix.is_none());
+        let incoming = p.stem_lines(true).unwrap();
+        let end = p.clock.nodes.last().unwrap().0;
+        for stem in StemKind::MIXER {
+            let line = &incoming[stem.index()];
+            assert_eq!(line.sample(end), 1.);
+            assert_eq!(
+                line.nodes.iter().any(|&(u, v)| u > 4. && v < 0.99),
+                !matches!(stem, StemKind::Drums | StemKind::Sfx)
+            );
+        }
+        if existing {
+            assert_eq!(incoming[StemKind::Keys.index()].sample(1.), 0.5);
+        }
+    }
+    let mut p = base();
+    let mut mix = crate::six::unity();
+    mix.incoming[StemKind::Sfx.index()] = Polyline::constant(0.4);
+    p.six_stem_mix = Some(Box::new(mix));
+    restore(&t, &mut p, 0.);
+    assert_eq!(p.t_end_b, 8.);
+    assert!(p.stem_mix.is_none());
+}
+
+#[test]
+fn a_sustained_key_can_veto_a_multi_semitone_move() {
+    let mut t = six_source();
+    assert!(window::find(&t, 10., 60., 1., 2.).is_some());
+    t.stems.as_mut().unwrap().notes.push(StemNote {
+        stem: StemKind::Keys,
+        start_sec: 16.,
+        end_sec: 48.,
+        midi: 60,
+        confidence: 0.9,
+    });
+    assert!(window::find(&t, 10., 60., 1., 2.).is_none());
 }
 
 #[test]

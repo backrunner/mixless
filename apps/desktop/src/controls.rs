@@ -281,7 +281,13 @@ pub fn knob_with_enabled(
         })
 }
 
-fn paint_knob(window: &mut Window, bounds: Bounds<Pixels>, t: f32, bipolar: bool, color: Rgba) {
+pub(crate) fn paint_knob(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    t: f32,
+    bipolar: bool,
+    color: Rgba,
+) {
     // Flat modern style: crisp filled discs and clean arcs read far better at
     // small sizes than layered faux-3D highlights, which blur on 1x displays.
     let cx = pf(bounds.origin.x) + pf(bounds.size.width) / 2.0;

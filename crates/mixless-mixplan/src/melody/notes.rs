@@ -69,7 +69,7 @@ pub(crate) fn joint_change(
             let mut before = 0u16;
             let mut after = 0u16;
             for n in stems.notes.iter().take_while(|n| n.start_sec <= hi) {
-                if n.stem != mixless_protocol::StemKind::Instruments
+                if n.stem.tonal_part() != mixless_protocol::StemKind::Instruments
                     || n.confidence < 0.45
                     || n.end_sec < lo
                 {

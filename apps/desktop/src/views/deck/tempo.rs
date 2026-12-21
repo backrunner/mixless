@@ -103,8 +103,7 @@ impl UiState {
                 cx.notify();
             }));
 
-        // SHIFT owns the full-height pitch lane. SYNC/key controls and the
-        // optional stem stack occupy the adjacent column.
+        // Keep the pitch lane full height and stack key controls beside it.
         let tempo_buttons = gpui::div()
             .flex()
             .flex_none()
@@ -143,39 +142,64 @@ impl UiState {
                         cx.notify();
                     }))
             });
-        let sync_column = gpui::div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .min_h_0()
-            .items_start()
-            .when(flip, |el| el.items_end())
-            .gap(px(8.))
-            .w(px(86.))
-            .child(
-                gpui::div()
-                    .flex()
-                    .flex_none()
-                    .h(px(44.))
-                    .items_start()
-                    .when(flip, |el| el.flex_row_reverse())
-                    .gap(px(6.))
-                    .child(tempo_buttons)
-                    .child(knob(
-                        KnobSpec {
-                            ctl: KnobCtl::Key(deck),
-                            value: d.pitch_semitones,
-                            min: -6.0,
-                            max: 6.0,
-                            diameter: 22.0,
-                            color: theme::POINTER,
-                            label: "KEY",
-                            bipolar: true,
-                        },
-                        cx,
-                    )),
-            )
-            .child(self.render_stems(cx, deck, d));
+        let sync_column = if self.core.six_stems() {
+            gpui::div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .min_h_0()
+                .items_center()
+                .gap(px(12.))
+                .w(px(50.))
+                .child(tempo_buttons)
+                .child(knob(
+                    KnobSpec {
+                        ctl: KnobCtl::Key(deck),
+                        value: d.pitch_semitones,
+                        min: -6.0,
+                        max: 6.0,
+                        diameter: 30.0,
+                        color: theme::POINTER,
+                        label: "KEY",
+                        bipolar: true,
+                    },
+                    cx,
+                ))
+        } else {
+            gpui::div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .min_h_0()
+                .items_start()
+                .when(flip, |el| el.items_end())
+                .gap(px(8.))
+                .w(px(86.))
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_none()
+                        .h(px(44.))
+                        .items_start()
+                        .when(flip, |el| el.flex_row_reverse())
+                        .gap(px(6.))
+                        .child(tempo_buttons)
+                        .child(knob(
+                            KnobSpec {
+                                ctl: KnobCtl::Key(deck),
+                                value: d.pitch_semitones,
+                                min: -6.0,
+                                max: 6.0,
+                                diameter: 22.0,
+                                color: theme::POINTER,
+                                label: "KEY",
+                                bipolar: true,
+                            },
+                            cx,
+                        )),
+                )
+                .child(self.render_stems(cx, deck, d))
+        };
         let pitch_column = gpui::div()
             .flex()
             .flex_none()

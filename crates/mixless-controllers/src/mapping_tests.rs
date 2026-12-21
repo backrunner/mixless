@@ -169,13 +169,18 @@ fn catalogue_is_complete_unique_and_validates_every_default_binding() {
     for deck in [DeckId::A, DeckId::B] {
         assert!(targets.contains(&MidiTarget::LoadSelected { deck }));
         assert!(targets.contains(&MidiTarget::DeckGain { deck }));
-        for stem in [
-            StemKind::Vocals,
-            StemKind::Drums,
-            StemKind::Bass,
-            StemKind::Instruments,
-        ] {
+        assert!(targets.contains(&MidiTarget::RackToggle { deck }));
+        for stem in StemKind::MIXER {
             assert!(targets.contains(&MidiTarget::Stem { deck, stem }));
+            assert!(targets.contains(&MidiTarget::stem_mix(deck, stem)));
+            assert!(targets.contains(&MidiTarget::StemMute { deck, stem }));
+            for band in [
+                mixless_protocol::EqBand::High,
+                mixless_protocol::EqBand::Mid,
+                mixless_protocol::EqBand::Low,
+            ] {
+                assert!(targets.contains(&MidiTarget::StemEq { deck, stem, band }));
+            }
         }
     }
 }
@@ -188,6 +193,7 @@ fn stem_performance_waits_for_playback_audio_but_targets_remain_learnable() {
             snapshot.decks[deck.index()].stems_ready = ready;
             snapshot.decks[deck.index()].bass_ready = bass;
             snapshot.decks[deck.index()].stem_gain = [0.6; 4];
+            snapshot.decks[deck.index()].extra_stem_gain = [0.6; 2];
             for stem in [
                 StemKind::Vocals,
                 StemKind::Drums,
@@ -501,5 +507,59 @@ fn progress_ring_position_and_time_display_are_distinct_midi_targets() {
         }
         .command(&snapshot)
         .is_none());
+    }
+}
+
+#[test]
+fn rack_targets_keep_the_center_detent_and_four_knob_residual_group() {
+    use mixless_protocol::EqBand;
+    let mut snapshot = EngineSnapshot::default();
+    for deck in [DeckId::A, DeckId::B] {
+        let i = deck.index();
+        snapshot.decks[i].stems_ready = true;
+        snapshot.decks[i].bass_ready = true;
+        for stem in StemKind::MIXER {
+            for six in [false, true] {
+                snapshot.decks[i].six_stems_ready = six;
+                let available =
+                    !matches!(stem, StemKind::Keys | StemKind::Sfx | StemKind::Instruments) || six;
+                let command = |target, value| MidiAction { target, value }.command(&snapshot);
+                let mute = MidiTarget::StemMute { deck, stem };
+                assert_eq!(command(mute, MidiValue::Press).is_some(), six);
+                let mix = MidiTarget::stem_mix(deck, stem);
+                assert_eq!(
+                    matches!(command(mix,MidiValue::Absolute(127)),Some(Command::SetStemGain{stem:s,value:1.,..}) if s==stem),
+                    available
+                );
+                let eq = MidiTarget::StemEq {
+                    deck,
+                    stem,
+                    band: EqBand::High,
+                };
+                for (v, db) in [(0, -12.), (64, 0.), (127, 3.)] {
+                    let result = command(eq.clone(), MidiValue::Absolute(v));
+                    assert_eq!(result.is_some(), six);
+                    if six {
+                        assert!(
+                            matches!(result,Some(Command::SetStemEq{deck:d,stem:s,band:EqBand::High,db:v}) if s==stem&&d==deck&&v==db)
+                        );
+                    }
+                }
+                if six {
+                    snapshot.decks[i].stem_eq_db[stem.index()][2] = -6.;
+                    assert_eq!(crate::router::target_value(&eq, &snapshot), 0.25);
+                }
+            }
+        }
+        let legacy = MidiAction {
+            target: MidiTarget::Stem {
+                deck,
+                stem: StemKind::Instruments,
+            },
+            value: MidiValue::Normalized(0.2),
+        };
+        assert!(
+            matches!(legacy.command(&snapshot),Some(Command::SetStemBacking{deck:d,value:0.2}) if d==deck)
+        );
     }
 }

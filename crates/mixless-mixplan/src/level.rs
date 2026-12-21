@@ -51,7 +51,7 @@ const NEUTRAL_FILTER_GAIN: [f32; 3] = [
 
 /// Second-order magnitude of the channel filters at `CENTRES[band]`.
 #[inline]
-fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
+pub(super) fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
     let hz = CENTRES[band];
     let low = if lp == 20000. {
         NEUTRAL_LP[band]
@@ -166,6 +166,9 @@ pub(crate) fn at(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -
 /// Separate routed powers so musical comparisons can remove each recording's
 /// mastering gain without changing any playback controls.
 pub(crate) fn deck_power(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -> [f32; 2] {
+    if plan.six_stem_mix.is_some() {
+        return std::array::from_fn(|d| crate::six::signal::measure(plan, [a, b][d], d, u).total);
+    }
     routed::eval_full(
         plan,
         a,
@@ -186,6 +189,16 @@ pub(crate) fn foreground_power(
 ) -> Option<([f32; 2], [f32; 2])> {
     a.stems.as_ref()?;
     b.stems.as_ref()?;
+    if plan.six_stem_mix.is_some() {
+        let sides = [
+            crate::six::signal::measure(plan, a, 0, u),
+            crate::six::signal::measure(plan, b, 1, u),
+        ];
+        return Some((
+            sides.each_ref().map(|s| s.dry[0] + s.dry[2]),
+            sides.map(|s| s.heard[0] + s.heard[2]),
+        ));
+    }
     Some(routed::eval_foreground(
         plan,
         a,
@@ -571,6 +584,11 @@ pub(crate) fn sanitize(plan: &mut MixPlan) {
         &mut l.filter_b.hp_hz,
     ] {
         clamp(line, 20., 20000.);
+    }
+    if let Some(stems) = &mut plan.six_stem_mix {
+        for line in stems.outgoing.iter_mut().chain(stems.incoming.iter_mut()) {
+            clamp(line, 0., 1.);
+        }
     }
     if let Some(stems) = &mut plan.stem_mix {
         for line in stems.outgoing.iter_mut().chain(stems.incoming.iter_mut()) {

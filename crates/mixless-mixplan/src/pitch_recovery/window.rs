@@ -99,7 +99,7 @@ pub(super) fn find(
             // articulated passage; a filter is not proof that a note is gone.
             let held = |kind| {
                 stems.notes.iter().any(|n| {
-                    n.stem == kind
+                    n.stem.tonal_part() == kind
                         && n.confidence >= 0.6
                         && n.end_sec - n.start_sec >= two_beats
                         && n.start_sec < move_end

@@ -98,10 +98,11 @@ struct DeckRt {
     source_revision: u64,
     source: Option<Arc<AudioBuffer>>,
     stems: Option<Arc<stems::PreparedStems>>,
-    stem_gain: [SmoothValue; 4],
-    stem_values: [f32; 4],
-    stem_stretch_gain: [SmoothValue; 4],
-    stem_stretch_values: [f32; 4],
+    stem_gain: [SmoothValue; 6],
+    stem_values: [f32; 6],
+    stem_eq: crate::source::StemEq,
+    stem_stretch_gain: [SmoothValue; 6],
+    stem_stretch_values: [f32; 6],
     touching: bool,
     /// Retained through the release/insert tail so paused audition never reaches master.
     monitor_scrub: bool,
@@ -189,8 +190,13 @@ struct AtomicFx {
 
 struct DeckSlot {
     stems: Mutex<Option<Arc<stems::PreparedStems>>>,
-    stem_gain: [AtomicU32; 4],
-    stem_stretch_gain: [AtomicU32; 4],
+    // Snapshot metadata for the published deck. The audio callback only
+    // reads the actual stem buffer, never this copy.
+    stem_status: std::sync::atomic::AtomicU8,
+    stem_gain: [AtomicU32; 6],
+    stem_muted: [AtomicBool; 6],
+    stem_eq_centi: [[AtomicI32; 3]; 6],
+    stem_stretch_gain: [AtomicU32; 6],
     stem_stretch_active: AtomicBool,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
@@ -267,6 +273,9 @@ pub struct Shared {
     pub sample_rate: AtomicU32,
     pub block_frames: AtomicU32,
     decks: [DeckSlot; 2],
+    // Zero is an unrestricted standalone engine. The desktop pins one
+    // family at a time so late publications cannot cross a settings change.
+    stem_layout: AtomicU32,
     xfader: AtomicU32, // (pos + 1) * 500
     xf_curve: AtomicU32,
     xf_reverse: AtomicBool,

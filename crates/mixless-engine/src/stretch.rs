@@ -136,6 +136,8 @@ impl MusicStretch {
             let first = self.input_cursor as usize * 2;
             if let Some(samples) = buffer.contiguous() {
                 self.input[..frames * 2].copy_from_slice(&samples[first..first + frames * 2]);
+            } else if let Some(mix) = buffer.six_mix() {
+                mix.render(first / 2, &mut self.input[..frames * 2]);
             } else {
                 for (i, frame) in self.input[..frames * 2].chunks_exact_mut(2).enumerate() {
                     frame.copy_from_slice(&buffer.sample(first / 2 + i));
@@ -144,7 +146,29 @@ impl MusicStretch {
             self.input_cursor += frames as f64;
             return;
         }
-        for frame in 0..frames {
+        if let Some(mix) = buffer.six_mix() {
+            let mixed = mix.buffered();
+            let n = resampler.downsample_six(
+                &mixed,
+                &mut self.input_cursor,
+                params.source_step,
+                params.loop_range,
+                &mut self.input[..frames * 2],
+            );
+            self.read_resampled(&mixed, resampler, n..frames, params);
+        } else {
+            self.read_resampled(buffer, resampler, 0..frames, params);
+        }
+    }
+
+    fn read_resampled(
+        &mut self,
+        buffer: &impl SampleSource,
+        resampler: &Resampler,
+        range: std::ops::Range<usize>,
+        params: StretchParams,
+    ) {
+        for frame in range {
             let position = if let Some((start, end)) = params.loop_range {
                 start + (self.input_cursor - start).rem_euclid(end - start)
             } else {
@@ -335,6 +359,93 @@ mod tests {
                 cursor += step;
             }
             assert_eq!(stretch.input_cursor, cursor);
+        }
+    }
+
+    #[test]
+    fn six_stem_cue_spans_match_individual_reads_across_loops_and_eq_ramps() {
+        use crate::source::{StemBuffer, StemEq, StemSource};
+
+        let buffer = tone(48000);
+        let lane = |f: f32| {
+            (0..buffer.samples.len())
+                .map(|i| (f * i as f32).cos() * 0.125)
+                .collect()
+        };
+        let stems = StemBuffer::six(
+            48000,
+            lane(0.003),
+            lane(0.007),
+            lane(0.013),
+            lane(0.087),
+            lane(0.31),
+        )
+        .unwrap();
+        let mut eq = StemEq::new(48000.);
+        eq.invalidate(48000);
+        let resampler = Resampler::new();
+        let mut stretch = MusicStretch::new(48000.);
+        for i in 0..6 {
+            eq.set(i, [0.25 + 0.12 * i as f32, 0.5, 1.25 - 0.08 * i as f32]);
+        }
+        let edge = buffer.frames as f64;
+        for steps in [0, 100, 1000] {
+            for _ in 0..steps {
+                eq.advance();
+            }
+            for levels in [[1.; 6], [0., 0.4, 0.2, 0.5, 0.9, 1.], [0.; 6]] {
+                let source = StemSource::new(&buffer, Some(&stems), levels, Some(&eq));
+                for (start, step, loop_range) in [
+                    (253., 1., None),
+                    (edge - 131., 1., None),
+                    (-111., 1., Some((211., 257.))),
+                    (edge - 2., 1., Some((edge - 20., edge))),
+                    (321., 1., Some((270.25, 310.75))),
+                    (214.5, 1., Some((200., 250.))),
+                    (356., -1., Some((200., 350.))),
+                    (270., 44100. / 48000., None),
+                    (256., 2., None),
+                    (982., 4., Some((32., 1472.))),
+                    (254., 4., Some((33., 4096.))),
+                    (119., 1.05, None),
+                    (303., 5., None),
+                    (102.75, 5.125, None),
+                    (edge - 255., 4., None),
+                    (22., 2., None),
+                    (23., 4., None),
+                    (254.375, 192000. / 44100., None),
+                    (-256.5, 2., Some((30., 311.))),
+                    (115., 2.5, Some((111.625, 115.0625))),
+                    (501., -2., None),
+                    (253.75, 2., Some((30., 351.))),
+                    (1024.3, 48000. / 44100., Some((1002.1, 1129.7))),
+                    (1039., -4., Some((505.25, 1040.))),
+                    (250.75, -192000. / 44100., Some((30., 1137.))),
+                    (edge - 10., -1.2, None),
+                ] {
+                    stretch.input_cursor = start;
+                    stretch.read_input(
+                        &source,
+                        &resampler,
+                        131,
+                        StretchParams {
+                            rate: 0.9,
+                            semitones: 1.,
+                            source_step: step,
+                            loop_range,
+                        },
+                    );
+                    let mut cursor = start;
+                    for &frame in stretch.input[..262].as_chunks::<2>().0 {
+                        let position =
+                            loop_range.map_or(cursor, |(a, b)| a + (cursor - a).rem_euclid(b - a));
+                        let (l, r) = resampler.stereo_at(&source, position, step);
+                        assert_eq!(frame.map(f32::to_bits), [l.to_bits(), r.to_bits()]);
+                        cursor += step;
+                    }
+                    assert_eq!(stretch.input_cursor, cursor);
+                }
+            }
         }
     }
 

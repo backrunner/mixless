@@ -107,3 +107,5 @@ fn legacy_float_wav_stays_readable_and_unknown_storage_cannot_supply_paths() {
     assert!(Processor::portable_files(&path).is_err());
     assert!(cache::read(&path, analysis.duration_sec).unwrap().is_none());
 }
+
+mod six;

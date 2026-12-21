@@ -79,7 +79,7 @@ impl UiState {
                     .automix_commit
                     .lock()
                     .map_err(|_| "Deck load lock poisoned")?;
-                if !active() {
+                if !active() || prepared.six != core.six_stems() {
                     return Err("Load replaced".into());
                 }
                 let revision_matches = core
@@ -98,7 +98,11 @@ impl UiState {
                 core.engine
                     .set_bpm(deck, prepared.analysis.tempo.global_bpm);
                 let mut present = [false; 8];
-                for cue in core.library.cues(track_id).map_err(|e| e.to_string())? {
+                for cue in core
+                    .library
+                    .cues_for(track_id, prepared.six)
+                    .map_err(|e| e.to_string())?
+                {
                     if (cue.index as usize) < 8 {
                         present[cue.index as usize] = true;
                     }

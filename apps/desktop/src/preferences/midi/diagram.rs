@@ -5,6 +5,7 @@ use mixless_protocol::{DeckId, EqBand, StemKind};
 #[derive(Clone, Copy)]
 enum Shape {
     Button,
+    Rack,
     Knob,
     Jog,
     Progress,
@@ -37,14 +38,14 @@ impl Preferences {
         };
         let mut tip = format!(
             "{}\n{}",
-            target.label(),
+            target.label_for(self.core.six_stems()),
             if assigned.is_empty() {
                 "Unmapped".into()
             } else {
                 assigned.join("\n")
             }
         );
-        if let Some(hint) = target.availability_hint() {
+        if let Some(hint) = target.availability_hint_for(self.core.six_stems()) {
             tip.push('\n');
             tip.push_str(hint);
         }
@@ -72,6 +73,20 @@ impl Preferences {
             })
             .hover(|el| el.bg(theme::PANEL_RAISED));
         control = match shape {
+            Shape::Rack => control
+                .border_1()
+                .border_color(theme::with_alpha(color, 0.55))
+                .justify_around()
+                .child("FX")
+                .child("STEMS")
+                .child(
+                    div()
+                        .absolute()
+                        .top(gpui::relative(0.5))
+                        .w_full()
+                        .h(px(1.))
+                        .bg(theme::LINE),
+                ),
             Shape::Button => control
                 .border_1()
                 .border_color(theme::with_alpha(color, if selected { 0.9 } else { 0.45 }))
@@ -198,18 +213,20 @@ impl Preferences {
 
     pub(super) fn midi_diagram(&self, width: f32, cx: &Context<Self>) -> gpui::AnyElement {
         use MidiTarget::*;
+        let six = self.core.six_stems();
+        let extra = if six { 48. } else { 0. };
         let mut diagram = div()
             .debug_selector(|| "controller-diagram".into())
             .relative()
             // Absolute percentage children need a definite containing width.
             // Intrinsic measurement of this all-absolute flex item yields zero.
             .w(px(width))
-            .h(px(342.))
+            .h(px(342. + extra))
             .flex_none()
             .child(diagram_panel([0., 36., 370., 204.]))
             .child(diagram_panel([380., 36., 240., 204.]))
             .child(diagram_panel([630., 36., 370., 204.]))
-            .child(diagram_panel([0., 248., 1000., 54.]));
+            .child(diagram_panel([0., 248., 1000., 54. + extra]));
         for (target, label, x, w) in [
             (Quantize, "Q", 0., 40.),
             (Automix, "AUTO", 50., 65.),
@@ -238,7 +255,12 @@ impl Preferences {
             .child(diagram_label("A", [410., 220., 18., 16.], theme::DECK_A))
             .child(self.map_control(Xfader, "", [428., 220., 144., 16.], Shape::Crossfader, cx))
             .child(diagram_label("B", [572., 220., 18., 16.], theme::DECK_B))
-            .child(diagram_label("FX", [480., 267., 40., 16.], theme::MUTED));
+            .when(six, |el| {
+                el.child(diagram_rect([499., 253., 2., 92.]).bg(theme::LINE))
+            })
+            .when(!six, |el| {
+                el.child(diagram_label("FX", [480., 267., 40., 16.], theme::MUTED))
+            });
         for (target, label, x, w) in [
             (BrowsePlaylists, "PLAYLIST ↕", 0., 165.),
             (BrowseTracks, "TRACK ↕", 175., 205.),
@@ -249,7 +271,7 @@ impl Preferences {
             diagram = diagram.child(self.map_control(
                 target,
                 label,
-                [x, 312., w, 22.],
+                [x, 312. + extra, w, 22.],
                 Shape::Button,
                 cx,
             ));
@@ -257,7 +279,7 @@ impl Preferences {
         diagram
             .child(diagram_label(
                 "Mapped",
-                [870., 315., 130., 16.],
+                [870., 315. + extra, 130., 16.],
                 theme::LED_GREEN,
             ))
             .into_any_element()
@@ -265,7 +287,9 @@ impl Preferences {
 
     fn diagram_deck(&self, mut diagram: gpui::Div, deck: DeckId, cx: &Context<Self>) -> gpui::Div {
         use MidiTarget::*;
-        // Match deck.rs: tempo/stems outside, jog in the middle, gain/balance
+        let six = self.core.six_stems();
+        let jog = if six { 165. } else { 189. };
+        // Match the deck's outer controls, jog in the middle, gain/balance
         // inside. Only the body and performance groups mirror; cue numbers
         // and the track header still read left to right on both decks.
         let origin = if deck == DeckId::A { 0. } else { 630. };
@@ -310,16 +334,25 @@ impl Preferences {
                 [49., 92., 65., 17.],
                 Shape::Button,
             ),
-            (Pitch { deck }, "KEY", [118., 71., 34., 30.], Shape::Knob),
+            (
+                Pitch { deck },
+                "KEY",
+                if six {
+                    [60., 120., 43., 32.]
+                } else {
+                    [118., 71., 34., 30.]
+                },
+                Shape::Knob,
+            ),
             (
                 Position { deck },
                 "",
-                [189., 77., 112., 107.],
+                [jog, 77., 112., 107.],
                 Shape::Progress,
             ),
             // Same rotation/touch targets as the platter. Paused jog audition
             // uses the monitor bus; position remains a separate absolute target.
-            (Jog { deck }, "JOG", [205., 93., 80., 75.], Shape::Jog),
+            (Jog { deck }, "JOG", [jog + 16., 93., 80., 75.], Shape::Jog),
             (
                 DeckGain { deck },
                 "GAIN",
@@ -362,21 +395,23 @@ impl Preferences {
                 .border_color(theme::LINE)
                 .rounded(px(2.)),
         );
-        // Keep the same four always-visible slots as the native deck. Learning
-        // stays available even while the live performance controls are disabled.
-        for (stem, label, r) in [
-            (StemKind::Vocals, "VOCAL", [49., 110., 40., 26.]),
-            (StemKind::Drums, "DRUMS", [94., 110., 40., 26.]),
-            (StemKind::Bass, "BASS", [49., 140., 40., 26.]),
-            (StemKind::Instruments, "OTHER", [94., 140., 40., 26.]),
-        ] {
-            diagram = diagram.child(self.map_control(
-                Stem { deck, stem },
-                label,
-                rect(r),
-                Shape::Knob,
-                cx,
-            ));
+        if !six {
+            // Keep the same four always-visible slots as the native deck. Learning
+            // stays available even while the live performance controls are disabled.
+            for (stem, label, r) in [
+                (StemKind::Vocals, "VOCAL", [49., 110., 40., 26.]),
+                (StemKind::Drums, "DRUMS", [94., 110., 40., 26.]),
+                (StemKind::Bass, "BASS", [49., 140., 40., 26.]),
+                (StemKind::Instruments, "OTHER", [94., 140., 40., 26.]),
+            ] {
+                diagram = diagram.child(self.map_control(
+                    Stem { deck, stem },
+                    label,
+                    rect(r),
+                    Shape::Knob,
+                    cx,
+                ));
+            }
         }
         let pads_x = rect([120., 0., 194., 0.])[0];
         for index in 0..8 {
@@ -485,15 +520,94 @@ impl Preferences {
         use MidiTarget::*;
         let rect =
             |[x, y, w, h]: [f32; 4]| [if deck == DeckId::A { x } else { 1000. - x - w }, y, w, h];
+        let six = self.core.six_stems();
         diagram = diagram.child(diagram_label(
             if deck == DeckId::A { "A" } else { "B" },
-            rect([6., 267., 20., 16.]),
+            rect(if six {
+                [3., 291., 20., 16.]
+            } else {
+                [6., 267., 20., 16.]
+            }),
             theme::deck_color(deck),
         ));
+        if six {
+            // Both banks remain visible while learning. Selecting a mix or
+            // mute changes the adjacent three EQ targets just as on the deck.
+            diagram = diagram.child(self.map_control(
+                RackToggle { deck },
+                "",
+                rect([25., 253., 51., 92.]),
+                Shape::Rack,
+                cx,
+            ));
+            let selected = self
+                .binding
+                .target
+                .stem_lane()
+                .filter(|(owner, _)| *owner == deck)
+                .map_or(StemKind::Vocals, |(_, stem)| stem);
+            for (i, stem) in StemKind::MIXER.into_iter().enumerate() {
+                let x = 81. + i as f32 * 46.;
+                if selected == stem {
+                    diagram = diagram.child(
+                        diagram_rect(rect([x, 301., 45., 44.]))
+                            .bg(theme::with_alpha(theme::deck_color(deck), 0.10)),
+                    );
+                }
+                diagram = diagram
+                    .child(self.map_control(
+                        StemMute { deck, stem },
+                        crate::fx::stem_name(stem),
+                        rect([x, 302., 45., 17.]),
+                        Shape::Button,
+                        cx,
+                    ))
+                    .child(self.map_control(
+                        MidiTarget::stem_mix(deck, stem),
+                        "",
+                        rect([x, 321., 45., 23.]),
+                        Shape::Knob,
+                        cx,
+                    ));
+            }
+            let x = rect([362., 301., 132., 44.])[0];
+            diagram = diagram
+                .child(diagram_panel([x, 301., 132., 44.]).bg(theme::PANEL_INSET))
+                .child(diagram_label(
+                    &format!("{} EQ", crate::fx::stem_name(selected)),
+                    [x, 301., 132., 14.],
+                    theme::deck_color(deck),
+                ));
+            for (i, (band, label)) in [
+                (EqBand::High, "HI"),
+                (EqBand::Mid, "MID"),
+                (EqBand::Low, "LOW"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                diagram = diagram.child(self.map_control(
+                    StemEq {
+                        deck,
+                        stem: selected,
+                        band,
+                    },
+                    label,
+                    [x + i as f32 * 44., 315., 44., 30.],
+                    Shape::Knob,
+                    cx,
+                ));
+            }
+        }
+        let (start, step, width) = if six {
+            (81., 104., 102.)
+        } else {
+            (32., 112., 106.)
+        };
         for slot in 0..4 {
-            let x = 32. + slot as f32 * 112.;
+            let x = start + slot as f32 * step;
             diagram =
-                diagram.child(diagram_panel(rect([x, 253., 106., 44.])).bg(theme::PANEL_INSET));
+                diagram.child(diagram_panel(rect([x, 253., width, 44.])).bg(theme::PANEL_INSET));
             for (target, label, r, shape) in [
                 (
                     FxPrevious { deck, slot },
@@ -504,13 +618,18 @@ impl Preferences {
                 (
                     FxOn { deck, slot },
                     "",
-                    [x + 22., 257., 62., 16.],
+                    [
+                        x + if six { 21. } else { 22. },
+                        257.,
+                        if six { 60. } else { 62. },
+                        16.,
+                    ],
                     Shape::Button,
                 ),
                 (
                     FxNext { deck, slot },
                     if deck == DeckId::A { "▶" } else { "◀" },
-                    [x + 88., 257., 14., 16.],
+                    [x + width - 18., 257., 14., 16.],
                     Shape::Button,
                 ),
                 (
@@ -540,10 +659,14 @@ impl Preferences {
                     theme::MUTED,
                 ))
                 .child(
-                    diagram_label("HOLD", rect([x + 68., 276., 34., 18.]), theme::MUTED)
-                        .border_1()
-                        .border_color(theme::LINE)
-                        .rounded(px(2.)),
+                    diagram_label(
+                        "HOLD",
+                        rect([x + if six { 66. } else { 68. }, 276., 34., 18.]),
+                        theme::MUTED,
+                    )
+                    .border_1()
+                    .border_color(theme::LINE)
+                    .rounded(px(2.)),
                 );
         }
         diagram

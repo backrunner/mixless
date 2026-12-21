@@ -66,12 +66,15 @@ pub(super) fn scheduled_pair_with_following(
     // Track-level IN/OUT markers constrain the corresponding side only.
     let ca: Vec<_> = core
         .library
-        .cues(a.track.id)
+        .cues_for(a.track.id, a.six)
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|c| c.kind != mixless_protocol::CueKind::In)
         .collect();
-    let cb: Vec<_> = core.library.cues(b.track.id).map_err(|e| e.to_string())?;
+    let cb: Vec<_> = core
+        .library
+        .cues_for(b.track.id, b.six)
+        .map_err(|e| e.to_string())?;
     // Reuse an already-prepared in-memory following track when available so
     // real-time planning does not deserialize a multi-MB analysis JSON from
     // SQLite or re-hash it on every pair.
@@ -89,45 +92,50 @@ pub(super) fn scheduled_pair_with_following(
             }
         }
     }
-    let (following_holder, following_hash) =
-        if let Some(prepared) = following_prepared.filter(|p| Some(p.track.id) == following) {
-            (
-                Some(FollowingAnalysis::Borrowed(prepared.analysis.as_ref())),
-                Some(prepared.evidence_hash()?),
-            )
-        } else if let Some(id) = following {
-            let cached = core
-                .library
-                .get_track(id)
-                .ok()
-                .filter(|t| t.analyzed)
-                .and_then(|t| core.analysis.cached_prepared(id, &t.content_hash));
-            if let Some(prepared) = cached {
-                let hash = prepared.evidence_hash()?;
-                (Some(FollowingAnalysis::Prepared(prepared)), Some(hash))
-            } else {
-                // Read only current-version cached evidence. Do not stall playback for a
-                // third decode/model pass; the playlist preparation queue warms this cache.
-                let loaded = core
-                    .library
-                    .load_analysis(id, mixless_analyze::ANALYSIS_VERSION)
-                    .ok()
-                    .flatten();
-                let hash = loaded
-                    .as_ref()
-                    .map(crate::analysis::hash_analysis)
-                    .transpose()?;
-                (loaded.map(FollowingAnalysis::Owned), hash)
-            }
+    let (following_holder, following_hash) = if let Some(prepared) =
+        following_prepared.filter(|p| p.six == a.six && Some(p.track.id) == following)
+    {
+        (
+            Some(FollowingAnalysis::Borrowed(prepared.analysis.as_ref())),
+            Some(prepared.evidence_hash()?),
+        )
+    } else if let Some(id) = following {
+        let cached = core
+            .library
+            .get_track(id)
+            .ok()
+            .filter(|t| t.analyzed || a.six)
+            .and_then(|t| core.analysis.cached_prepared(id, &t.content_hash))
+            .filter(|p| p.six == a.six);
+        if let Some(prepared) = cached {
+            let hash = prepared.evidence_hash()?;
+            (Some(FollowingAnalysis::Prepared(prepared)), Some(hash))
         } else {
-            (None, None)
-        };
+            // Read only current-version cached evidence. Do not stall playback for a
+            // third decode/model pass; the playlist preparation queue warms this cache.
+            let loaded = core
+                .library
+                .load_analysis_for(id, mixless_analyze::ANALYSIS_VERSION, a.six)
+                .ok()
+                .flatten();
+            let hash = loaded
+                .as_ref()
+                .map(crate::analysis::hash_analysis)
+                .transpose()?;
+            (loaded.map(FollowingAnalysis::Owned), hash)
+        }
+    } else {
+        (None, None)
+    };
     let following_analysis = following_holder.as_ref().map(FollowingAnalysis::as_ref);
     let following_cues = following
-        .map(|id| core.library.cues(id))
+        .map(|id| core.library.cues_for(id, a.six))
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    if a.six != b.six || a.six != core.six_stems() {
+        return Err("Stem mode changed during planning".into());
+    }
     let live_moves = core.settings.get().live_moves;
     let key = format!(
         "{}:{:?}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}:{:?}:{:?}:{}",
@@ -149,6 +157,11 @@ pub(super) fn scheduled_pair_with_following(
         recent_strategies,
         serde_json::to_string(&following_cues).map_err(|e| e.to_string())?,
     );
+    let key = if a.six {
+        format!("six:{}:{key}", mixless_mixplan::six::ORDER_VERSION)
+    } else {
+        key
+    };
     if let Some(pair) = core.mix_preparation.scheduled(&key, earliest) {
         return Ok(pair);
     }
@@ -225,6 +238,7 @@ fn choose_plan(
         earliest_outgoing_sec: earliest,
         outgoing_entry_sec: entry,
         stem_playback,
+        six_stems: a.six,
         live_moves,
         recent_strategies: recent_strategies.to_vec(),
         ..Default::default()

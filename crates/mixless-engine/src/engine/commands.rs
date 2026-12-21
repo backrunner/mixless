@@ -25,7 +25,8 @@ impl Engine {
             Command::SetFilter { cutoff_hz, .. } => cutoff_hz.is_finite(),
             Command::SetRate { rate, .. } => rate.is_finite(),
             Command::SetPitchSemitones { semitones, .. } => semitones.is_finite(),
-            Command::SetEq { db, .. }
+            Command::SetStemEq { db, .. }
+            | Command::SetEq { db, .. }
             | Command::SetChannelGain { db, .. }
             | Command::SetDeckLimiterGain { db, .. }
             | Command::SetMasterGain { db } => db.is_finite(),
@@ -33,6 +34,7 @@ impl Engine {
             | Command::SetMaster { value }
             | Command::SetChannelFader { value, .. }
             | Command::SetBalance { value, .. }
+            | Command::SetStemBacking { value, .. }
             | Command::SetStemGain { value, .. }
             | Command::SetFxSend { value, .. }
             | Command::SetCueMix { value }
@@ -101,6 +103,11 @@ impl Engine {
             .control
             .lock()
             .expect("automation control");
+        // Ignore stale rack events before they can take over an unrelated
+        // four-stem automation lane or invalidate its measured compensation.
+        if self.shared.inactive_rack_command(&cmd) {
+            return Ok(());
+        }
         // Internal source replacement also stops the old plan, but an
         // explicit user stop must invalidate work that is still preparing.
         if matches!(cmd, Command::StopAutomix) {
@@ -130,12 +137,28 @@ impl Engine {
         if !finite {
             return Err(EngineError::Protocol("non-finite audio parameter"));
         }
-        self.shared.apply_cmd(&cmd);
+        if !self.shared.inactive_rack_command(&cmd) {
+            self.shared.apply_cmd(&cmd);
+        }
         Ok(())
     }
 }
 
 impl Shared {
+    fn inactive_rack_command(&self, cmd: &Command) -> bool {
+        self.stem_layout.load(Ordering::Acquire) == 4
+            && matches!(
+                cmd,
+                Command::SetStemEq { .. }
+                    | Command::SetStemMuted { .. }
+                    | Command::SetStemBacking { .. }
+                    | Command::SetStemGain {
+                        stem: mixless_protocol::StemKind::Keys | mixless_protocol::StemKind::Sfx,
+                        ..
+                    }
+            )
+    }
+
     fn apply_cmd(&self, cmd: &Command) {
         match *cmd {
             Command::Seek { .. }
@@ -302,11 +325,31 @@ impl Shared {
                     .balance_milli
                     .store(v, Ordering::Relaxed);
             }
+            Command::SetStemBacking { deck, value } => {
+                let slot = &self.decks[deck.index()];
+                let level = (value.clamp(0., 1.) * 1000.).round() as u32;
+                for i in [2, 4, 5] {
+                    slot.stem_gain[i].store(level, Ordering::Relaxed);
+                }
+            }
             Command::SetStemGain { deck, stem, value } => {
                 self.decks[deck.index()].stem_gain[stem.index()].store(
                     (value.clamp(0., 1.) * 1000.).round() as u32,
                     Ordering::Relaxed,
                 );
+            }
+            Command::SetStemMuted { deck, stem, muted } => {
+                self.decks[deck.index()].stem_muted[stem.index()].store(muted, Ordering::Relaxed);
+            }
+            Command::SetStemEq {
+                deck,
+                stem,
+                band,
+                db,
+            } => {
+                let value = (db.clamp(-12., 3.) * 100.).round() as i32;
+                self.decks[deck.index()].stem_eq_centi[stem.index()][band.index()]
+                    .store(value, Ordering::Relaxed);
             }
             Command::SetEq { deck, band, db } => {
                 let v = ((db.clamp(-96.0, 12.0) + 96.0) * 100.0) as u32;

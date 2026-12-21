@@ -29,9 +29,10 @@ impl DeckRt {
             source: None,
             stems: None,
             stem_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025)),
-            stem_values: [1.; 4],
+            stem_values: [1.; 6],
+            stem_eq: crate::source::StemEq::new(sr),
             stem_stretch_gain: std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020)),
-            stem_stretch_values: [1.; 4],
+            stem_stretch_values: [1.; 6],
             touching: false,
             monitor_scrub: false,
             scratch_speed: 0.0,
@@ -72,6 +73,7 @@ impl DeckRt {
             buffer,
             self.stems.as_ref().map(|s| s.audio.as_ref()),
             self.stem_values,
+            Some(&self.stem_eq),
         );
         let has_music = self.music.is_primed() && self.last_music_blend > 0.;
         if !has_music && !self.seek.active() {
@@ -155,17 +157,26 @@ impl Shared {
             rt.cue_sample = monitor;
             return (output[0], output[1]);
         };
-        rt.stem_values = std::array::from_fn(|i| rt.stem_gain[i].next());
-        rt.stem_stretch_values = std::array::from_fn(|i| rt.stem_stretch_gain[i].next());
+        let six = rt.stems.as_ref().is_some_and(|s| s.audio.has_six());
+        if six {
+            rt.stem_eq.advance();
+        }
+        for i in 0..if six { 6 } else { 4 } {
+            rt.stem_values[i] = rt.stem_gain[i].next();
+            rt.stem_stretch_values[i] = rt.stem_stretch_gain[i].next();
+        }
         let source = crate::source::StemSource::new(
             buf,
             rt.stems.as_ref().map(|s| s.audio.as_ref()),
             rt.stem_values,
-        );
+            Some(&rt.stem_eq),
+        )
+        .varying();
         let stretch_source = crate::source::StemSource::new(
             buf,
             rt.stems.as_ref().map(|s| s.audio.as_ref()),
             rt.stem_stretch_values,
+            Some(&rt.stem_eq),
         );
 
         let src_sr = buf.sample_rate.max(1) as f32;

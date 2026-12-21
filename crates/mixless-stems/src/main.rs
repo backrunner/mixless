@@ -1,6 +1,8 @@
 //! Native diagnostic entry point; the desktop calls the same Processor API.
 use std::{path::PathBuf, sync::Arc, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         return Err(

@@ -3,3 +3,5 @@
 # Rust's older Intel default can make current SDKs link Swift compatibility
 # libraries without the search paths required to load them.
 MACOSX_DEPLOYMENT_TARGET = "12.0"
+# Test harnesses start worker threads before a test can configure the process.
+ORT_DISABLE_TELEMETRY = { value = "1", force = true }

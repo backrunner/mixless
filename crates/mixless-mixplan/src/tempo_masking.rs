@@ -122,7 +122,10 @@ impl TrackMasking {
                     .filter(|n| {
                         matches!(
                             n.stem,
-                            StemKind::Vocals | StemKind::Instruments | StemKind::Bass
+                            StemKind::Vocals
+                                | StemKind::Instruments
+                                | StemKind::Bass
+                                | StemKind::Keys
                         ) && n.confidence >= 0.6
                             && n.end_sec - n.start_sec >= two_beats
                     })

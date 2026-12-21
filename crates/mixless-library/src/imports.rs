@@ -294,7 +294,7 @@ impl Library {
         hash: &str,
         version: u32,
     ) -> Result<(), LibraryError> {
-        let payload = serde_json::to_string(analysis)?;
+        let payload = super::six::encode(analysis, false)?;
         let mut conn = self.conn.lock().expect("library mutex");
         let tx = conn.transaction()?;
         let changed = tx.execute("UPDATE tracks SET duration_ms=?1,bpm=?2,key=?3,camelot=?4,analyzed=1 WHERE id=?5 AND content_hash=?6",

@@ -137,6 +137,7 @@ impl Engine {
             sample_rate: AtomicU32::new(sr),
             block_frames: AtomicU32::new(config.block_frames),
             decks: [DeckSlot::new(), DeckSlot::new()],
+            stem_layout: AtomicU32::new(0),
             xfader: AtomicU32::new(500),
             xf_curve: AtomicU32::new(1),
             xf_reverse: AtomicBool::new(false),

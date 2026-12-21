@@ -31,6 +31,32 @@ pub struct Paths {
     pub notes: PathBuf,
 }
 
+#[cfg(stems_ort)]
+pub(super) fn ensure_deformer(
+    variant: crate::StemModel,
+    dir: &Path,
+    bundled: Option<&Path>,
+    download: bool,
+    progress: &mut impl FnMut(Progress),
+    active: &impl Fn() -> bool,
+) -> Result<Paths> {
+    if !variant.six() {
+        return Err(Error::Model("Expected a six-stem model".into()));
+    }
+    crate::check(active)?;
+    std::fs::create_dir_all(dir)?;
+    let _lock = crate::lock::acquire(&dir.join(".models.lock"), active)?;
+    let separator = artifact(dir, &variant.artifact(), download, progress, active)?;
+    let notes = match bundled {
+        Some(bundle) => bundled_artifact(bundle, &STEM_NOTES)?,
+        None => artifact(dir, &STEM_NOTES, download, progress, active)?,
+    };
+    Ok(Paths {
+        separators: vec![separator],
+        notes,
+    })
+}
+
 /// Fast non-hashing presence check for UI state; checksum validation always
 /// runs in `ensure` before any model session is created.
 #[cfg(stems_ort)]
@@ -584,9 +610,14 @@ mod tests {
     }
 
     #[test]
-    fn cache_identity_addresses_one_four_stem_graph() {
+    fn four_stem_artifacts_exclude_opt_in_deformer_checkpoints() {
         assert_eq!(mixless_protocol::STEM_SEPARATORS.len(), 1);
         assert_eq!(SEPARATOR_HASH, mixless_protocol::STEM_SEPARATOR.sha256);
+        for model in [crate::StemModel::DeFormerM, crate::StemModel::DeFormerS] {
+            assert!(!mixless_protocol::STEM_MODELS
+                .iter()
+                .any(|m| m.sha256 == model.artifact().sha256));
+        }
     }
 
     #[test]

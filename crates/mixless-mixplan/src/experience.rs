@@ -1,5 +1,5 @@
 //! Playback residence follows audible envelopes, not a muted deck's playhead.
-use mixless_protocol::MixPlan;
+use mixless_protocol::{MixPlan, TrackAnalysis};
 mod continuity;
 mod entry;
 pub(crate) use entry::ArrivalFloor;
@@ -50,24 +50,20 @@ pub(crate) fn needs_repair(
         })
 }
 
-fn gain(p: &MixPlan, incoming: bool, part: usize, u: f32) -> f32 {
+fn channel_gain(p: &MixPlan, incoming: bool, u: f32) -> f32 {
     let x = (p.lanes.xfader.sample(u) + 1.) * 0.5;
-    let (fader, level, stem) = if incoming {
-        (
-            x,
-            &p.lanes.gain_b,
-            p.stem_mix.as_ref().map(|s| &s.incoming[part]),
-        )
+    let (fader, level) = if incoming {
+        (x, &p.lanes.gain_b)
     } else {
-        (
-            1. - x,
-            &p.lanes.gain_a,
-            p.stem_mix.as_ref().map(|s| &s.outgoing[part]),
-        )
+        (1. - x, &p.lanes.gain_a)
     };
-    fader.clamp(0., 1.).sqrt()
-        * 10f32.powf(level.sample(u) / 20.)
-        * stem.map_or(1., |s| s.sample(u))
+    fader.clamp(0., 1.).sqrt() * 10f32.powf(level.sample(u) / 20.)
+}
+
+fn outgoing_backing(p: &MixPlan, a: &TrackAnalysis, u: f32) -> f32 {
+    p.stem_lines(false).map_or(1., |lines| {
+        crate::six::signal::backing_gain(p, a, false, u, lines[2].sample(u))
+    })
 }
 
 /// The same current-transition cost belongs in pruning, shortlists and order.
@@ -108,9 +104,13 @@ fn control_entry(p: &MixPlan) -> f32 {
     let count = (n * 16.).ceil() as usize;
     let last_hidden = (0..count).rev().find(|i| {
         let u = *i as f32 / 16.;
-        [0, 1, 2, 3]
-            .into_iter()
-            .any(|s| gain(p, true, s, u) < reference * 0.9)
+        let gain = channel_gain(p, true, u);
+        let hidden = |stem| gain * stem < reference * 0.9;
+        // Without source evidence we cannot discard an apparently idle lane.
+        p.stem_lines(true).map_or_else(
+            || hidden(1.),
+            |lines| lines.iter().any(|line| hidden(line.sample(u))),
+        )
     });
     last_hidden
         .map_or(p.t_in_b, |i| {
@@ -121,15 +121,16 @@ fn control_entry(p: &MixPlan) -> f32 {
 
 /// When the outgoing melodic foreground starts leaving, even if a residual
 /// voice or drum stem keeps the nominal transition running much longer.
-pub(crate) fn foreground_exit(p: &MixPlan) -> f32 {
+pub(crate) fn foreground_exit(p: &MixPlan, a: &TrackAnalysis) -> f32 {
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     if n < 1. {
         return p.t_out_a;
     }
-    let reference = gain(p, false, 2, 0.);
+    let gain = |u| channel_gain(p, false, u) * outgoing_backing(p, a, u);
+    let reference = gain(0.);
     (0..=(n * 16.) as usize)
         .map(|i| i as f32 / 16.)
-        .find(|u| gain(p, false, 2, *u) < reference * 0.7)
+        .find(|u| gain(*u) < reference * 0.7)
         .map_or(p.t_out_a, |u| p.source_seconds_at(false, u))
 }
 
@@ -246,8 +247,8 @@ pub(crate) fn genuine(p: &MixPlan, ctx: &crate::PlanContext<'_>) -> bool {
         return true;
     }
     let (sa, sb) = (p.outgoing_source.sample(u), p.incoming_source.sample(u));
-    let voice = p.stem_mix.as_ref().map_or(1., |s| {
-        s.outgoing[mixless_protocol::StemKind::Vocals.index()].sample(u)
+    let voice = p.stem_lines(false).map_or(1., |s| {
+        s[mixless_protocol::StemKind::Vocals.index()].sample(u)
     });
     (voice < 0.1 || crate::continuity::voice_released(a, sa))
         && !crate::drops::inside_peak(a, sa)
@@ -285,7 +286,16 @@ mod tests {
         };
         p.lanes.rate_a = Polyline::constant(1.);
         p.lanes.rate_b = Polyline::constant(1.);
-        assert!(foreground_exit(&p) > 121.);
+        let a = crate::tests::track(
+            1,
+            120.,
+            "8A",
+            mixless_protocol::SectionLabel::Outro,
+            64,
+            0.8,
+            0.2,
+        );
+        assert!(foreground_exit(&p, &a) > 121.);
         assert!(control_entry(&p) > 13.);
     }
 

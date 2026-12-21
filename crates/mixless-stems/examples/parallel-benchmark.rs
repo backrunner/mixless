@@ -12,6 +12,8 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 2 {
         return Err("expected MODEL_DIR OUTPUT_DIR [JOBS SECONDS]".into());

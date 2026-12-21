@@ -9,6 +9,7 @@ mod notes;
 struct Levels {
     voice: f32,
     instruments: f32,
+    keys: f32,
     bass: f32,
 }
 
@@ -43,14 +44,14 @@ fn tonal_levels(plan: &MixPlan) -> impl Fn(&TrackAnalysis, bool, f32, f32) -> Op
         if deck_amp < 0.22 {
             return None;
         }
-        let Some(sm) = &plan.stem_mix else {
+        let Some(lines) = plan.stem_lines(side_b) else {
             return Some(Levels::default());
         };
-        let lines = if side_b { &sm.incoming } else { &sm.outgoing };
         let g_vox = lines[0].sample(u);
         let inst = lines[2].sample(u);
         let bass = lines[3].sample(u);
-        let g_tonal = inst.max(bass);
+        let keys = lines.get(4).map_or(inst, |l| l.sample(u));
+        let g_tonal = inst.max(bass).max(keys);
         if g_vox.max(g_tonal) * deck_amp < 0.22 {
             return None;
         }
@@ -62,6 +63,29 @@ fn tonal_levels(plan: &MixPlan) -> impl Fn(&TrackAnalysis, bool, f32, f32) -> Op
         let vox =
             frame.vocal_activity >= 0.25 && frame.rms[0] > (frame.rms[1] + frame.rms[2]) * 0.08;
         let present = |rms: f32| rms > frame.rms[1] * 0.08 && rms > 1e-4;
+        if let Some(power) = &frame.power {
+            let heard = |i: usize, g: f32| {
+                let rms = power.rms[i];
+                if present(rms) && g * deck_amp >= 0.22 {
+                    g * deck_amp * rms
+                } else {
+                    0.
+                }
+            };
+            let levels = Levels {
+                voice: if vox { heard(0, g_vox) } else { 0. },
+                instruments: heard(2, inst),
+                bass: heard(3, bass),
+                keys: heard(4, keys),
+            };
+            return (levels
+                .voice
+                .max(levels.instruments)
+                .max(levels.bass)
+                .max(levels.keys)
+                > 0.)
+                .then_some(levels);
+        }
         let instruments = present(frame.rms[2]);
         let separate = frame.bass_rms.is_some();
         let low = frame.bass_rms.map_or(instruments, present);
@@ -80,6 +104,7 @@ fn tonal_levels(plan: &MixPlan) -> impl Fn(&TrackAnalysis, bool, f32, f32) -> Op
         };
         Some(Levels {
             voice: level(vox, g_vox, frame.rms[0]),
+            keys: 0.,
             instruments: level(
                 instruments,
                 if separate { inst } else { inst.min(bass) },
@@ -112,7 +137,7 @@ pub(crate) fn tuning(plan: &MixPlan, ctx: &crate::PlanContext<'_>) -> Tuning {
     if plan.incoming_start_bar >= plan.overlap_end_bar() {
         return Tuning::Original;
     }
-    if plan.stem_mix.is_none()
+    if plan.stem_lines(false).is_none()
         || plan.lanes.loop_a.is_some()
         || plan.lanes.loop_b.is_some()
         || plan.transition_mode != Some(mixless_protocol::TransitionMode::BeatBlend)

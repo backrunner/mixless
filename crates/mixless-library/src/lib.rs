@@ -13,6 +13,7 @@ mod pair_costs;
 pub mod portable;
 mod recording_metadata;
 mod schema;
+mod six;
 mod sources;
 mod spotify_album;
 mod spotify_artwork;
@@ -75,6 +76,8 @@ pub enum LibraryError {
     OrderChanged,
     #[error("invalid cue index {0}")]
     CueIndex(u8),
+    #[error("Stem analysis belongs to another mixer")]
+    StemLayout,
     #[error("analysis cache: {0}")]
     AnalysisJson(#[from] serde_json::Error),
     /// A newer build wrote this file and the change was not additive; the
@@ -178,6 +181,24 @@ impl Library {
                 version INTEGER NOT NULL,
                 payload TEXT NOT NULL,
                 FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS track_analysis_six (
+                track_id INTEGER PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS cue_versions_six (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cues_six (
+                track_id INTEGER NOT NULL REFERENCES cue_versions_six(track_id) ON DELETE CASCADE,
+                idx INTEGER NOT NULL,
+                frame INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY(track_id, idx)
             );
             CREATE TABLE IF NOT EXISTS track_waveforms (
                 track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
@@ -394,25 +415,7 @@ impl Library {
     }
 
     pub fn cues(&self, id: TrackId) -> Result<Vec<Cue>, LibraryError> {
-        let conn = self.conn.lock().expect("library mutex");
-        let mut stmt = conn.prepare(
-            "SELECT idx, frame, kind, user_set FROM cues WHERE track_id = ?1 ORDER BY idx",
-        )?;
-        let rows = stmt.query_map(params![id.0], |r| {
-            let kind_s: String = r.get(2)?;
-            let kind = match kind_s.as_str() {
-                "in" => CueKind::In,
-                "out" => CueKind::Out,
-                _ => CueKind::Hot,
-            };
-            Ok(Cue {
-                index: r.get::<_, i64>(0)? as u8,
-                frame: r.get::<_, i64>(1)? as u64,
-                kind,
-                user_set: r.get::<_, i64>(3)? != 0,
-            })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.cues_for(id, false)
     }
 
     pub fn set_analysis_meta(
@@ -437,7 +440,7 @@ impl Library {
         content_hash: &str,
         version: u32,
     ) -> Result<(), LibraryError> {
-        let payload = serde_json::to_string(analysis)?;
+        let payload = six::encode(analysis, false)?;
         let conn = self.conn.lock().expect("library mutex");
         let count=conn.execute("INSERT INTO track_analysis (track_id,content_hash,version,payload)
             SELECT id,content_hash,?3,?4 FROM tracks WHERE id=?1 AND content_hash=?2
@@ -464,9 +467,7 @@ impl Library {
             )
             .optional()?;
         drop(conn);
-        payload
-            .map(|json| serde_json::from_str(&json).map_err(LibraryError::from))
-            .transpose()
+        payload.map(|json| six::decode(&json, false)).transpose()
     }
 
     /// A track is playable only when its row and cached payload describe the
@@ -497,6 +498,13 @@ impl Library {
             "DELETE FROM track_analysis WHERE track_id=?1 AND content_hash!=?2",
             params![id.0, hash],
         )?;
+        if tx.execute(
+            "DELETE FROM track_analysis_six WHERE track_id=?1 AND content_hash!=?2",
+            params![id.0, hash],
+        )? != 0
+        {
+            tx.execute("DELETE FROM cue_versions_six WHERE track_id=?1", [id.0])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -757,20 +765,16 @@ mod tests {
 
     #[test]
     fn open_and_import_missing_is_io() {
-        let dir = std::env::temp_dir().join(format!("mixless-lib-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let lib = Library::open(&dir.join("lib.db")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("lib.db")).unwrap();
         assert!(lib.import_file(Path::new("/no/such/file.wav")).is_err());
         assert!(lib.list_tracks().unwrap().is_empty());
     }
 
     #[test]
     fn open_migrates_legacy_track_table_for_artwork() {
-        let dir = std::env::temp_dir().join(format!("mixless-lib-migrate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("lib.db");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.db");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE tracks (

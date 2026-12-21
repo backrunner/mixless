@@ -32,7 +32,7 @@ fn keys_cover_all_options_cues_offsets_and_shortlist_mode() {
     let original = Key::new(&ctx, &options, false);
     assert_ne!(original, Key::new(&ctx, &options, true));
     let mut variants = Vec::new();
-    for i in 0..9 {
+    for i in 0..10 {
         let mut o = options.clone();
         match i {
             0 => o.harmonic_key_shift = true,
@@ -43,6 +43,7 @@ fn keys_cover_all_options_cues_offsets_and_shortlist_mode() {
             5 => o.earliest_outgoing_sec = f32::from_bits(1),
             6 => o.outgoing_entry_sec = -0.,
             7 => o.stem_playback = true,
+            8 => o.six_stems = true,
             _ => o.live_moves = LiveMoves::Active,
         }
         variants.push(o);

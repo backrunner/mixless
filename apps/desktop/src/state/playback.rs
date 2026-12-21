@@ -9,9 +9,19 @@ impl UiState {
     /* ---- engine commands ------------------------------------------------ */
 
     pub fn dispatch(&mut self, cmd: Command) {
-        if let Command::SetStemGain { deck, stem, .. } = &cmd {
+        if let Some((deck, stem)) = match &cmd {
+            Command::SetStemGain { deck, stem, .. }
+            | Command::SetStemEq { deck, stem, .. }
+            | Command::SetStemMuted { deck, stem, .. } => Some((deck, stem)),
+            Command::SetStemBacking { deck, .. } => {
+                Some((deck, &mixless_protocol::StemKind::Instruments))
+            }
+            _ => None,
+        } {
             let current = self.core.engine.snapshot();
             if !current.deck(*deck).stem_available(*stem)
+                || current.deck(*deck).six_stems_ready != self.core.six_stems()
+                || current.deck(*deck).six_stems_ready != self.deck(*deck).six_stems_ready
                 || current.deck(*deck).track_id != self.deck(*deck).track_id
             {
                 return;

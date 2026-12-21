@@ -2,6 +2,55 @@ use super::*;
 use meter::{Metric, Reading};
 
 #[test]
+fn six_stem_preview_pair_matches_serial_and_discards_stale_controls() {
+    use super::super::tests::{attach_silent_stems, setup};
+    use mixless_protocol::{BackgroundWorkers, SixStemMix, StemKind};
+
+    let (engine, mut plan) = setup(DeckId::A);
+    for deck in [DeckId::A, DeckId::B] {
+        attach_silent_stems(&engine, deck, true);
+    }
+    // With five silent files, all audible content belongs to Other.
+    let mut mix = SixStemMix {
+        outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
+        incoming: std::array::from_fn(|_| Polyline::constant(1.)),
+    };
+    mix.incoming[StemKind::Instruments.index()] = Polyline::constant(0.25);
+    plan.six_stem_mix = Some(Box::new(mix));
+    plan.requires_stems = true;
+    let prepared = engine.prepare_plan_on(plan, DeckId::A).unwrap();
+    let dense = &prepared.0;
+    let shared = &engine.shared;
+    let slots = [&shared.decks[0], &shared.decks[1]];
+    let mut guard = Guard {
+        slot: slots[0],
+        slots,
+        shared,
+        sources: Sources::capture(slots).unwrap(),
+        initial_frame: slots[0].playhead_frames(),
+        start_frame: dense.start_frame,
+        revision: engine.preparation_revision(),
+        began: std::time::Instant::now(),
+        paired_preview_sec: 0.,
+    };
+    let serial = render::initial(dense, &mut guard, None).unwrap();
+    assert_eq!(guard.paired_preview_sec, 0.);
+    assert_ne!(serial.0.output, serial.1.output);
+    let spare = || BackgroundWorkers::acquire_cpu(1, || true);
+    let paired = render::initial(dense, &mut guard, spare()).unwrap();
+    assert!(guard.paired_preview_sec > 0.);
+    assert_eq!(serial, paired);
+    engine
+        .dispatch(Command::SetStemGain {
+            deck: DeckId::A,
+            stem: StemKind::Keys,
+            value: 0.5,
+        })
+        .unwrap();
+    assert!(render::initial(dense, &mut guard, spare()).is_none());
+}
+
+#[test]
 fn only_live_preparation_has_a_wall_clock_deadline() {
     assert!(has_render_time(false, 7., 2.));
     assert!(!has_render_time(false, 8., 2.));

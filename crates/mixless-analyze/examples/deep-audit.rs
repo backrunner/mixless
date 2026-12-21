@@ -1,6 +1,8 @@
 //! Upgrade audited source tracks using the same native inference as the desktop.
 use std::{io::Read, path::Path, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 5 {
         return Err("deep-audit ANALYSES PATHS MODEL_DIR CACHE_DIR OUTPUT".into());

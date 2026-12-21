@@ -17,7 +17,11 @@ impl Preferences {
                     ),
                 ),
                 row(
-                    "Effects panel",
+                    if self.core.six_stems() {
+                        "FX and stems"
+                    } else {
+                        "FX"
+                    },
                     self.toggle(
                         "show-fx",
                         settings.show_fx,
@@ -193,22 +197,94 @@ impl Preferences {
         let download_dir = self.core.download_dir();
         let folder = crate::state::display_dir(&download_dir);
         let folder_tip = folder.clone();
-        let library = setting_group(
-            "Library",
-            vec![
+        let active = self.core.stem_model();
+        let pending = self.core.pending_stem_model();
+        let detail = if pending.is_some() {
+            format!("Using {} until both decks and AutoMix stop.", active.name())
+        } else if settings.six_stems && !active.six() {
+            if mixless_stems::six_stems_supported() {
+                "Four stems are active. Free up memory and select 6 stems to retry."
+            } else {
+                "Six stems need Apple Silicon, Metal, macOS 14 or later, 6 CPU cores and 8 GB of memory."
+            }.to_string()
+        } else if active == mixless_protocol::StemModel::DeFormerS {
+            "New separations use DeFormer-S. Noncommercial use only (CC BY-NC 4.0).".to_string()
+        } else if active.six() {
+            "New separations use DeFormer-M. Noncommercial use only (CC BY-NC 4.0).".to_string()
+        } else {
+            "BS-RoFormer is active. Six stems default to DeFormer-S (CC BY-NC 4.0).".to_string()
+        };
+        let processor = self.core.stem_processor();
+        let show_six_options = settings.six_stems || active.six();
+        let model_detail = if settings.six_stem_model == crate::settings::SixStemModel::DeFormerM
+            && active == mixless_protocol::StemModel::DeFormerS
+        {
+            "DeFormer-M needs 10 CPU cores, 16 GB of memory and normal memory pressure. Using DeFormer-S."
+        } else if settings.six_stem_model == crate::settings::SixStemModel::DeFormerM {
+            "Higher separation detail with slower processing. New stems only."
+        } else {
+            "Default six-stem model for faster processing. New stems only."
+        };
+        let mut library_rows = vec![setting_detail(
+            "Stem mixer",
+            &detail,
+            self.segmented(
+                "stem-layout",
+                &[(false, "4 stems"), (true, "6 stems")],
+                pending.unwrap_or(active).six(),
+                |s, six| {
+                    if six && s.core.settings.get().six_stems {
+                        s.core.request_stem_mode(true);
+                    } else {
+                        s.save_general(|p| p.six_stems = six)
+                    }
+                },
+                cx,
+            ),
+        )];
+        if show_six_options {
+            library_rows.push(setting_detail(
+                "Six-stem model",
+                model_detail,
+                self.segmented(
+                    "six-stem-model",
+                    &[
+                        (crate::settings::SixStemModel::DeFormerS, "DeFormer-S"),
+                        (crate::settings::SixStemModel::DeFormerM, "DeFormer-M"),
+                    ],
+                    settings.six_stem_model,
+                    |s, value| {
+                        if value == s.core.settings.get().six_stem_model {
+                            s.core.request_stem_mode(true);
+                        } else {
+                            s.save_general(|p| p.six_stem_model = value);
+                        }
+                    },
+                    cx,
+                ),
+            ));
+            library_rows.push(setting_detail(
+                "Fast separation",
+                "Uses INT8 acceleration on supported Apple Silicon for faster processing with reduced separation precision. New stems only.",
+                self.toggle(
+                    "six-stem-fast",
+                    settings.six_stem_fast,
+                    |s| s.save_general(|p| p.six_stem_fast = !p.six_stem_fast),
+                    cx,
+                ),
+            ));
+        }
+        library_rows.extend([
                 setting_detail(
                     "Stem & note analysis",
                     if !mixless_stems::inference_supported() {
-                        "This Mac can play stems imported from a package. Separation requires Apple Silicon."
-                    } else if self
-                        .core
-                        .stems
-                        .as_ref()
-                        .is_some_and(|s| s.has_bundled_models())
-                    {
+                        "Play imported stems on this Mac. Separation requires Apple Silicon."
+                    } else if processor.as_ref().is_some_and(|s| s.has_bundled_models()) {
                         "Uses the included models offline."
-                    } else if self.core.stems.as_ref().is_some_and(|s| s.models_ready()) {
+                    } else if processor.as_ref().is_some_and(|s| s.models_ready()) {
                         "Models downloaded. Runs locally."
+                    } else if active.six() {
+                        "Downloads the selected model and Basic Pitch. Six-stem analysis can take longer than playback."
                     } else {
                         "Downloads models on first use, then runs locally."
                     },
@@ -370,8 +446,8 @@ impl Preferences {
                             .text_color(theme::MUTED)
                             .child("Spotify downloads are grouped by playlist."),
                     ),
-            ],
-        );
+        ]);
+        let library = setting_group("Library", library_rows);
 
         setting_stack()
             .w_full()

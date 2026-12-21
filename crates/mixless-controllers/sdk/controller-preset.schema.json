@@ -209,8 +209,35 @@
         },
         {
           "deck": "a",
+          "type": "rack_toggle"
+        },
+        {
+          "deck": "a",
           "stem": "vocals",
           "type": "stem"
+        },
+        {
+          "deck": "a",
+          "stem": "vocals",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "vocals",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "vocals",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "vocals",
+          "type": "stem_eq"
         },
         {
           "deck": "a",
@@ -219,8 +246,137 @@
         },
         {
           "deck": "a",
+          "stem": "drums",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "a",
           "stem": "bass",
           "type": "stem"
+        },
+        {
+          "deck": "a",
+          "stem": "bass",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "a",
+          "stem": "keys",
+          "type": "stem"
+        },
+        {
+          "deck": "a",
+          "stem": "keys",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "a",
+          "stem": "sfx",
+          "type": "stem"
+        },
+        {
+          "deck": "a",
+          "stem": "sfx",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "a",
+          "type": "stem_other"
+        },
+        {
+          "deck": "a",
+          "stem": "instruments",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "a",
+          "stem": "instruments",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "a",
+          "stem": "instruments",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "a",
+          "stem": "instruments",
+          "type": "stem_eq"
         },
         {
           "deck": "a",
@@ -531,8 +687,35 @@
         },
         {
           "deck": "b",
+          "type": "rack_toggle"
+        },
+        {
+          "deck": "b",
           "stem": "vocals",
           "type": "stem"
+        },
+        {
+          "deck": "b",
+          "stem": "vocals",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "vocals",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "vocals",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "vocals",
+          "type": "stem_eq"
         },
         {
           "deck": "b",
@@ -541,8 +724,137 @@
         },
         {
           "deck": "b",
+          "stem": "drums",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "drums",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "b",
           "stem": "bass",
           "type": "stem"
+        },
+        {
+          "deck": "b",
+          "stem": "bass",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "bass",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "b",
+          "stem": "keys",
+          "type": "stem"
+        },
+        {
+          "deck": "b",
+          "stem": "keys",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "keys",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "b",
+          "stem": "sfx",
+          "type": "stem"
+        },
+        {
+          "deck": "b",
+          "stem": "sfx",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "sfx",
+          "type": "stem_eq"
+        },
+        {
+          "deck": "b",
+          "type": "stem_other"
+        },
+        {
+          "deck": "b",
+          "stem": "instruments",
+          "type": "stem_mute"
+        },
+        {
+          "band": "high",
+          "deck": "b",
+          "stem": "instruments",
+          "type": "stem_eq"
+        },
+        {
+          "band": "mid",
+          "deck": "b",
+          "stem": "instruments",
+          "type": "stem_eq"
+        },
+        {
+          "band": "low",
+          "deck": "b",
+          "stem": "instruments",
+          "type": "stem_eq"
         },
         {
           "deck": "b",
