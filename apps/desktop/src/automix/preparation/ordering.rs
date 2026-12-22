@@ -288,6 +288,12 @@ pub(super) fn arrange(core: &Arc<AppCore>, playlist: Vec<TrackId>) -> Vec<TrackI
                     .as_ref()
                     .map(|pairs| pairs as &dyn mixless_mixplan::order::PairCostCache),
             ) else {
+                // Cold pair scores are keyed by each track's exact analysis
+                // fingerprint and planner options, so flushing already-measured
+                // pairs on cancellation lets the next run resume without waste.
+                if let Some(pairs) = pairs {
+                    pairs.save(&core.library);
+                }
                 let mut arranging = core.mix_preparation.arranging.lock().expect("arranging");
                 if arranging
                     .as_ref()
