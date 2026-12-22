@@ -70,13 +70,24 @@ impl Processor {
             ));
         }
         let manifest = cache::manifest(path)?;
-        for index in 0..manifest.names().len() {
-            // Use the same strict decoder and integrity checks as playback.
-            let pcm = cache::audio(path, &manifest, index, active)?;
-            if (pcm.len() as f64 / 2. - duration as f64 * 44100.).abs() > 4. {
-                return Err(Error::Model(
-                    "Package stem duration is not aligned with its track".into(),
-                ));
+        if manifest.format().is_solid_bank() {
+            let indices: Vec<usize> = (0..manifest.names().len()).collect();
+            for pcm in cache::selected_audio(path, &manifest, &indices, active)? {
+                if (pcm.len() as f64 / 2. - duration as f64 * 44100.).abs() > 4. {
+                    return Err(Error::Model(
+                        "Package stem duration is not aligned with its track".into(),
+                    ));
+                }
+            }
+        } else {
+            for index in 0..manifest.names().len() {
+                // Use the same strict decoder and integrity checks as playback.
+                let pcm = cache::audio(path, &manifest, index, active)?;
+                if (pcm.len() as f64 / 2. - duration as f64 * 44100.).abs() > 4. {
+                    return Err(Error::Model(
+                        "Package stem duration is not aligned with its track".into(),
+                    ));
+                }
             }
         }
         Ok(())

@@ -612,9 +612,34 @@ fn compressed_stems_roundtrip_with_their_format_and_exact_playback_length() {
         } else {
             mixless_stems::STORAGE_VERSION
         };
-        for (format, fixture) in [
-            ("flac", include_bytes!("fixtures/stem.flac").as_slice()),
-            ("mp3", include_bytes!("fixtures/stem.mp3").as_slice()),
+        let stem_names: &[&str] = if model.six() {
+            &["vocals", "drums", "bass", "keys", "sfx"]
+        } else {
+            &["vocals", "drums", "instruments", "bass"]
+        };
+        let qaab_inputs: Vec<quaaudio::BankTrackInput> = stem_names
+            .iter()
+            .map(|&stem| quaaudio::BankTrackInput {
+                key: stem.into(),
+                sample_rate: 44100,
+                channels: 2,
+                precision: quaaudio::SamplePrecision::Int24,
+                mode: quaaudio::CodecMode::Lossless,
+                pcm_i32: vec![419_430; 4410 * 2],
+                pcm_f32: Vec::new(),
+            })
+            .collect();
+        let (qaab_bytes, _) =
+            quaaudio::build_solid_bank(&qaab_inputs, quaaudio::DEFAULT_SOLID_CHUNK_BUDGET).unwrap();
+
+        for (format, solid, fixture) in [
+            (
+                "flac",
+                false,
+                include_bytes!("fixtures/stem.flac").as_slice(),
+            ),
+            ("mp3", false, include_bytes!("fixtures/stem.mp3").as_slice()),
+            ("qua_audio", true, qaab_bytes.as_slice()),
         ] {
             let root = tempfile::tempdir().unwrap();
             let lib = Library::open(&root.path().join("library.db")).unwrap();
@@ -627,22 +652,28 @@ fn compressed_stems_roundtrip_with_their_format_and_exact_playback_length() {
             let dir = p.cache_path(&hash);
             let mut metadata: serde_json::Value =
                 serde_json::from_slice(&fs::read(dir.join("analysis.json")).unwrap()).unwrap();
+            let file_count = if solid { 1 } else { n };
             metadata["storage"] = serde_json::json!({
-                "version":version, "format": format, "frames": 4410, "gain": vec![1.; n],
-                "bytes": vec![fixture.len(); n], "blake3": vec![blake3::hash(fixture).to_hex().to_string(); n]
+                "version": version,
+                "format": format,
+                "frames": 4410,
+                "gain": vec![1.; n],
+                "bytes": vec![fixture.len(); file_count],
+                "blake3": vec![blake3::hash(fixture).to_hex().to_string(); file_count]
             });
             fs::write(
                 dir.join("analysis.json"),
                 serde_json::to_vec(&metadata).unwrap(),
             )
             .unwrap();
-            for stem in if model.six() {
-                &["vocals", "drums", "bass", "keys", "sfx"][..]
-            } else {
-                &["vocals", "drums", "instruments", "bass"][..]
-            } {
+            for stem in stem_names {
                 fs::remove_file(dir.join(format!("{stem}.wav"))).unwrap();
-                fs::write(dir.join(format!("{stem}.{format}")), fixture).unwrap();
+                if !solid {
+                    fs::write(dir.join(format!("{stem}.{format}")), fixture).unwrap();
+                }
+            }
+            if solid {
+                fs::write(dir.join("stems.qaab"), fixture).unwrap();
             }
             let path = root.path().join("compressed.mixpack");
             assert_eq!(export_all(&lib, &p, &path).stems, 1);
@@ -664,10 +695,14 @@ fn compressed_stems_roundtrip_with_their_format_and_exact_playback_length() {
             let pcm = q.playback(&hash, 4410, 44100).unwrap().unwrap();
             assert_eq!(pcm.has_six(), model.six());
             assert_eq!(pcm.bytes(), 4410 * if model.six() { 40 } else { 24 });
-            assert!(q
-                .cache_path(&hash)
-                .join(format!("vocals.{format}"))
-                .exists());
+            if solid {
+                assert!(q.cache_path(&hash).join("stems.qaab").exists());
+            } else {
+                assert!(q
+                    .cache_path(&hash)
+                    .join(format!("vocals.{format}"))
+                    .exists());
+            }
             assert!(!q.cache_path(&hash).join("vocals.wav").exists());
             // A second export/import preserves the encoding without transcoding.
             let next = dest.path().join("next.mixpack");

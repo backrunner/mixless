@@ -73,7 +73,12 @@ fn decoded_formats_share_transport_stretch_fx_and_unity_original() {
     let mix: Vec<f32> = (0..stems.bass.len())
         .map(|i| stems.audio.iter().map(|s| s[i]).sum::<f32>() + stems.bass[i])
         .collect();
-    for format in [StorageFormat::Wav, StorageFormat::Flac, StorageFormat::Mp3] {
+    for format in [
+        StorageFormat::QuaAudio,
+        StorageFormat::Flac,
+        StorageFormat::Wav,
+        StorageFormat::Mp3,
+    ] {
         let path = p.cache_path("render");
         cache::save_as(&path, &stems, &analysis, format, &|| true).unwrap();
         let manifest = cache::manifest(&path).unwrap();

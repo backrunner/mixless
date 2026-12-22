@@ -79,7 +79,7 @@ impl Default for Settings {
             six_stems: false,
             six_stem_model: SixStemModel::DeFormerS,
             six_stem_fast: false,
-            stem_storage: mixless_stems::StorageFormat::Wav,
+            stem_storage: mixless_stems::StorageFormat::QuaAudio,
             quantize: true,
             filter_resonance: true,
             xf_curve: XfCurve::EqualPower,
@@ -258,7 +258,10 @@ mod tests {
         assert!(settings.quantize);
         assert_eq!(settings.jog_sensitivity, 1.);
         assert_eq!(settings.deck_elapsed, [false; 2]);
-        assert_eq!(settings.stem_storage, mixless_stems::StorageFormat::Wav);
+        assert_eq!(
+            settings.stem_storage,
+            mixless_stems::StorageFormat::QuaAudio
+        );
         assert_eq!(settings.six_stem_model, SixStemModel::DeFormerS);
         assert!(!settings.six_stem_fast);
         assert_eq!(settings.cue_mix, 0.);
@@ -268,8 +271,11 @@ mod tests {
         assert_eq!(settings.audio.master_device.as_deref(), Some("USB"));
         assert_eq!(settings.audio.buffer_frames, None);
         assert_eq!(settings.audio.bit_depth, None);
-        let legacy: Settings = serde_json::from_str(r#"{"audio":{"buffer_frames":null}}"#).unwrap();
+        let legacy: Settings =
+            serde_json::from_str(r#"{"audio":{"buffer_frames":null},"stem_storage":"mp3"}"#)
+                .unwrap();
         assert_eq!(legacy.audio.buffer_frames, None);
+        assert_eq!(legacy.stem_storage, mixless_stems::StorageFormat::Mp3);
         assert!(
             Settings {
                 cue_gain: f32::NAN,

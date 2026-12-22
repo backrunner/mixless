@@ -1,0 +1,4 @@
+QuaAudio
+Copyright 2026 QuaDevTeam
+
+This product includes cleanroom audio signal processing, entropy coding, and solid archive software developed by QuaDevTeam for QuaEngine.

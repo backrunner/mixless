@@ -60,6 +60,9 @@ pub(crate) fn write(
         }
         StorageFormat::Flac => super::flac::encode(path, samples, gain, active)?,
         StorageFormat::Mp3 => mp3(path, samples, gain, active)?,
+        StorageFormat::QuaAudio => {
+            return Err(codec_error("QuaAudio stems are encoded as a solid bank"));
+        }
     }
     Ok(gain)
 }

@@ -121,13 +121,24 @@ pub(crate) fn read_version(
             return Ok(None);
         }
         let recheck = version == crate::six::VERSION && dir.join(RECHECK_AUDIO).is_file();
-        for (i, name) in manifest.files()[1..].iter().enumerate() {
-            let path = dir.join(name);
-            if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[i])
-                || crate::codec::probe(&path, storage.format).ok() != Some(storage.frames)
-                || (recheck && digest(&path, &|| true)? != storage.blake3[i])
+        if storage.format.is_solid_bank() {
+            let path = dir.join(crate::storage::BANK_FILE);
+            if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[0])
+                || crate::codec::quaaudio::probe_bank(&path, manifest.names(), storage.frames)
+                    .is_err()
+                || (recheck && digest(&path, &|| true)? != storage.blake3[0])
             {
                 return Ok(None);
+            }
+        } else {
+            for (i, name) in manifest.files()[1..].iter().enumerate() {
+                let path = dir.join(name);
+                if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[i])
+                    || crate::codec::probe(&path, storage.format).ok() != Some(storage.frames)
+                    || (recheck && digest(&path, &|| true)? != storage.blake3[i])
+                {
+                    return Ok(None);
+                }
             }
         }
     } else {
@@ -164,6 +175,34 @@ pub(crate) fn audio(
     index: usize,
     active: &impl Fn() -> bool,
 ) -> Result<Vec<f32>> {
+    if manifest.format().is_solid_bank() {
+        let storage = manifest
+            .storage
+            .as_ref()
+            .ok_or_else(|| crate::Error::Model("Missing solid bank storage metadata".into()))?;
+        let six = manifest.analysis.version == crate::six::VERSION;
+        if !storage.valid(manifest.analysis.duration_sec, manifest.analysis.version) {
+            return Err(if six {
+                crate::Error::DamagedAudio
+            } else {
+                crate::Error::Model("Corrupt stem cache".into())
+            });
+        }
+        let name = *manifest
+            .names()
+            .get(index)
+            .ok_or_else(|| crate::Error::Model("Invalid cached stem index".into()))?;
+        return crate::codec::quaaudio::read_bank_one(
+            &dir.join(crate::storage::BANK_FILE),
+            name,
+            storage.frames,
+            storage.gain[index],
+            storage.bytes[0],
+            &storage.blake3[0],
+            six,
+            active,
+        );
+    }
     let files = manifest.files();
     let path = dir.join(
         files
@@ -186,6 +225,52 @@ pub(crate) fn audio(
         (hound::WavReader::open(&path)?.duration() as u64, 1.)
     };
     crate::codec::read(&path, manifest.format(), frames, gain, active)
+}
+
+pub(crate) fn selected_audio(
+    dir: &Path,
+    manifest: &Manifest,
+    indices: &[usize],
+    active: &impl Fn() -> bool,
+) -> Result<Vec<Vec<f32>>> {
+    if manifest.format().is_solid_bank() {
+        let storage = manifest
+            .storage
+            .as_ref()
+            .ok_or_else(|| crate::Error::Model("Missing solid bank storage metadata".into()))?;
+        let six = manifest.analysis.version == crate::six::VERSION;
+        if !storage.valid(manifest.analysis.duration_sec, manifest.analysis.version) {
+            return Err(if six {
+                crate::Error::DamagedAudio
+            } else {
+                crate::Error::Model("Corrupt stem cache".into())
+            });
+        }
+        let all_names = manifest.names();
+        let mut names = Vec::with_capacity(indices.len());
+        let mut gains = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let name = *all_names
+                .get(idx)
+                .ok_or_else(|| crate::Error::Model("Invalid cached stem index".into()))?;
+            names.push(name);
+            gains.push(storage.gain[idx]);
+        }
+        return crate::codec::quaaudio::read_bank(
+            &dir.join(crate::storage::BANK_FILE),
+            &names,
+            storage.frames,
+            &gains,
+            storage.bytes[0],
+            &storage.blake3[0],
+            six,
+            active,
+        );
+    }
+    indices
+        .iter()
+        .map(|&idx| audio(dir, manifest, idx, active))
+        .collect()
 }
 
 fn digest(path: &Path, active: &impl Fn() -> bool) -> Result<String> {
@@ -283,52 +368,6 @@ pub(crate) fn stage_audio(
         .tempdir_in(root)?;
     let temp_path = temp.path();
 
-    let cancelled = AtomicBool::new(false);
-    let bg_active = || !cancelled.load(Ordering::Relaxed);
-    let fg_active = || {
-        if active() {
-            true
-        } else {
-            cancelled.store(true, Ordering::Relaxed);
-            false
-        }
-    };
-
-    let encode = |i: usize| {
-        stage_one_stem(
-            temp_path,
-            sources[i].0,
-            sources[i].1,
-            frames,
-            format,
-            &bg_active,
-        )
-    };
-    let results = std::thread::scope(|scope| {
-        let mut jobs = Vec::new();
-        for i in 1..sources.len() {
-            let encode = &encode;
-            jobs.push(scope.spawn(move || encode(i)));
-        }
-        let first = stage_one_stem(
-            temp_path,
-            sources[0].0,
-            sources[0].1,
-            frames,
-            format,
-            &fg_active,
-        );
-        if first.is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        let mut results = vec![first];
-        results.extend(
-            jobs.into_iter()
-                .map(|j| j.join().expect("stem encode thread")),
-        );
-        results
-    });
-
     let mut storage = Storage {
         version: if sources.len() == 5 {
             crate::storage::SIX_STORAGE_VERSION
@@ -341,11 +380,69 @@ pub(crate) fn stage_audio(
         bytes: Vec::new(),
         blake3: Vec::new(),
     };
-    for result in results {
-        let (gain, bytes, hash) = result?;
-        storage.gain.push(gain);
+    if format.is_solid_bank() {
+        let (gain, bytes, hash) = crate::codec::quaaudio::write_bank(
+            &temp_path.join(crate::storage::BANK_FILE),
+            &sources,
+            frames,
+            active,
+        )?;
+        storage.gain = gain;
         storage.bytes.push(bytes);
         storage.blake3.push(hash);
+    } else {
+        let cancelled = AtomicBool::new(false);
+        let bg_active = || !cancelled.load(Ordering::Relaxed);
+        let fg_active = || {
+            if active() {
+                true
+            } else {
+                cancelled.store(true, Ordering::Relaxed);
+                false
+            }
+        };
+
+        let encode = |i: usize| {
+            stage_one_stem(
+                temp_path,
+                sources[i].0,
+                sources[i].1,
+                frames,
+                format,
+                &bg_active,
+            )
+        };
+        let results = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for i in 1..sources.len() {
+                let encode = &encode;
+                jobs.push(scope.spawn(move || encode(i)));
+            }
+            let first = stage_one_stem(
+                temp_path,
+                sources[0].0,
+                sources[0].1,
+                frames,
+                format,
+                &fg_active,
+            );
+            if first.is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            let mut results = vec![first];
+            results.extend(
+                jobs.into_iter()
+                    .map(|j| j.join().expect("stem encode thread")),
+            );
+            results
+        });
+
+        for result in results {
+            let (gain, bytes, hash) = result?;
+            storage.gain.push(gain);
+            storage.bytes.push(bytes);
+            storage.blake3.push(hash);
+        }
     }
     crate::check(active)?;
     Ok(StagedAudio { temp, storage })

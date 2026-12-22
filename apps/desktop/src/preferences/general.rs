@@ -306,9 +306,10 @@ impl Preferences {
                     .child(self.segmented(
                         "stem-storage",
                         &[
-                            (mixless_stems::StorageFormat::Wav, "No compression"),
-                            (mixless_stems::StorageFormat::Flac, "Lossless"),
-                            (mixless_stems::StorageFormat::Mp3, "Lossy"),
+                            (mixless_stems::StorageFormat::QuaAudio, "QuaAudio"),
+                            (mixless_stems::StorageFormat::Flac, "FLAC"),
+                            (mixless_stems::StorageFormat::Wav, "WAV"),
+                            (mixless_stems::StorageFormat::Mp3, "MP3"),
                         ],
                         settings.stem_storage,
                         |s, value| s.save_general(|p| p.stem_storage = value),
@@ -320,11 +321,12 @@ impl Preferences {
                             .line_height(px(16.))
                             .text_color(theme::MUTED)
                             .child(match settings.stem_storage {
-                                mixless_stems::StorageFormat::Wav => "32-bit float WAV",
-                                mixless_stems::StorageFormat::Flac => {
-                                    "24-bit FLAC. Slight precision loss."
+                                mixless_stems::StorageFormat::QuaAudio => {
+                                    "24-bit lossless solid archive"
                                 }
-                                mixless_stems::StorageFormat::Mp3 => "320 kbps MP3",
+                                mixless_stems::StorageFormat::Flac => "24-bit lossless FLAC",
+                                mixless_stems::StorageFormat::Wav => "32-bit float WAV",
+                                mixless_stems::StorageFormat::Mp3 => "320 kbps lossy MP3",
                             }),
                     )
                     .child(

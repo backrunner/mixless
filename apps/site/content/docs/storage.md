@@ -46,13 +46,14 @@ In **Preferences → General → Library → Stem storage**, choose how newly ge
 
 | Choice | Format | Precision |
 | --- | --- | --- |
-| No compression (default) | 32-bit float WAV | Preserves the separator output. |
-| Lossless | 24-bit FLAC, compression level 8 | Lossless encoding of 24-bit PCM. Converting the 32-bit float output to 24-bit PCM introduces a small rounding error. |
-| Lossy | 320 kbps MP3 | Smaller files with lossy audio. |
+| QuaAudio (default) | 24-bit lossless solid archive (`stems.qaab`) | Packs all stems of a track into one lossless 24-bit archive with parallel decode. Converting 32-bit float separator output to 24-bit PCM introduces a tiny rounding error. |
+| FLAC | 24-bit FLAC, compression level 8 | Separate lossless 24-bit FLAC files per stem with the same 24-bit rounding floor. |
+| WAV | 32-bit float WAV | Separate uncompressed float files preserving the separator output bit-for-bit. |
+| MP3 | 320 kbps MP3 | Smaller files with lossy audio. |
 
-All three retain stereo at 44.1 kHz. Peaks above full scale are scaled before compression and restored when loading to avoid clipping. MP3 delay and padding are removed on decode so every stem keeps the same sample positions and length.
+All four retain stereo at 44.1 kHz. Peaks above full scale are scaled before compression and restored when loading to avoid clipping. MP3 delay and padding are removed on decode so every stem keeps the same sample positions and length.
 
-Files are decoded to aligned float audio before they reach the playback engine. Cue points, loops, tempo, pitch and FX use that shared audio path. At unity stem gains, playback uses the original track. Lossy stems can leave audible artifacts when isolated or subtracted; WAV is the default for preserving the separated audio. Note and musical-structure analysis uses the original separated floats before compression.
+Files are decoded to aligned float audio before they reach the playback engine. Cue points, loops, tempo, pitch and FX use that shared audio path. At unity stem gains, playback uses the original track. Lossy MP3 stems can leave audible artifacts when isolated or subtracted; QuaAudio is the default for lossless storage with smaller files and fast parallel loading. Note and musical-structure analysis uses the original separated floats before compression.
 
 Changing the setting keeps existing caches and does not interrupt playback. To regenerate them in the new format, clear the relevant stem cache in **Preferences → Storage** and run analysis again. Library packages preserve each cache's format; compressed stems require a version of mixless with compressed-cache support on the receiving Mac. Intel Macs can play imported four-stem caches.
 

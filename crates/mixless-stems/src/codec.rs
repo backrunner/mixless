@@ -4,6 +4,7 @@ mod decode;
 mod encode;
 #[cfg(any(stems_ort, test))]
 mod flac;
+pub(crate) mod quaaudio;
 #[cfg(test)]
 mod tests;
 pub(crate) use decode::{probe, read};

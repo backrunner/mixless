@@ -44,8 +44,7 @@ impl Processor {
         let origin = cache::Identity::detect(&analysis);
         drop(analysis);
         let manifest = cache::manifest(&root)?;
-        let read = |index: usize| -> Result<Vec<f32>> {
-            let samples = cache::audio(&root, &manifest, index, &|| true)?;
+        let align = |samples: Vec<f32>| -> Result<Vec<f32>> {
             let stored = samples.len();
             let mut aligned =
                 if version == crate::six::VERSION && sample_rate == crate::storage::RATE {
@@ -67,17 +66,77 @@ impl Processor {
             aligned.resize(frames as usize * 2, 0.);
             Ok(aligned)
         };
-        let audio = if version == 1 {
-            mixless_engine::StemBuffer::new(sample_rate, read(0)?, read(1)?)
-        } else if version == 2 {
-            mixless_engine::StemBuffer::with_bass(sample_rate, read(0)?, read(1)?, read(3)?)
+        let audio = if manifest.format().is_solid_bank() {
+            let indices: &[usize] = match version {
+                1 => &[0, 1],
+                2 => &[0, 1, 3],
+                _ => &[0, 1, 2, 3, 4],
+            };
+            let decoded = cache::selected_audio(&root, &manifest, indices, &|| true).inspect_err(
+                |error| {
+                    if matches!(error, Error::DamagedAudio) {
+                        cache::recheck_audio(&root);
+                    }
+                },
+            )?;
+            let mut lanes = decoded.into_iter();
+            if version == 1 {
+                mixless_engine::StemBuffer::new(
+                    sample_rate,
+                    align(lanes.next().unwrap())?,
+                    align(lanes.next().unwrap())?,
+                )
+            } else if version == 2 {
+                mixless_engine::StemBuffer::with_bass(
+                    sample_rate,
+                    align(lanes.next().unwrap())?,
+                    align(lanes.next().unwrap())?,
+                    align(lanes.next().unwrap())?,
+                )
+            } else if sample_rate == crate::storage::RATE {
+                let v = align(lanes.next().unwrap())?;
+                let d = align(lanes.next().unwrap())?;
+                let b = align(lanes.next().unwrap())?;
+                let k = align(lanes.next().unwrap())?;
+                let s = align(lanes.next().unwrap())?;
+                mixless_engine::StemBuffer::six(sample_rate, v, d, b, k, s)
+            } else {
+                let raw: [Vec<f32>; 5] = lanes
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| Error::Model("Incomplete six-stem bank".into()))?;
+                let [v, d, b, k, s] = read_six(sample_rate, &|i| {
+                    let stored = raw[i].len();
+                    let mut aligned = crate::resample::convert(&raw[i], 2, 44100, sample_rate);
+                    if aligned.len().abs_diff(frames as usize * 2) > 4
+                        && !exact_six_tail(frames, sample_rate, stored, aligned.len())
+                    {
+                        return Err(Error::Model("Stem duration alignment mismatch".into()));
+                    }
+                    if frames as usize * 2 > aligned.len() {
+                        aligned.reserve_exact(frames as usize * 2 - aligned.len());
+                    }
+                    aligned.resize(frames as usize * 2, 0.);
+                    Ok(aligned)
+                })?;
+                mixless_engine::StemBuffer::six(sample_rate, v, d, b, k, s)
+            }
         } else {
-            let [v, d, b, k, s] = read_six(sample_rate, &read).inspect_err(|error| {
-                if matches!(error, Error::DamagedAudio) {
-                    cache::recheck_audio(&root);
-                }
-            })?;
-            mixless_engine::StemBuffer::six(sample_rate, v, d, b, k, s)
+            let read = |index: usize| -> Result<Vec<f32>> {
+                align(cache::audio(&root, &manifest, index, &|| true)?)
+            };
+            if version == 1 {
+                mixless_engine::StemBuffer::new(sample_rate, read(0)?, read(1)?)
+            } else if version == 2 {
+                mixless_engine::StemBuffer::with_bass(sample_rate, read(0)?, read(1)?, read(3)?)
+            } else {
+                let [v, d, b, k, s] = read_six(sample_rate, &read).inspect_err(|error| {
+                    if matches!(error, Error::DamagedAudio) {
+                        cache::recheck_audio(&root);
+                    }
+                })?;
+                mixless_engine::StemBuffer::six(sample_rate, v, d, b, k, s)
+            }
         }
         .map_err(|e| Error::Model(e.into()))?;
         let audio = match origin {

@@ -45,6 +45,9 @@ fn open(
         StorageFormat::Wav => CODEC_ID_PCM_F32LE,
         StorageFormat::Flac => CODEC_ID_FLAC,
         StorageFormat::Mp3 => CODEC_ID_MP3,
+        StorageFormat::QuaAudio => {
+            return Err(codec_error("QuaAudio stems are decoded from a solid bank"));
+        }
     };
     if params.codec != codec
         || params.sample_rate != Some(RATE)

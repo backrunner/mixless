@@ -48,7 +48,7 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
     let (_temp, view, cx) = fixture(cx);
     view.update(cx, |s, cx| {
         s.tab = Tab::General;
-        assert_eq!(s.core.settings.get().stem_storage, StorageFormat::Wav);
+        assert_eq!(s.core.settings.get().stem_storage, StorageFormat::QuaAudio);
         cx.notify();
     });
     for (width, height) in [(940., 820.), (720., 540.)] {
@@ -65,9 +65,10 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
             );
         }
         for (id, format) in [
-            ("stem-storage-0", StorageFormat::Wav),
+            ("stem-storage-0", StorageFormat::QuaAudio),
             ("stem-storage-1", StorageFormat::Flac),
-            ("stem-storage-2", StorageFormat::Mp3),
+            ("stem-storage-2", StorageFormat::Wav),
+            ("stem-storage-3", StorageFormat::Mp3),
         ] {
             click(cx, id);
             view.read_with(cx, |s, _| {
@@ -85,7 +86,7 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
     view.update(cx, |s, _| {
         let blocked = s.core.settings.path.with_extension("json.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        s.save_general(|p| p.stem_storage = StorageFormat::Wav);
+        s.save_general(|p| p.stem_storage = StorageFormat::QuaAudio);
         assert_eq!(
             s.core.stems.as_ref().unwrap().storage_format(),
             StorageFormat::Mp3
@@ -95,13 +96,13 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
         s.reset_defaults();
         assert_eq!(
             s.core.stems.as_ref().unwrap().storage_format(),
-            StorageFormat::Wav
+            StorageFormat::QuaAudio
         );
         assert_eq!(
             crate::settings::SettingsStore::load(s.core.settings.path.clone())
                 .get()
                 .stem_storage,
-            StorageFormat::Wav
+            StorageFormat::QuaAudio
         );
     });
 }

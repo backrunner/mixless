@@ -89,9 +89,9 @@ pub fn import(
                 });
             if entry.stems.as_ref().is_some_and(|s| {
                 if record.six_stems {
-                    s.len() != 6
+                    !matches!(s.len(), 2 | 6)
                 } else {
-                    !matches!(s.len(), 4 | 5)
+                    !matches!(s.len(), 2 | 4 | 5)
                 }
             }) {
                 return Err(Error::Invalid("Invalid stem cache file count".into()));

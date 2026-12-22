@@ -39,7 +39,12 @@ fn audit_real_caches() {
             bass,
             residual_rms: manifest.analysis.residual_rms,
         };
-        for format in [StorageFormat::Wav, StorageFormat::Flac, StorageFormat::Mp3] {
+        for format in [
+            StorageFormat::QuaAudio,
+            StorageFormat::Flac,
+            StorageFormat::Wav,
+            StorageFormat::Mp3,
+        ] {
             let key = format!("{index}-{format:?}");
             let p = Processor::new(output.join("no-models"), output.join("cache"), false);
             let target = p.cache_path(&key);
@@ -69,7 +74,7 @@ fn audit_real_caches() {
                 if format == StorageFormat::Wav {
                     assert_eq!(peak, 0.);
                 }
-                if format == StorageFormat::Flac {
+                if format == StorageFormat::Flac || format == StorageFormat::QuaAudio {
                     assert!(peak <= storage.gain[i] / 16777216.);
                 }
                 errors.push(serde_json::json!({"stem": NAMES[i], "peak_error": peak, "snr_db": if noise > 0. {Some(10. * (signal / noise).log10())} else {None}, "gain": storage.gain[i]}));
