@@ -122,6 +122,11 @@ struct Cache {
     rejected: FxHashSet<[u32; 12]>,
 }
 
+#[derive(Default)]
+pub(super) struct SerialCache {
+    values: FxHashMap<[u32; 16], Option<f32>>,
+}
+
 pub(super) struct Costs {
     prepared: super::cost::Prepared,
     values: [Mutex<Cache>; 32],
@@ -218,6 +223,8 @@ impl Costs {
 
     /// Check a worker-local set of proven shared rejections before touching
     /// any shard lock; newly observed shared rejections are recorded locally.
+    /// Release the shard lock while scoring so concurrent jobs on the same
+    /// shard do not serialize behind `Prepared::score`.
     pub(super) fn get_with_local(&self, shape: &Shape, failures: &mut Failures) -> Option<f32> {
         let k = key(shape);
         let shared = shared_key(&k);
@@ -225,17 +232,19 @@ impl Costs {
             return None;
         }
         let index = shard_index(&shared);
-        let mut cache = self.values[index].lock().unwrap();
-        if cache.rejected.contains(&shared) {
-            drop(cache);
-            if failures.shared.len() >= 1024 {
-                failures.shared.clear();
+        {
+            let cache = self.values[index].lock().unwrap();
+            if cache.rejected.contains(&shared) {
+                drop(cache);
+                if failures.shared.len() >= 1024 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+                return None;
             }
-            failures.shared.insert(shared);
-            return None;
-        }
-        if let Some(&value) = cache.values.get(&k) {
-            return value;
+            if let Some(&value) = cache.values.get(&k) {
+                return value;
+            }
         }
         let value = self.prepared.score(shape);
         if let Err(reason) = &value {
@@ -243,32 +252,37 @@ impl Costs {
         }
         let shared_rejection = value.as_ref().is_err_and(Rejection::independent_of_drums);
         let value = value.ok();
-        if shared_rejection {
-            if cache.rejected.len() >= 128 {
-                cache.rejected.clear();
+        {
+            let mut cache = self.values[index].lock().unwrap();
+            if shared_rejection {
+                if cache.rejected.len() >= 128 {
+                    cache.rejected.clear();
+                }
+                cache.rejected.insert(shared);
+            } else {
+                if cache.values.len() >= 128 {
+                    cache.values.clear();
+                }
+                cache.values.insert(k, value);
             }
-            cache.rejected.insert(shared);
-            drop(cache);
+        }
+        if shared_rejection {
             if failures.shared.len() >= 1024 {
                 failures.shared.clear();
             }
             failures.shared.insert(shared);
-        } else {
-            if cache.values.len() >= 128 {
-                cache.values.clear();
-            }
-            cache.values.insert(k, value);
         }
         value
     }
 
-    /// Evaluate drum-only variants sharing the exact same six non-drum fades
-    /// under a single shard lock. A shared rejection immediately short-circuits
-    /// all remaining variants in the batch.
+    /// Evaluate drum-only variants sharing the exact same six non-drum fades.
+    /// Releases the shard lock during scoring. A shared rejection immediately
+    /// short-circuits all remaining variants in the batch.
     pub(super) fn batch_drums<const N: usize>(
         &self,
         shapes: &[Shape; N],
         local_rejected: &mut FxHashSet<[u32; 12]>,
+        shared_buf: &mut super::cost::PreparedShared,
     ) -> [Option<f32>; N] {
         let mut out = [None; N];
         if N == 0 {
@@ -279,13 +293,155 @@ impl Costs {
             return out;
         }
         let index = shard_index(&shared);
-        let mut cache = self.values[index].lock().unwrap();
-        if cache.rejected.contains(&shared) {
-            drop(cache);
+        let mut uncached = [false; N];
+        let mut keys = [[0u32; 16]; N];
+        let mut missing = 0usize;
+        {
+            let cache = self.values[index].lock().unwrap();
+            if cache.rejected.contains(&shared) {
+                drop(cache);
+                if local_rejected.len() >= 1024 {
+                    local_rejected.clear();
+                }
+                local_rejected.insert(shared);
+                return out;
+            }
+            for i in 0..N {
+                let k = key(&shapes[i]);
+                keys[i] = k;
+                if let Some(&value) = cache.values.get(&k) {
+                    out[i] = value;
+                } else {
+                    uncached[i] = true;
+                    missing += 1;
+                }
+            }
+        }
+        if missing == 0 {
+            return out;
+        }
+        if missing == 1 {
+            for i in 0..N {
+                if !uncached[i] {
+                    continue;
+                }
+                let value = self.prepared.score(&shapes[i]);
+                let shared_rej = value.as_ref().is_err_and(Rejection::independent_of_drums);
+                let value = value.ok();
+                {
+                    let mut cache = self.values[index].lock().unwrap();
+                    if shared_rej {
+                        if cache.rejected.len() >= 128 {
+                            cache.rejected.clear();
+                        }
+                        cache.rejected.insert(shared);
+                    } else {
+                        if cache.values.len() >= 128 {
+                            cache.values.clear();
+                        }
+                        cache.values.insert(keys[i], value);
+                    }
+                }
+                if shared_rej {
+                    if local_rejected.len() >= 1024 {
+                        local_rejected.clear();
+                    }
+                    local_rejected.insert(shared);
+                    return out;
+                }
+                out[i] = value;
+                break;
+            }
+            return out;
+        }
+        if self
+            .prepared
+            .prepare_shared(&shapes[0], shared_buf)
+            .is_err()
+        {
+            {
+                let mut cache = self.values[index].lock().unwrap();
+                if cache.rejected.len() >= 128 {
+                    cache.rejected.clear();
+                }
+                cache.rejected.insert(shared);
+            }
             if local_rejected.len() >= 1024 {
                 local_rejected.clear();
             }
             local_rejected.insert(shared);
+            return out;
+        }
+        for i in 0..N {
+            if !uncached[i] {
+                continue;
+            }
+            out[i] = self.prepared.score_with_shared(&shapes[i], shared_buf).ok();
+        }
+        {
+            let mut cache = self.values[index].lock().unwrap();
+            for i in 0..N {
+                if !uncached[i] {
+                    continue;
+                }
+                if cache.values.len() >= 128 {
+                    cache.values.clear();
+                }
+                cache.values.insert(keys[i], out[i]);
+            }
+        }
+        out
+    }
+
+    /// Single-threaded fast path (no mutex locking) used when outer pair search
+    /// already saturates the worker pool.
+    pub(super) fn get_serial(
+        &self,
+        shape: &Shape,
+        local: &mut SerialCache,
+        failures: &mut Failures,
+    ) -> Option<f32> {
+        let k = key(shape);
+        let shared = shared_key(&k);
+        if failures.shared.contains(&shared) {
+            return None;
+        }
+        if let Some(&value) = local.values.get(&k) {
+            return value;
+        }
+        let value = self.prepared.score(shape);
+        if let Err(reason) = &value {
+            failures.record(*shape, reason);
+        }
+        let shared_rejection = value.as_ref().is_err_and(Rejection::independent_of_drums);
+        let value = value.ok();
+        if shared_rejection {
+            if failures.shared.len() >= 4096 {
+                failures.shared.clear();
+            }
+            failures.shared.insert(shared);
+        } else {
+            if local.values.len() >= 4096 {
+                local.values.clear();
+            }
+            local.values.insert(k, value);
+        }
+        value
+    }
+
+    pub(super) fn batch_drums_serial<const N: usize>(
+        &self,
+        shapes: &[Shape; N],
+        local: &mut SerialCache,
+        local_rejected: &mut FxHashSet<[u32; 12]>,
+        shared_buf: &mut super::cost::PreparedShared,
+    ) -> [Option<f32>; N] {
+        let mut out = [None; N];
+        if N == 0 {
+            return out;
+        }
+        let shared = shape_shared_key(&shapes[0]);
+        if local_rejected.contains(&shared) {
             return out;
         }
         let mut uncached = [false; N];
@@ -294,7 +450,7 @@ impl Costs {
         for i in 0..N {
             let k = key(&shapes[i]);
             keys[i] = k;
-            if let Some(&value) = cache.values.get(&k) {
+            if let Some(&value) = local.values.get(&k) {
                 out[i] = value;
             } else {
                 uncached[i] = true;
@@ -311,53 +467,229 @@ impl Costs {
                 }
                 let value = self.prepared.score(&shapes[i]);
                 if value.as_ref().is_err_and(Rejection::independent_of_drums) {
-                    if cache.rejected.len() >= 128 {
-                        cache.rejected.clear();
-                    }
-                    cache.rejected.insert(shared);
-                    drop(cache);
-                    if local_rejected.len() >= 1024 {
+                    if local_rejected.len() >= 4096 {
                         local_rejected.clear();
                     }
                     local_rejected.insert(shared);
                     return out;
                 }
                 let value = value.ok();
-                if cache.values.len() >= 128 {
-                    cache.values.clear();
+                if local.values.len() >= 4096 {
+                    local.values.clear();
                 }
-                cache.values.insert(keys[i], value);
+                local.values.insert(keys[i], value);
                 out[i] = value;
                 break;
             }
             return out;
         }
-        let Some(prepared_shared) = self.prepared.prepare_shared(&shapes[0]) else {
-            if cache.rejected.len() >= 128 {
-                cache.rejected.clear();
-            }
-            cache.rejected.insert(shared);
-            drop(cache);
-            if local_rejected.len() >= 1024 {
+        if self
+            .prepared
+            .prepare_shared(&shapes[0], shared_buf)
+            .is_err()
+        {
+            if local_rejected.len() >= 4096 {
                 local_rejected.clear();
             }
             local_rejected.insert(shared);
             return out;
-        };
+        }
         for i in 0..N {
             if !uncached[i] {
                 continue;
             }
-            let value = self
-                .prepared
-                .score_with_shared(&shapes[i], &prepared_shared);
-            if cache.values.len() >= 128 {
-                cache.values.clear();
+            let value = self.prepared.score_with_shared(&shapes[i], shared_buf).ok();
+            if local.values.len() >= 4096 {
+                local.values.clear();
             }
-            cache.values.insert(keys[i], value);
+            local.values.insert(keys[i], value);
             out[i] = value;
         }
         out
+    }
+
+    /// Evaluate a 3-shape rhythm group sharing the exact same 6 non-drum fades,
+    /// preserving exact `seen` and `Failures` conflict recording order.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batch_drums_group(
+        &self,
+        group: &[Shape; 3],
+        failures: &mut Failures,
+        seen: &mut FxHashSet<[u32; 16]>,
+        mut serial: Option<&mut SerialCache>,
+        shared_buf: &mut super::cost::PreparedShared,
+        mut on_score: impl FnMut(Shape, f32),
+    ) {
+        let shared = shape_shared_key(&group[0]);
+        if failures.shared.contains(&shared) {
+            return;
+        }
+        let mut keys = [[0u32; 16]; 3];
+        let mut eligible = [false; 3];
+        for i in 0..3 {
+            if failures.rejects(&group[i]) {
+                continue;
+            }
+            let k = key(&group[i]);
+            if seen.contains(&k) || (0..i).any(|j| eligible[j] && keys[j] == k) {
+                continue;
+            }
+            keys[i] = k;
+            eligible[i] = true;
+        }
+        let mut cached = [None::<Option<f32>>; 3];
+        let mut missing = 0usize;
+        let mut first_missing = 0usize;
+        if let Some(local) = serial.as_deref() {
+            for i in 0..3 {
+                if !eligible[i] {
+                    continue;
+                }
+                if let Some(&v) = local.values.get(&keys[i]) {
+                    cached[i] = Some(v);
+                } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
+                    missing += 1;
+                }
+            }
+        } else {
+            let index = shard_index(&shared);
+            let cache = self.values[index].lock().unwrap();
+            if cache.rejected.contains(&shared) {
+                drop(cache);
+                if failures.shared.len() >= 1024 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+                for i in 0..3 {
+                    if eligible[i] {
+                        seen.insert(keys[i]);
+                    }
+                }
+                return;
+            }
+            for i in 0..3 {
+                if !eligible[i] {
+                    continue;
+                }
+                if let Some(&v) = cache.values.get(&keys[i]) {
+                    cached[i] = Some(v);
+                } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
+                    missing += 1;
+                }
+            }
+        }
+        if missing == 0 {
+            for i in 0..3 {
+                if !eligible[i] {
+                    continue;
+                }
+                seen.insert(keys[i]);
+                if let Some(Some(score)) = cached[i] {
+                    on_score(group[i], score);
+                }
+            }
+            return;
+        }
+        if missing == 1 {
+            for i in 0..3 {
+                if !eligible[i] || failures.rejects(&group[i]) || !seen.insert(keys[i]) {
+                    continue;
+                }
+                let score = if let Some(v) = cached[i] {
+                    v
+                } else {
+                    match serial.as_deref_mut() {
+                        Some(local) => self.get_serial(&group[i], local, failures),
+                        None => self.get_with_local(&group[i], failures),
+                    }
+                };
+                if let Some(c) = score {
+                    on_score(group[i], c);
+                }
+            }
+            return;
+        }
+        if let Err(reason) = self
+            .prepared
+            .prepare_shared(&group[first_missing], shared_buf)
+        {
+            failures.record(group[first_missing], &reason);
+            if serial.is_some() {
+                if failures.shared.len() >= 4096 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+            } else {
+                let index = shard_index(&shared);
+                {
+                    let mut cache = self.values[index].lock().unwrap();
+                    if cache.rejected.len() >= 128 {
+                        cache.rejected.clear();
+                    }
+                    cache.rejected.insert(shared);
+                }
+                if failures.shared.len() >= 1024 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+            }
+            for i in 0..=first_missing {
+                if eligible[i] {
+                    seen.insert(keys[i]);
+                    if let Some(Some(score)) = cached[i] {
+                        on_score(group[i], score);
+                    }
+                }
+            }
+            return;
+        }
+        let mut to_store = [(false, [0u32; 16], None::<f32>); 3];
+        for i in 0..3 {
+            if !eligible[i] || failures.rejects(&group[i]) || !seen.insert(keys[i]) {
+                continue;
+            }
+            let score = if let Some(v) = cached[i] {
+                v
+            } else {
+                let value = match self.prepared.score_with_shared(&group[i], shared_buf) {
+                    Ok(v) => Some(v),
+                    Err(at) => {
+                        failures.record(group[i], &Rejection::Level(at));
+                        None
+                    }
+                };
+                if let Some(local) = serial.as_deref_mut() {
+                    if local.values.len() >= 4096 {
+                        local.values.clear();
+                    }
+                    local.values.insert(keys[i], value);
+                } else {
+                    to_store[i] = (true, keys[i], value);
+                }
+                value
+            };
+            if let Some(c) = score {
+                on_score(group[i], c);
+            }
+        }
+        if serial.is_none() && to_store.iter().any(|x| x.0) {
+            let index = shard_index(&shared);
+            let mut cache = self.values[index].lock().unwrap();
+            for &(store, k, value) in &to_store {
+                if store {
+                    if cache.values.len() >= 128 {
+                        cache.values.clear();
+                    }
+                    cache.values.insert(k, value);
+                }
+            }
+        }
     }
 
     /// Independent trials share one immutable frame set. CPU cache lookups

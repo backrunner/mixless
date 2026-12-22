@@ -1,5 +1,5 @@
 //! An optimistic overlap bound avoids rendering schedules that cannot win.
-use super::{cost::envelopes::gains, Shape};
+use super::{cost::envelopes::Envelopes, Shape};
 use crate::PlanContext;
 use mixless_protocol::MixPlan;
 
@@ -31,26 +31,56 @@ pub(super) fn samples(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<Vec<
 
 pub(super) fn upper(samples: &[Sample], shape: &Shape, reference: [f32; 2]) -> f32 {
     let mut overlap = 0.;
-    let begin = shape[1]
-        .iter()
-        .map(|f| f.start.min(f.end))
-        .fold(f32::INFINITY, f32::min);
-    let end = shape[0]
-        .iter()
-        .map(|f| f.start.max(f.end))
-        .fold(0., f32::max);
+    let mut deck_min = [f32::INFINITY; 2];
+    let mut deck_max = [f32::NEG_INFINITY; 2];
+    for d in 0..2 {
+        for f in &shape[d] {
+            deck_min[d] = deck_min[d].min(f.start.min(f.end));
+            deck_max[d] = deck_max[d].max(f.start.max(f.end));
+        }
+    }
+    let begin = deck_min[1];
+    let end = deck_max[0].max(0.);
     let first = samples.partition_point(|f| f.u < begin);
     let last = samples.partition_point(|f| f.u <= end);
-    for f in &samples[first..last.max(first)] {
-        let g = gains(shape, f.u);
-        let power: [f32; 2] = std::array::from_fn(|d| {
-            (0..4).map(|s| f.parts[d][s] * g[d][s].powi(2)).sum::<f32>() / reference[d]
-        });
+    if first >= last {
+        return 0.;
+    }
+    let envelopes = Envelopes::new(shape);
+    for f in &samples[first..last] {
+        let u = f.u;
+        let g0 = if u < deck_min[0] {
+            [1.; 4]
+        } else if u >= deck_max[0] {
+            [0.; 4]
+        } else {
+            envelopes.at_deck(0, u)
+        };
+        let g1 = if u < deck_min[1] {
+            [0.; 4]
+        } else if u >= deck_max[1] {
+            [1.; 4]
+        } else {
+            envelopes.at_deck(1, u)
+        };
+        let p0 = (f.parts[0][0] * (g0[0] * g0[0])
+            + f.parts[0][1] * (g0[1] * g0[1])
+            + f.parts[0][2] * (g0[2] * g0[2])
+            + f.parts[0][3] * (g0[3] * g0[3]))
+            / reference[0];
+        if p0 < 0.01 * 0.999 {
+            continue;
+        }
+        let p1 = (f.parts[1][0] * (g1[0] * g1[0])
+            + f.parts[1][1] * (g1[1] * g1[1])
+            + f.parts[1][2] * (g1[2] * g1[2])
+            + f.parts[1][3] * (g1[3] * g1[3]))
+            / reference[1];
         // Final EQ and filters only attenuate these powers. The absolute
         // source floor therefore bounds participation; omit the relative mix
         // share floor, since unequal attenuation can increase that share.
         // A small rounding margin keeps floating-point routing conservative.
-        if power.iter().all(|p| *p >= 0.01 * 0.999) {
+        if p1 >= 0.01 * 0.999 {
             overlap += 0.125;
         }
     }

@@ -78,6 +78,57 @@ impl Drop for Scope<'_> {
     }
 }
 
+struct SignalTable {
+    exp20: f32,
+    exp250: f32,
+    exp20k: f32,
+    gain_db_two: f32,
+    pow_gain_two: f32,
+    fp_20k_20: [f32; 3],
+    fp_20k_exp20: [f32; 3],
+    fp_20k_exp250: [f32; 3],
+    fp_exp20k_exp20: [f32; 3],
+    fp_exp20k_exp250: [f32; 3],
+}
+
+#[inline(always)]
+fn filter_power_raw(lp: f32, hp: f32) -> [f32; 3] {
+    [70f32, 600., 5000.].map(|hz| 1. / ((1. + (hz / lp).powi(4)) * (1. + (hp / hz).powi(4))))
+}
+
+#[inline(always)]
+fn signal_table() -> &'static SignalTable {
+    static TABLE: std::sync::OnceLock<SignalTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let exp20 = crate::cursor::exp_ln_20();
+        let exp250 = crate::cursor::exp_ln_250();
+        let exp20k = crate::cursor::exp_ln_20k();
+        SignalTable {
+            exp20,
+            exp250,
+            exp20k,
+            gain_db_two: crate::part_routing::gain_db_two(),
+            pow_gain_two: crate::part_routing::pow_gain_two(),
+            fp_20k_20: filter_power_raw(20000., 20.),
+            fp_20k_exp20: filter_power_raw(20000., exp20),
+            fp_20k_exp250: filter_power_raw(20000., exp250),
+            fp_exp20k_exp20: filter_power_raw(exp20k, exp20),
+            fp_exp20k_exp250: filter_power_raw(exp20k, exp250),
+        }
+    })
+}
+
+#[inline(always)]
+fn pow10_tenth(tbl: &SignalTable, g: f32) -> f32 {
+    if g == 0. {
+        1.
+    } else if g == tbl.gain_db_two {
+        tbl.pow_gain_two
+    } else {
+        10f32.powf(g / 10.)
+    }
+}
+
 pub(super) struct DeckCursors<'a> {
     source: crate::cursor::PolylineCursor<'a>,
     gain: crate::cursor::PolylineCursor<'a>,
@@ -85,11 +136,14 @@ pub(super) struct DeckCursors<'a> {
     lp: crate::cursor::PolylineCursor<'a>,
     hp: crate::cursor::PolylineCursor<'a>,
     stems: Option<[crate::cursor::PolylineCursor<'a>; 4]>,
+    power_loaded: bool,
+    power: Option<std::sync::Arc<crate::level::evidence::TrackPower>>,
 }
 
 pub(super) struct Sampler<'a> {
     plan: &'a MixPlan,
     projection: Option<std::sync::Arc<crate::level::routed::Projection>>,
+    table: &'static SignalTable,
     xfader: crate::cursor::PolylineCursor<'a>,
     decks: [DeckCursors<'a>; 2],
 }
@@ -114,10 +168,13 @@ impl<'a> Sampler<'a> {
                 hp: crate::cursor::PolylineCursor::new(&filter.hp_hz),
                 stems: stems
                     .map(|s| std::array::from_fn(|i| crate::cursor::PolylineCursor::new(&s[i]))),
+                power_loaded: false,
+                power: None,
             };
         Self {
             plan: p,
             projection: crate::level::routed::projection(p),
+            table: signal_table(),
             xfader: crate::cursor::PolylineCursor::new(&l.xfader),
             decks: [
                 deck(
@@ -145,8 +202,14 @@ impl<'a> Sampler<'a> {
         b: &TrackAnalysis,
         u: f32,
     ) -> Option<[Sample; 2]> {
-        let x = ((self.xfader.sample(u) + 1.) * 0.5).clamp(0., 1.);
-        let s0 = self.sample_side(a, 0, u, 1. - x)?;
+        let row = if self.plan.six_stem_mix.is_none() {
+            self.projection.as_deref().and_then(|g| g.get(u)).copied()
+        } else {
+            None
+        };
+        let xf = row.map_or_else(|| self.xfader.sample(u), |r| r.route.crossfader);
+        let x = ((xf + 1.) * 0.5).clamp(0., 1.);
+        let s0 = self.sample_side(a, 0, u, 1. - x, row.as_ref())?;
         let s1 = self.sample_side(
             b,
             1,
@@ -156,19 +219,26 @@ impl<'a> Sampler<'a> {
             } else {
                 0.
             },
+            row.as_ref(),
         )?;
         Some([s0, s1])
     }
 
     #[inline]
     pub(super) fn sample_incoming(&mut self, b: &TrackAnalysis, u: f32) -> Option<Sample> {
-        let x = ((self.xfader.sample(u) + 1.) * 0.5).clamp(0., 1.);
+        let row = if self.plan.six_stem_mix.is_none() {
+            self.projection.as_deref().and_then(|g| g.get(u)).copied()
+        } else {
+            None
+        };
+        let xf = row.map_or_else(|| self.xfader.sample(u), |r| r.route.crossfader);
+        let x = ((xf + 1.) * 0.5).clamp(0., 1.);
         let fader = if u + 0.0001 >= self.plan.incoming_start_bar {
             x
         } else {
             0.
         };
-        self.sample_side(b, 1, u, fader)
+        self.sample_side(b, 1, u, fader, row.as_ref())
     }
 
     #[inline]
@@ -186,6 +256,7 @@ impl<'a> Sampler<'a> {
         side: usize,
         u: f32,
         fader: f32,
+        row: Option<&crate::level::routed::Knot>,
     ) -> Option<Sample> {
         if self.plan.six_stem_mix.is_some() {
             let s = crate::six::signal::measure(self.plan, t, side, u);
@@ -211,7 +282,12 @@ impl<'a> Sampler<'a> {
                 voice: false,
             });
         }
-        let (frame, power) = crate::level::evidence::frame(t, source)?;
+        if !d.power_loaded {
+            d.power = crate::level::evidence::track_power_arc(t);
+            d.power_loaded = true;
+        }
+        let (frame, power) =
+            crate::level::evidence::frame_with_power(t, source, d.power.as_deref())?;
         let mut result = Sample {
             raw: [0.; 4],
             heard: [0.; 4],
@@ -226,51 +302,59 @@ impl<'a> Sampler<'a> {
             }
             return Some(result);
         }
-        let (eq, gain, lp, hp, stem_gain) =
-            if let Some(row) = self.projection.as_ref().and_then(|grid| grid.get(u)) {
-                (
-                    row.eq[side],
-                    row.gain(side),
-                    20000.,
-                    row.cutoff(side),
-                    row.route.stems[side].map(|v| v.clamp(0., 1.)),
-                )
-            } else {
-                let eq = [d.eq[0].sample(u), d.eq[1].sample(u), d.eq[2].sample(u)];
-                let gain = d.gain.sample(u);
-                let lp = d.lp.sample_log(u).max(1.);
-                let hp = d.hp.sample_log(u).max(1.);
-                let stem_gain = match &mut d.stems {
-                    Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
-                    None => [1.; 4],
-                };
-                (eq, gain, lp, hp, stem_gain)
+        let (eq, gain, lp, hp, stem_gain) = if let Some(row) = row {
+            (
+                row.eq[side],
+                row.gain(side),
+                20000.,
+                row.cutoff(side),
+                row.route.stems[side].map(|v| v.clamp(0., 1.)),
+            )
+        } else {
+            let eq = [d.eq[0].sample(u), d.eq[1].sample(u), d.eq[2].sample(u)];
+            let gain = d.gain.sample(u);
+            let lp = d.lp.sample_log(u).max(1.);
+            let hp = d.hp.sample_log(u).max(1.);
+            let stem_gain = match &mut d.stems {
+                Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
+                None => [1.; 4],
             };
-        let filter_power = [70f32, 600., 5000.]
-            .map(|hz| 1. / ((1. + (hz / lp).powi(4)) * (1. + (hp / hz).powi(4))));
-        let g0 = gain + eq[0];
-        let gp0 = if g0 == 0. { 1. } else { 10f32.powf(g0 / 10.) };
+            (eq, gain, lp, hp, stem_gain)
+        };
+        let tbl = self.table;
+        let filter_power = if lp == 20000. {
+            if hp == tbl.exp20 {
+                tbl.fp_20k_exp20
+            } else if hp == 20. {
+                tbl.fp_20k_20
+            } else if hp == tbl.exp250 {
+                tbl.fp_20k_exp250
+            } else {
+                filter_power_raw(lp, hp)
+            }
+        } else if lp == tbl.exp20k {
+            if hp == tbl.exp20 {
+                tbl.fp_exp20k_exp20
+            } else if hp == tbl.exp250 {
+                tbl.fp_exp20k_exp250
+            } else {
+                filter_power_raw(lp, hp)
+            }
+        } else {
+            filter_power_raw(lp, hp)
+        };
+        let gp0 = pow10_tenth(tbl, gain + eq[0]);
         let gp1 = if eq[1] == eq[0] {
             gp0
         } else {
-            let g1 = gain + eq[1];
-            if g1 == 0. {
-                1.
-            } else {
-                10f32.powf(g1 / 10.)
-            }
+            pow10_tenth(tbl, gain + eq[1])
         };
         let gp2 = if eq[2] == eq[1] {
             gp1
         } else if eq[2] == eq[0] {
             gp0
         } else {
-            let g2 = gain + eq[2];
-            if g2 == 0. {
-                1.
-            } else {
-                10f32.powf(g2 / 10.)
-            }
+            pow10_tenth(tbl, gain + eq[2])
         };
         let gain_power = [gp0, gp1, gp2];
         let stem_p2 = [

@@ -37,8 +37,8 @@ pub use models::{
 };
 pub use phrases::{
     automatic_mix_points, drop_suspension, main_peak, major_peaks, peak_ranges, peak_units,
-    percussion_release, relative_recoveries, released_peak, MixCuePoints, PeakEvidence, PeakScope,
-    TrackPeaks,
+    percussion_release, relative_recoveries, released_peak, with_major_peaks, with_peak_ranges,
+    with_peak_units, MixCuePoints, PeakEvidence, PeakScope, TrackPeaks,
 };
 pub use snapshot::*;
 pub use stem_power::StemPower;

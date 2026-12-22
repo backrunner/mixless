@@ -247,16 +247,54 @@ pub fn tonal_intervals(t: &TrackAnalysis, start: f32, end: f32) -> Vec<(f32, f32
     if !start.is_finite() || !end.is_finite() || end <= start {
         return vec![];
     }
-    let mut edges = vec![start, end];
-    edges.extend(
-        t.sections
-            .iter()
-            .flat_map(|s| [s.start_sec, s.end_sec])
-            .filter(|s| *s > start && *s < end),
-    );
-    edges.sort_by(f32::total_cmp);
-    edges.dedup_by(|a, b| (*a - *b).abs() < 0.001);
-    let mut result = Vec::new();
+    let mut stack = [0f32; 32];
+    let mut heap = Vec::new();
+    let mut len = 2usize;
+    stack[0] = start;
+    stack[1] = end;
+    for s in &t.sections {
+        for sec in [s.start_sec, s.end_sec] {
+            if sec > start && sec < end {
+                if !heap.is_empty() {
+                    heap.push(sec);
+                } else if len < stack.len() {
+                    stack[len] = sec;
+                    len += 1;
+                } else {
+                    heap.reserve(len + 8);
+                    heap.extend_from_slice(&stack[..len]);
+                    heap.push(sec);
+                }
+            }
+        }
+    }
+    let edges: &mut [f32] = if heap.is_empty() {
+        &mut stack[..len]
+    } else {
+        &mut heap
+    };
+    if edges.len() <= 32 {
+        for i in 1..edges.len() {
+            let v = edges[i];
+            let mut j = i;
+            while j > 0 && v.total_cmp(&edges[j - 1]).is_lt() {
+                edges[j] = edges[j - 1];
+                j -= 1;
+            }
+            edges[j] = v;
+        }
+    } else {
+        edges.sort_by(f32::total_cmp);
+    }
+    let mut dedup_len = 1usize;
+    for i in 1..edges.len() {
+        if (edges[i] - edges[dedup_len - 1]).abs() >= 0.001 {
+            edges[dedup_len] = edges[i];
+            dedup_len += 1;
+        }
+    }
+    let edges = &edges[..dedup_len];
+    let mut result = Vec::with_capacity(edges.len());
     for pair in edges.windows(2) {
         let count = ((pair[1] - pair[0]) / 16.).ceil().max(1.) as usize;
         for i in 0..count {

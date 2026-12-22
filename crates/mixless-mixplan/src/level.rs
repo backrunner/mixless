@@ -18,6 +18,8 @@ fn lin(db: f32) -> f32 {
         0.
     } else if db == 0. {
         1.
+    } else if db == crate::part_routing::gain_db_two() {
+        crate::part_routing::lin_gain_two()
     } else {
         10f32.powf(db / 20.)
     }
@@ -49,17 +51,62 @@ const NEUTRAL_FILTER_GAIN: [f32; 3] = [
     f32::from_bits(0x3f7f8060),
 ];
 
+struct FilterGainTable {
+    exp20: f32,
+    exp250: f32,
+    exp20k: f32,
+    lp_exp20k: [f32; 3],
+    hp_exp20: [f32; 3],
+    hp_exp250: [f32; 3],
+    fg_20k_exp20: [f32; 3],
+    fg_20k_exp250: [f32; 3],
+    fg_exp20k_exp20: [f32; 3],
+    fg_exp20k_exp250: [f32; 3],
+}
+
+#[inline(always)]
+fn filter_gain_table() -> &'static FilterGainTable {
+    static TABLE: std::sync::OnceLock<FilterGainTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let exp20 = crate::cursor::exp_ln_20();
+        let exp250 = crate::cursor::exp_ln_250();
+        let exp20k = crate::cursor::exp_ln_20k();
+        let lp_exp20k = CENTRES.map(|hz| 1. / (1. + (hz / exp20k.max(1.)).powi(4)).sqrt());
+        let hp_exp20 = CENTRES.map(|hz| 1. / (1. + (exp20.max(1.) / hz).powi(4)).sqrt());
+        let hp_exp250 = CENTRES.map(|hz| 1. / (1. + (exp250.max(1.) / hz).powi(4)).sqrt());
+        FilterGainTable {
+            exp20,
+            exp250,
+            exp20k,
+            lp_exp20k,
+            hp_exp20,
+            hp_exp250,
+            fg_20k_exp20: std::array::from_fn(|b| NEUTRAL_LP[b] * hp_exp20[b]),
+            fg_20k_exp250: std::array::from_fn(|b| NEUTRAL_LP[b] * hp_exp250[b]),
+            fg_exp20k_exp20: std::array::from_fn(|b| lp_exp20k[b] * hp_exp20[b]),
+            fg_exp20k_exp250: std::array::from_fn(|b| lp_exp20k[b] * hp_exp250[b]),
+        }
+    })
+}
+
 /// Second-order magnitude of the channel filters at `CENTRES[band]`.
 #[inline]
 pub(super) fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
+    let ft = filter_gain_table();
     let hz = CENTRES[band];
     let low = if lp == 20000. {
         NEUTRAL_LP[band]
+    } else if lp == ft.exp20k {
+        ft.lp_exp20k[band]
     } else {
         1. / (1. + (hz / lp.max(1.)).powi(4)).sqrt()
     };
-    let high = if hp == 20. {
+    let high = if hp == ft.exp20 {
+        ft.hp_exp20[band]
+    } else if hp == 20. {
         NEUTRAL_HP[band]
+    } else if hp == ft.exp250 {
+        ft.hp_exp250[band]
     } else {
         1. / (1. + (hp.max(1.) / hz).powi(4)).sqrt()
     };
@@ -337,18 +384,39 @@ fn deck_controls(
     } else {
         lin(db2)
     };
-    let (fg0, fg1, fg2) = if lp == 20000. && hp == 20. {
-        (
-            NEUTRAL_FILTER_GAIN[0],
-            NEUTRAL_FILTER_GAIN[1],
-            NEUTRAL_FILTER_GAIN[2],
-        )
+    let ft = filter_gain_table();
+    let [fg0, fg1, fg2] = if lp == 20000. {
+        if hp == ft.exp20 {
+            ft.fg_20k_exp20
+        } else if hp == 20. {
+            NEUTRAL_FILTER_GAIN
+        } else if hp == ft.exp250 {
+            ft.fg_20k_exp250
+        } else {
+            [
+                filter_gain_band(lp, hp, 0),
+                filter_gain_band(lp, hp, 1),
+                filter_gain_band(lp, hp, 2),
+            ]
+        }
+    } else if lp == ft.exp20k {
+        if hp == ft.exp20 {
+            ft.fg_exp20k_exp20
+        } else if hp == ft.exp250 {
+            ft.fg_exp20k_exp250
+        } else {
+            [
+                filter_gain_band(lp, hp, 0),
+                filter_gain_band(lp, hp, 1),
+                filter_gain_band(lp, hp, 2),
+            ]
+        }
     } else {
-        (
+        [
             filter_gain_band(lp, hp, 0),
             filter_gain_band(lp, hp, 1),
             filter_gain_band(lp, hp, 2),
-        )
+        ]
     };
     routed::Deck {
         source: src,
@@ -368,6 +436,7 @@ fn projected_controls(
     p: &MixPlan,
     u: f32,
     row: &routed::Knot,
+    is_interior: bool,
     src: [routed::SourceDeck; 2],
 ) -> routed::Controls {
     let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
@@ -392,7 +461,11 @@ fn projected_controls(
             power.sqrt() * lin(db),
             row.eq[d],
             20000.,
-            row.cutoff(d),
+            if is_interior {
+                row.cutoff(d)
+            } else {
+                row.hp[d]
+            },
         ))
     })
 }

@@ -910,10 +910,14 @@ impl PrepCurve {
         if self.change <= 1e-6 {
             return (j as f32 / self.total_steps as f32).clamp(0., 1.);
         }
-        let cell_pos = j as f32 / 8.;
-        let ci = (cell_pos.floor() as usize).min(self.n_cells - 1);
-        let frac = (cell_pos - ci as f32).clamp(0., 1.);
-        (self.cell_cum[ci] + frac * (self.cell_cum[ci + 1] - self.cell_cum[ci])).clamp(0., 1.)
+        let ci = (j >> 3).min(self.n_cells - 1);
+        let c0 = self.cell_cum[ci];
+        let c1 = self.cell_cum[ci + 1];
+        if c0 == c1 {
+            return c0.clamp(0., 1.);
+        }
+        let frac = (j as f32 * 0.125 - ci as f32).clamp(0., 1.);
+        (c0 + frac * (c1 - c0)).clamp(0., 1.)
     }
 
     #[inline]
@@ -945,10 +949,14 @@ impl OverlapCurve {
         if self.change <= 1e-6 {
             return (j as f32 / self.total_steps as f32).clamp(0., 1.);
         }
-        let cell_pos = j as f32 / 8.;
-        let ci = (cell_pos.floor() as usize).min(self.n_cells - 1);
-        let frac = (cell_pos - ci as f32).clamp(0., 1.);
-        (self.cell_cum[ci] + frac * (self.cell_cum[ci + 1] - self.cell_cum[ci])).clamp(0., 1.)
+        let ci = (j >> 3).min(self.n_cells - 1);
+        let c0 = self.cell_cum[ci];
+        let c1 = self.cell_cum[ci + 1];
+        if c0 == c1 {
+            return c0.clamp(0., 1.);
+        }
+        let frac = (j as f32 * 0.125 - ci as f32).clamp(0., 1.);
+        (c0 + frac * (c1 - c0)).clamp(0., 1.)
     }
 
     #[inline]

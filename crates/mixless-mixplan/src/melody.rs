@@ -204,26 +204,44 @@ pub(crate) fn preserved_for_shape(
     if n < 4. {
         return true;
     }
-    let mut min_start = f32::INFINITY;
-    let mut max_end = f32::NEG_INFINITY;
-    for deck in shape {
-        for f in deck {
-            min_start = min_start.min(f.start).min(f.end);
-            max_end = max_end.max(f.start).max(f.end);
+    let mut deck_min = [f32::INFINITY; 2];
+    let mut deck_max = [f32::NEG_INFINITY; 2];
+    for d in 0..2 {
+        for f in &shape[d] {
+            deck_min[d] = deck_min[d].min(f.start.min(f.end));
+            deck_max[d] = deck_max[d].max(f.start.max(f.end));
         }
     }
+    let min_start = deck_min[0].min(deck_min[1]);
+    let max_end = deck_max[0].max(deck_max[1]);
+    let envelopes = crate::composition::Envelopes::new(shape);
     let raw_gains = |u: f32| -> [[f32; 4]; 2] {
         if u < min_start {
             [[1.; 4], [0.; 4]]
         } else if u >= max_end {
             [[0.; 4], [1.; 4]]
         } else {
-            [
-                std::array::from_fn(|s| 1. - shape[0][s].at(u)),
-                std::array::from_fn(|s| shape[1][s].at(u)),
-            ]
+            let g0 = if u < deck_min[0] {
+                [1.; 4]
+            } else if u >= deck_max[0] {
+                [0.; 4]
+            } else {
+                envelopes.at_deck(0, u)
+            };
+            let g1 = if u < deck_min[1] {
+                [0.; 4]
+            } else if u >= deck_max[1] {
+                [1.; 4]
+            } else {
+                envelopes.at_deck(1, u)
+            };
+            [g0, g1]
         }
     };
+    static LV_TWO: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let gain_db_two = crate::part_routing::gain_db_two();
+    let lv_two = *LV_TWO.get_or_init(|| 10f32.powf(gain_db_two / 20.));
+    let sqrt_half = 0.5f32.sqrt();
     for (d, t, source) in [
         (0, ctx.outgoing, &p.outgoing_source),
         (1, ctx.incoming, &p.incoming_source),
@@ -239,22 +257,44 @@ pub(crate) fn preserved_for_shape(
         } else {
             crate::part_routing::route(raw_gains(n)).gain_db
         };
-        let reference = 10f32.powf(ref_db / 20.);
+        let reference = if ref_db == 0. {
+            1.
+        } else if ref_db == gain_db_two {
+            lv_two
+        } else {
+            10f32.powf(ref_db / 20.)
+        };
         let ref_denom = reference.max(1e-6);
         let gain_at = |u: f32| -> f32 {
-            let r = crate::part_routing::route(raw_gains(u));
-            let x = (r.crossfader + 1.) * 0.5;
-            let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
+            let g = raw_gains(u);
+            if g[d][2] == 0. && (d == 0 || u < n) {
+                return 0.;
+            }
+            let r = crate::part_routing::route(g);
             let s = if d == 0 {
                 r.stems[0][2]
             } else {
                 r.stems[1][2].max(f32::from(u >= n))
             };
-            if s == 0. || fader == 0. {
+            if s == 0. {
+                return 0.;
+            }
+            if r.crossfader == 0. && r.gain_db == gain_db_two {
+                return sqrt_half * s * lv_two / ref_denom;
+            }
+            let x = (r.crossfader + 1.) * 0.5;
+            let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
+            if fader == 0. {
                 return 0.;
             }
             let db = r.gain_db;
-            let lv = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+            let lv = if db == 0. {
+                1.
+            } else if db == gain_db_two {
+                lv_two
+            } else {
+                10f32.powf(db / 20.)
+            };
             fader.sqrt() * s * lv / ref_denom
         };
         let count = (n * 32.) as usize;

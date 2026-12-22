@@ -120,13 +120,25 @@ pub(super) fn prepare(
     lanes.pitch_a = Polyline::constant(ctx.offset_a.pitch_semitones);
     lanes.pitch_b = Polyline::constant(ctx.offset_b.pitch_semitones + key_shift);
     let meter = ga.meter();
-    let source = |grid: &Grid<'_>, beat: f32, scale: f32| Polyline {
-        nodes: (0..=n as usize * 64)
-            .map(|j| {
-                let u = j as f32 / 64.;
-                (u, grid.sec(beat + u * meter * scale))
-            })
-            .collect(),
+    let source = |grid: &Grid<'_>, beat: f32, scale: f32| {
+        let count = n as usize * 64 + 1;
+        let mut nodes = Vec::with_capacity(count);
+        let beats = &grid.0.tempo.beats;
+        if beats.len() >= 2 {
+            let max_i = beats.len() - 2;
+            for j in 0..count {
+                let u = j as f32 * (1. / 64.);
+                let b = beat + u * meter * scale;
+                let i = (b.max(0.0) as usize).min(max_i);
+                nodes.push((u, beats[i] + (b - i as f32) * (beats[i + 1] - beats[i])));
+            }
+        } else {
+            for j in 0..count {
+                let u = j as f32 * (1. / 64.);
+                nodes.push((u, grid.sec(beat + u * meter * scale)));
+            }
+        }
+        Polyline { nodes }
     };
     let source_a = source(&ga, start_beat, 1.);
     let mut source_b = if blend {
@@ -309,71 +321,135 @@ impl Playback {
         } else {
             None
         };
-        let has_tempo_drift = |t: &TrackAnalysis| -> bool {
-            let mut lo = f32::INFINITY;
-            let mut hi = 0f32;
-            for s in &t.tempo.segments {
-                if s.bpm.is_finite() && s.bpm > 0. {
-                    lo = lo.min(s.bpm);
-                    hi = hi.max(s.bpm);
-                }
-            }
-            lo.is_finite() && lo > 0. && (hi / lo - 1.) > 0.002
-        };
-        let drift_a = has_tempo_drift(a);
-        let drift_b = has_tempo_drift(b);
-        let bpm_at_hint = |t: &TrackAnalysis, drift: bool, hint: &mut usize, beat: f32| -> f32 {
-            if drift && t.tempo.beats.len() >= 4 {
-                let i = (beat.max(0.).floor() as usize).min(t.tempo.beats.len() - 2);
-                let lo = i.saturating_sub(1);
-                let hi = (i + 2).min(t.tempo.beats.len() - 1);
-                let span = t.tempo.beats[hi] - t.tempo.beats[lo];
-                if hi > lo && span > 0.05 {
-                    let local = 60. * (hi - lo) as f32 / span;
-                    if local.is_finite() && (20.0..=400.0).contains(&local) {
-                        return local;
+        struct BpmCursor<'a> {
+            t: &'a TrackAnalysis,
+            drift: bool,
+            seg: usize,
+            seg_start: f32,
+            seg_end: f32,
+            seg_bpm: f32,
+            drift_idx: usize,
+            drift_bpm: f32,
+        }
+        impl<'a> BpmCursor<'a> {
+            fn new(t: &'a TrackAnalysis) -> Self {
+                let mut lo = f32::INFINITY;
+                let mut hi = 0f32;
+                for s in &t.tempo.segments {
+                    if s.bpm.is_finite() && s.bpm > 0. {
+                        lo = lo.min(s.bpm);
+                        hi = hi.max(s.bpm);
                     }
                 }
+                let drift = lo.is_finite() && lo > 0. && (hi / lo - 1.) > 0.002;
+                let (seg_start, seg_end, seg_bpm) = if !drift && t.tempo.segments.is_empty() {
+                    let raw = t.tempo.global_bpm;
+                    let clamped = if raw.is_finite() && raw > 0.0 {
+                        raw.clamp(20.0, 400.0)
+                    } else {
+                        120.0
+                    };
+                    (f32::NEG_INFINITY, f32::INFINITY, clamped)
+                } else {
+                    (f32::INFINITY, f32::NEG_INFINITY, 120.0)
+                };
+                Self {
+                    t,
+                    drift,
+                    seg: 0,
+                    seg_start,
+                    seg_end,
+                    seg_bpm,
+                    drift_idx: usize::MAX,
+                    drift_bpm: 120.0,
+                }
             }
-            let segs = &t.tempo.segments;
-            let mut raw = t.tempo.global_bpm;
-            if !segs.is_empty() {
-                let mut idx = (*hint).min(segs.len() - 1);
-                if beat < segs[idx].start_beat {
-                    idx = 0;
-                }
-                while idx < segs.len() && beat >= segs[idx].end_beat {
-                    idx += 1;
-                }
-                if idx < segs.len() {
-                    *hint = idx;
-                    if beat >= segs[idx].start_beat
-                        && beat < segs[idx].end_beat
-                        && segs[idx].bpm > 0.0
-                    {
-                        raw = segs[idx].bpm;
+            #[inline(always)]
+            fn at(&mut self, beat: f32) -> f32 {
+                if !self.drift {
+                    if beat >= self.seg_start && beat < self.seg_end {
+                        return self.seg_bpm;
+                    }
+                } else if self.t.tempo.beats.len() >= 4 {
+                    let i = (beat.max(0.).floor() as usize).min(self.t.tempo.beats.len() - 2);
+                    if i == self.drift_idx {
+                        return self.drift_bpm;
                     }
                 }
+                self.at_slow(beat)
             }
-            if raw.is_finite() && raw > 0.0 {
-                raw.clamp(20.0, 400.0)
-            } else {
-                120.0
+            #[cold]
+            #[inline(never)]
+            fn at_slow(&mut self, beat: f32) -> f32 {
+                let t = self.t;
+                if self.drift && t.tempo.beats.len() >= 4 {
+                    let i = (beat.max(0.).floor() as usize).min(t.tempo.beats.len() - 2);
+                    let lo = i.saturating_sub(1);
+                    let hi = (i + 2).min(t.tempo.beats.len() - 1);
+                    let span = t.tempo.beats[hi] - t.tempo.beats[lo];
+                    if hi > lo && span > 0.05 {
+                        let local = 60. * (hi - lo) as f32 / span;
+                        if local.is_finite() && (20.0..=400.0).contains(&local) {
+                            self.drift_idx = i;
+                            self.drift_bpm = local;
+                            return local;
+                        }
+                    }
+                }
+                let segs = &t.tempo.segments;
+                let mut raw = t.tempo.global_bpm;
+                if !segs.is_empty() {
+                    let mut idx = self.seg.min(segs.len() - 1);
+                    if beat < segs[idx].start_beat {
+                        idx = 0;
+                    }
+                    while idx < segs.len() && beat >= segs[idx].end_beat {
+                        idx += 1;
+                    }
+                    if idx < segs.len() {
+                        self.seg = idx;
+                        if beat >= segs[idx].start_beat
+                            && beat < segs[idx].end_beat
+                            && segs[idx].bpm > 0.0
+                        {
+                            raw = segs[idx].bpm;
+                            let clamped = if raw.is_finite() && raw > 0.0 {
+                                raw.clamp(20.0, 400.0)
+                            } else {
+                                120.0
+                            };
+                            if !self.drift {
+                                self.seg_start = segs[idx].start_beat;
+                                self.seg_end = segs[idx].end_beat;
+                                self.seg_bpm = clamped;
+                            }
+                            return clamped;
+                        }
+                    }
+                }
+                if raw.is_finite() && raw > 0.0 {
+                    raw.clamp(20.0, 400.0)
+                } else {
+                    120.0
+                }
             }
-        };
-        let mut seg_a = 0usize;
-        let mut seg_b = 0usize;
+        }
+        let mut bpm_a = BpmCursor::new(a);
+        let mut bpm_b = BpmCursor::new(b);
         let (mut lim_a, mut lim_b) = (0usize, 0usize);
         let meter_a = ga.meter();
         let const_bpm = (log_change == 0.).then(|| {
             let bpm = bpm_start_log.exp();
             (bpm, bpm.ln())
         });
+        let mut prev_p_bits = u32::MAX;
+        let mut prev_bpm_val = 0f32;
+        let mut prev_bpm_log_val = 0f32;
         for j in 0..=n as usize * 64 {
-            let u = j as f32 / 64.;
+            let u = j as f32 * (1. / 64.);
             let ba = start_beat + u * meter_a;
             let ta = source_a.nodes[j].1;
-            let bpm_a_nat = bpm_at_hint(a, drift_a, &mut seg_a, ba);
+            let bpm_a_nat = bpm_a.at(ba);
             let (bpm, bpm_log) = if blend {
                 if let Some((cb, cbl)) = const_bpm {
                     (cb, cbl)
@@ -381,8 +457,17 @@ impl Playback {
                     let p = masked_glide
                         .as_ref()
                         .map_or_else(|| ease(u / n), |curve| curve.progress_at(j));
-                    let b = (bpm_start_log + log_change * p).exp();
-                    (b, b.ln())
+                    let pb = p.to_bits();
+                    if pb == prev_p_bits {
+                        (prev_bpm_val, prev_bpm_log_val)
+                    } else {
+                        let b = (bpm_start_log + log_change * p).exp();
+                        let bl = b.ln();
+                        prev_p_bits = pb;
+                        prev_bpm_val = b;
+                        prev_bpm_log_val = bl;
+                        (b, bl)
+                    }
                 }
             } else {
                 (bpm_a_nat * ctx.offset_a.rate, 0.)
@@ -407,11 +492,13 @@ impl Playback {
                     return miss!();
                 }
                 if let Some(curve) = &masked_glide {
-                    let tb = blend_b.expect("masked_glide implies blend").1;
-                    let limit = curve.limit_at(&mut lim_a, &mut lim_b, ta, tb);
-                    let step_slope = (bpm_log - prev_log).abs() / dt as f32;
-                    if step_slope > limit * 1.05 {
-                        return miss!();
+                    if bpm_log != prev_log {
+                        let tb = blend_b.expect("masked_glide implies blend").1;
+                        let limit = curve.limit_at(&mut lim_a, &mut lim_b, ta, tb);
+                        let step_slope = (bpm_log - prev_log).abs() / dt as f32;
+                        if step_slope > limit * 1.05 {
+                            return miss!();
+                        }
                     }
                 }
                 wall += dt;
@@ -420,7 +507,7 @@ impl Playback {
             master.nodes.push((u, bpm));
             lanes.rate_a.nodes.push((u, ra));
             if let Some((bb, _)) = blend_b {
-                let rb = bpm * factor / bpm_at_hint(b, drift_b, &mut seg_b, bb);
+                let rb = bpm * factor / bpm_b.at(bb);
                 if !(0.5..=2.).contains(&ra)
                     || !(0.5..=2.).contains(&rb)
                     || !(0.88..=1.12).contains(&(rb / ctx.offset_b.rate))

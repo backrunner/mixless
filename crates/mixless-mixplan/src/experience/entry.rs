@@ -52,7 +52,10 @@ pub fn established_entry(p: &MixPlan, b: &TrackAnalysis) -> f32 {
     let Some(reference) = signal::reference(b) else {
         return super::control_entry(p);
     };
-    let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
+    let gain_b_n = crate::level::routed::projection(p)
+        .and_then(|g| g.endpoint_end().map(|k| k.gain(1)))
+        .unwrap_or_else(|| p.lanes.gain_b.sample(n));
+    let trim = 10f32.powf(gain_b_n / 10.).max(1e-12);
     let mut sampler = signal::Sampler::new(p);
     let mut entry = p.t_in_b;
     for i in (0..(n * 16.) as usize).rev() {
@@ -97,7 +100,10 @@ fn first_audible_entry(p: &MixPlan, b: &TrackAnalysis) -> Option<f32> {
         return None;
     }
     let reference = signal::reference(b)?;
-    let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
+    let gain_b_n = crate::level::routed::projection(p)
+        .and_then(|g| g.endpoint_end().map(|k| k.gain(1)))
+        .unwrap_or_else(|| p.lanes.gain_b.sample(n));
+    let trim = 10f32.powf(gain_b_n / 10.).max(1e-12);
     let mut sampler = signal::Sampler::new(p);
     for i in 0..(n * 16.) as usize {
         let u = (i as f32 + 0.5) / 16.;

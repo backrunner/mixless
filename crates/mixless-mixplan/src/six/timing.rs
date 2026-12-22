@@ -70,6 +70,9 @@ fn at(s: &StemAnalysis, sec: f32) -> Option<StemPower> {
 }
 
 pub(super) fn band_gains(p: &MixPlan, d: usize, u: f32, gain: f32) -> [f32; 3] {
+    if gain == 0. {
+        return [0.; 3];
+    }
     let (eq, filter) = if d == 0 {
         (&p.lanes.eq_a, &p.lanes.filter_a)
     } else {
@@ -87,7 +90,12 @@ pub(super) fn band_gains(p: &MixPlan, d: usize, u: f32, gain: f32) -> [f32; 3] {
     };
     let db = [eq.low.sample(u), eq.mid.sample(u), eq.high.sample(u)];
     std::array::from_fn(|b| {
-        gain * crate::level::filter_gain_band(lp, hp, b) * 10f32.powf(db[b] / 20.)
+        let eq_lin = if db[b] == 0. {
+            1.
+        } else {
+            10f32.powf(db[b] / 20.)
+        };
+        gain * crate::level::filter_gain_band(lp, hp, b) * eq_lin
     })
 }
 

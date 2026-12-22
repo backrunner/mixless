@@ -207,6 +207,7 @@ impl Drop for Scope<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn frame(t: &TrackAnalysis, sec: f32) -> Option<(&StemFrame, Power)> {
     let stems = t.stems.as_ref()?;
     with_track(t, |values| sample(&stems.frames, sec, values))
@@ -250,7 +251,7 @@ pub(crate) fn with_vocal_index<T>(
     })
 }
 
-pub(super) fn track_power_arc(t: &TrackAnalysis) -> Option<Arc<TrackPower>> {
+pub(crate) fn track_power_arc(t: &TrackAnalysis) -> Option<Arc<TrackPower>> {
     VALUES.with(|v| {
         v.borrow().as_ref().and_then(|v| {
             v.iter()
@@ -258,6 +259,16 @@ pub(super) fn track_power_arc(t: &TrackAnalysis) -> Option<Arc<TrackPower>> {
                 .map(|(_, values)| Arc::clone(values))
         })
     })
+}
+
+#[inline]
+pub(crate) fn frame_with_power<'a>(
+    t: &'a TrackAnalysis,
+    sec: f32,
+    values: Option<&TrackPower>,
+) -> Option<(&'a StemFrame, Power)> {
+    let stems = t.stems.as_ref()?;
+    sample(&stems.frames, sec, values)
 }
 
 fn with_track<T>(t: &TrackAnalysis, f: impl FnOnce(Option<&TrackPower>) -> T) -> T {

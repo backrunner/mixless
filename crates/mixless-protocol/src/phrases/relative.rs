@@ -106,6 +106,57 @@ fn with_track<T>(t: &TrackAnalysis, f: impl FnOnce(&TrackPeaksInner) -> T) -> Op
     Some(f(&peaks.0))
 }
 
+pub(super) fn with_cached_peak_ranges<T>(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+    f: impl FnOnce(&[(f32, f32)]) -> T,
+) -> T {
+    let key = t as *const _ as usize;
+    let peaks = CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    });
+    match peaks {
+        Some(p) => f(p.0.ranges.get_or_init(|| compute(t))),
+        None => f(&compute(t)),
+    }
+}
+
+pub(super) fn with_cached_peak_units<T>(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+    f: impl FnOnce(&[(f32, f32)]) -> T,
+) -> T {
+    let key = t as *const _ as usize;
+    let peaks = CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    });
+    match peaks {
+        Some(p) => f(p.0.units.get_or_init(|| compute(t))),
+        None => f(&compute(t)),
+    }
+}
+
+pub(super) fn with_cached_major_peaks<T>(
+    t: &TrackAnalysis,
+    compute: fn(&TrackAnalysis) -> Windows,
+    f: impl FnOnce(&[(f32, f32)]) -> T,
+) -> T {
+    let key = t as *const _ as usize;
+    let peaks = CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
+    });
+    match peaks {
+        Some(p) => f(p.0.major.get_or_init(|| compute(t))),
+        None => f(&compute(t)),
+    }
+}
+
 pub(super) fn cached_peak_ranges(
     t: &TrackAnalysis,
     compute: fn(&TrackAnalysis) -> Windows,

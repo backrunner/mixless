@@ -83,9 +83,9 @@ pub(super) fn generate<'a>(
         .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
         .map(|peak| bar_at(&p.incoming_source, peak.0))
         .fold(n, f32::min);
-    let candidate = |shape: Shape, failures: &mut search::Failures| {
+    let candidate_with_score = |shape: Shape, score: Option<f32>| {
         // Count the audible overlap, not a reserved playback window.
-        costs.get_with_local(&shape, failures).map(|c| {
+        score.map(|c| {
             let base = (c / 100.).min(0.1) + harmony::cost(conflicts(), &shape, reference);
             let upper = samples().map_or(n, |samples| {
                 participation::upper(samples, &shape, reference)
@@ -107,27 +107,52 @@ pub(super) fn generate<'a>(
             }
         })
     };
-    let job = |index: usize, windows: &mut crate::melody::Search<'_>| {
+    let candidate = |shape: Shape,
+                     failures: &mut search::Failures,
+                     serial: Option<&mut search::SerialCache>| {
+        let score = match serial {
+            Some(local) => costs.get_serial(&shape, local, failures),
+            None => costs.get_with_local(&shape, failures),
+        };
+        candidate_with_score(shape, score)
+    };
+    let job = |index: usize,
+               windows: &mut crate::melody::Search<'_>,
+               mut serial: Option<&mut search::SerialCache>| {
         let mut candidates = Vec::new();
         let mut seen = search::FxHashSet::default();
         let mut failures = search::Failures::default();
-        let mut consider = |failures: &mut search::Failures, shape: Shape| {
-            if failures.rejects(&shape) {
-                return;
-            }
-            let key = search::key(&shape);
-            if !seen.insert(key) {
-                return;
-            }
-            if let Some(c) = candidate(shape, failures) {
-                candidates.push(c);
-            }
-        };
+        let mut shared_buf = cost::PreparedShared::default();
         if index == 4 {
-            for shape in alternatives::shapes(windows, p, ctx, voices, tonality, n) {
-                consider(&mut failures, shape);
-            }
+            alternatives::for_each_shape(windows, p, ctx, voices, tonality, n, |group| {
+                costs.batch_drums_group(
+                    &group,
+                    &mut failures,
+                    &mut seen,
+                    serial.as_deref_mut(),
+                    &mut shared_buf,
+                    |shape, score| {
+                        if let Some(c) = candidate_with_score(shape, Some(score)) {
+                            candidates.push(c);
+                        }
+                    },
+                );
+            });
         } else {
+            let mut consider = |failures: &mut search::Failures,
+                                serial: &mut Option<&mut search::SerialCache>,
+                                shape: Shape| {
+                if failures.rejects(&shape) {
+                    return;
+                }
+                let key = search::key(&shape);
+                if !seen.insert(key) {
+                    return;
+                }
+                if let Some(c) = candidate(shape, failures, serial.as_deref_mut()) {
+                    candidates.push(c);
+                }
+            };
             // Short windows can clamp multiple seeds onto exactly the
             // same anchor. Keep the first occurrence in search order.
             let anchors =
@@ -232,7 +257,19 @@ pub(super) fn generate<'a>(
                                 variant[deck][1].end = (variant[deck][1].start + width).min(n);
                                 trials[i + 1] = variant;
                             }
-                            let scores = costs.batch_drums(&trials, &mut failures.shared);
+                            let scores = match serial.as_deref_mut() {
+                                Some(local) => costs.batch_drums_serial(
+                                    &trials,
+                                    local,
+                                    &mut failures.shared,
+                                    &mut shared_buf,
+                                ),
+                                None => costs.batch_drums(
+                                    &trials,
+                                    &mut failures.shared,
+                                    &mut shared_buf,
+                                ),
+                            };
                             if scores.iter().any(Option::is_some) {
                                 scored_drum.store(true, Ordering::Relaxed);
                             }
@@ -250,21 +287,23 @@ pub(super) fn generate<'a>(
                     for mut template in shapes.iter().copied() {
                         template[0][1] = shape[0][1];
                         template[1][1] = shape[1][1];
-                        consider(&mut failures, template);
+                        consider(&mut failures, &mut serial, template);
                     }
                 }
             }
         }
         candidates
     };
+    let mut serial_cache = (!parallel).then(search::SerialCache::default);
     let groups = if !parallel {
         // Pair-level workers visit all five anchors on this same clock.
         // Retain projected phrases and any exact gate queries between jobs.
         let mut windows = crate::melody::Search::new(ctx, p, n);
-        (0..5).map(|i| job(i, &mut windows)).collect()
+        let local = serial_cache.as_mut().unwrap();
+        (0..5).map(|i| job(i, &mut windows, Some(local))).collect()
     } else {
         crate::order::parallel::map(5, |i| {
-            evidence.run(|| job(i, &mut crate::melody::Search::new(ctx, p, n)))
+            evidence.run(|| job(i, &mut crate::melody::Search::new(ctx, p, n), None))
         })
     };
     let mut seen = search::FxHashSet::default();
@@ -302,7 +341,7 @@ pub(super) fn generate<'a>(
                 if harmony::cost(conflicts, &variant, reference) < risk
                     && seen.insert(search::key(&variant))
                 {
-                    if let Some(c) = candidate(variant, &mut rejected) {
+                    if let Some(c) = candidate(variant, &mut rejected, serial_cache.as_mut()) {
                         result.push(c);
                     }
                 }
@@ -331,7 +370,7 @@ pub(super) fn generate<'a>(
         }
         phrasing::exchange(&mut shape, center + 0.75);
         if seen.insert(search::key(&shape)) {
-            if let Some(c) = candidate(shape, &mut rejected) {
+            if let Some(c) = candidate(shape, &mut rejected, serial_cache.as_mut()) {
                 result.push(c);
             }
         }

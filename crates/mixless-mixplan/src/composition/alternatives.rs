@@ -29,40 +29,78 @@ pub(super) fn rests(windows: &[Fade], target: f32) -> Vec<Fade> {
     choices
 }
 
-struct RestGroups<'a> {
-    windows: &'a [Fade],
-    spans: Vec<std::ops::Range<usize>>,
+#[derive(Clone, Copy)]
+struct RestSpan {
+    start: usize,
+    end: usize,
+    first_start: f32,
+    last_start: f32,
+    last_first_idx: usize,
 }
 
-impl<'a> RestGroups<'a> {
-    fn new(windows: &'a [Fade]) -> Self {
-        let mut spans: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
+struct RestGroups {
+    spans: Vec<RestSpan>,
+}
+
+impl RestGroups {
+    fn new() -> Self {
+        Self { spans: Vec::new() }
+    }
+
+    fn rebuild(&mut self, windows: &[Fade]) {
+        self.spans.clear();
+        let mut group_end = f32::NEG_INFINITY;
         for (i, &fade) in windows.iter().enumerate() {
-            if let Some((end, range)) = spans.last_mut().filter(|g| fade.start <= g.0 + 1e-4) {
-                *end = end.max(fade.end);
-                range.end = i + 1;
+            if let Some(span) = self
+                .spans
+                .last_mut()
+                .filter(|_| fade.start <= group_end + 1e-4)
+            {
+                group_end = group_end.max(fade.end);
+                if fade.start != span.last_start {
+                    span.last_start = fade.start;
+                    span.last_first_idx = i;
+                }
+                span.end = i + 1;
             } else {
-                spans.push((fade.end, i..i + 1));
+                group_end = fade.end;
+                self.spans.push(RestSpan {
+                    start: i,
+                    end: i + 1,
+                    first_start: fade.start,
+                    last_start: fade.start,
+                    last_first_idx: i,
+                });
             }
-        }
-        Self {
-            windows,
-            spans: spans.into_iter().map(|(_, r)| r).collect(),
         }
     }
 
-    fn select(&self, target: f32) -> Vec<Fade> {
-        let mut choices: Vec<Fade> = self
-            .spans
-            .iter()
-            .map(|r| {
-                let slice = &self.windows[r.clone()];
+    fn select_into(&self, windows: &[Fade], target: f32, out: &mut [Fade; 4]) -> usize {
+        let mut dists = [f32::INFINITY; 4];
+        let mut len = 0usize;
+        // Distinct non-overlapping groups are strictly ordered by `start`, so
+        // only the 4 groups left of `target`, the straddling group, and the 4
+        // groups right of `target` can ever enter the top 4.
+        let n_spans = self.spans.len();
+        let (lo, hi) = if n_spans <= 9 {
+            (0, n_spans)
+        } else {
+            let mid = self.spans.partition_point(|s| s.last_start < target);
+            (mid.saturating_sub(4), (mid + 5).min(n_spans))
+        };
+        for s in &self.spans[lo..hi] {
+            let picked = if target <= s.first_start {
+                windows[s.start]
+            } else if target >= s.last_start {
+                windows[s.last_first_idx]
+            } else {
+                let slice = &windows[s.start..s.end];
                 // `windows` is sorted by `start`. Find the earliest element
                 // minimizing `|start - target|`, matching strict `<` tie order.
                 let i = slice.partition_point(|f| f.start < target);
                 let left = (i > 0).then(|| {
-                    let s = slice[i - 1].start;
-                    let first = slice[..i].partition_point(|f| f.start < s);
+                    let st = slice[i - 1].start;
+                    let first = slice[..i].partition_point(|f| f.start < st);
                     slice[first]
                 });
                 let right = slice.get(i).copied();
@@ -78,26 +116,36 @@ impl<'a> RestGroups<'a> {
                     (None, Some(r)) => r,
                     (None, None) => unreachable!(),
                 }
-            })
-            .collect();
-        choices.sort_by(|a, b| {
-            (a.start - target)
-                .abs()
-                .total_cmp(&(b.start - target).abs())
-        });
-        choices.truncate(4);
-        choices
+            };
+            let d = (picked.start - target).abs();
+            if len == 4 && d.total_cmp(&dists[3]).is_ge() {
+                continue;
+            }
+            let mut pos = len.min(3);
+            if len < 4 {
+                len += 1;
+            }
+            while pos > 0 && d.total_cmp(&dists[pos - 1]).is_lt() {
+                dists[pos] = dists[pos - 1];
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            dists[pos] = d;
+            out[pos] = picked;
+        }
+        len
     }
 }
 
-pub(super) fn shapes(
+pub(super) fn for_each_shape(
     windows: &mut crate::melody::Search<'_>,
     p: &MixPlan,
     ctx: &PlanContext<'_>,
     voices: &[&[Fade]; 2],
     tonality: Tonality,
     n: f32,
-) -> Vec<Shape> {
+    mut visit: impl FnMut([Shape; 3]),
+) {
     let harmonic = tonality == Tonality::Compatible;
     let arrival = crate::drops::peaks(ctx.incoming)
         .iter()
@@ -124,11 +172,47 @@ pub(super) fn shapes(
             false
         }
     });
-    let outgoing_groups = RestGroups::new(voices[0]);
-    let mut result = Vec::new();
+    if outgoing.is_empty() {
+        return;
+    }
+    let mut outgoing_groups = RestGroups::new();
+    outgoing_groups.rebuild(voices[0]);
+    // Pre-filter incoming voice windows once; `voices[1]` is sorted by `start`.
+    let eligible_all: Vec<Fade> = voices[1]
+        .iter()
+        .copied()
+        .filter(|f| f.end <= n + 0.01)
+        .collect();
+    // Arrival melody windows depend only on `arrival`, never on `(start, end, voice_out)`.
+    let arrival_windows: Vec<(f32, f32)> = if arrival < n {
+        let bp_w = windows.windows(false, (arrival - 2., arrival));
+        let bp_n = windows.note_windows(false, (arrival - 2., arrival));
+        let mut all = Vec::with_capacity(bp_w.len() + bp_n.len());
+        all.extend(
+            bp_w.iter()
+                .chain(bp_n.iter())
+                .copied()
+                .filter(|f| f.0 >= p.incoming_start_bar - 0.001 && f.1 <= arrival + 0.001),
+        );
+        all
+    } else {
+        Vec::new()
+    };
+    let mut incoming_groups = RestGroups::new();
+    let mut prev_first: Option<usize> = None;
+    let mut incoming: Vec<(f32, f32)> = Vec::with_capacity(16);
+    let mut starts: Vec<f32> = Vec::with_capacity(4);
+    let mut cached_out_end: Option<u32> = None;
+    let mut out_voice_buf = [Fade { start: 0., end: 0. }; 4];
+    let mut out_voice_len = 0usize;
+    let mut in_voice_buf = [Fade { start: 0., end: 0. }; 4];
     for (start, end) in outgoing {
-        let outgoing_voices = outgoing_groups.select(end - 1.);
-        for voice_out in outgoing_voices {
+        let end_bits = end.to_bits();
+        if cached_out_end != Some(end_bits) {
+            out_voice_len = outgoing_groups.select_into(voices[0], end - 1., &mut out_voice_buf);
+            cached_out_end = Some(end_bits);
+        }
+        for &voice_out in &out_voice_buf[..out_voice_len] {
             let gate = if harmonic {
                 start
             } else {
@@ -136,28 +220,25 @@ pub(super) fn shapes(
             };
             let in_w = windows.windows(false, (gate - 1., gate + 1.));
             let in_n = windows.note_windows(false, (gate - 1., gate + 1.));
-            let mut incoming: Vec<(f32, f32)> = in_w
-                .iter()
-                .chain(in_n.iter())
-                .copied()
-                .filter(|f| {
-                    f.0 >= p.incoming_start_bar - 0.001
-                        && f.1 <= n + 0.01
-                        && (harmonic || f.0 >= gate - 1.5)
-                })
-                .take(8)
-                .collect();
+            incoming.clear();
+            incoming.extend(
+                in_w.iter()
+                    .chain(in_n.iter())
+                    .copied()
+                    .filter(|f| {
+                        f.0 >= p.incoming_start_bar - 0.001
+                            && f.1 <= n + 0.01
+                            && (harmonic || f.0 >= gate - 1.5)
+                    })
+                    .take(8),
+            );
             // A foreground opening can precede the nearest exchange rest.
             // Preserve distinct entrances that finish before B's first peak,
             // instead of considering only fades centred on A's melodic gate.
-            if arrival < n {
-                let bp_w = windows.windows(false, (arrival - 2., arrival));
-                let bp_n = windows.note_windows(false, (arrival - 2., arrival));
-                let mut starts = Vec::<f32>::new();
-                for f in bp_w.iter().chain(bp_n.iter()).copied() {
-                    if f.0 < p.incoming_start_bar - 0.001
-                        || f.1 > arrival + 0.001
-                        || (!harmonic && f.0 < gate - 1.5)
+            if !arrival_windows.is_empty() {
+                starts.clear();
+                for &f in &arrival_windows {
+                    if (!harmonic && f.0 < gate - 1.5)
                         || incoming
                             .iter()
                             .any(|old| (old.0 - f.0).abs() < 0.001 && (old.1 - f.1).abs() < 0.001)
@@ -184,66 +265,79 @@ pub(super) fn shapes(
             } else {
                 end.max(voice_out.end)
             };
-            let first = voices[1].partition_point(|f| f.start < voice_gate - 0.001);
-            let eligible: Vec<Fade> = voices[1][first..]
-                .iter()
-                .copied()
-                .filter(|f| f.end <= n + 0.01)
-                .collect();
-            let incoming_groups = RestGroups::new(&eligible);
+            let first = eligible_all.partition_point(|f| f.start < voice_gate - 0.001);
+            let eligible = &eligible_all[first..];
+            if prev_first != Some(first) {
+                incoming_groups.rebuild(eligible);
+                prev_first = Some(first);
+            }
             let landed_voice = (arrival >= voice_gate && arrival_safe).then_some(Fade {
                 start: arrival,
                 end: arrival,
             });
-            for (input_start, input_end) in incoming {
-                let mut incoming_voices = incoming_groups.select(input_end);
-                if let Some(landed) = landed_voice {
-                    incoming_voices.push(landed);
-                }
-                for voice_in in incoming_voices {
+            for &(input_start, input_end) in &incoming {
+                let in_len = incoming_groups.select_into(eligible, input_end, &mut in_voice_buf);
+                let mut voice_iter_buf = [Fade { start: 0., end: 0. }; 5];
+                voice_iter_buf[..in_len].copy_from_slice(&in_voice_buf[..in_len]);
+                let total_in = if let Some(landed) = landed_voice {
+                    voice_iter_buf[in_len] = landed;
+                    in_len + 1
+                } else {
+                    in_len
+                };
+                let bass = ((end + input_start) * 0.5)
+                    .min(arrival - 0.25)
+                    .max(p.incoming_start_bar + 0.25);
+                let out_mel = Fade { start, end };
+                let out_bass = Fade {
+                    start: bass - 0.25,
+                    end: bass,
+                };
+                let in_mel = Fade {
+                    start: input_start,
+                    end: input_end,
+                };
+                let in_bass = Fade {
+                    start: bass,
+                    end: (bass + 0.25).min(n),
+                };
+                let d0_a = Fade {
+                    start,
+                    end: (start + 1.).min(n),
+                };
+                let d0_b = Fade {
+                    start: input_start,
+                    end: (input_start + 1.).min(n),
+                };
+                let d1_0 = Fade {
+                    start: p.incoming_start_bar,
+                    end: (p.incoming_start_bar + 1.).min(n),
+                };
+                let r1 = (start - 4.).max(p.incoming_start_bar);
+                let d1_1 = Fade {
+                    start: r1,
+                    end: (r1 + 1.).min(n),
+                };
+                let d1_2 = d0_b;
+                for &voice_in in &voice_iter_buf[..total_in] {
                     // Rhythm may arrive before the foreground. A peak deadline
                     // is one useful anchor; the final energy check is decisive.
-                    for (rhythm_out, rhythm_in) in [
-                        (start, p.incoming_start_bar),
-                        (input_start, (start - 4.).max(p.incoming_start_bar)),
-                        (input_start, input_start),
-                    ] {
-                        let bass = ((end + input_start) * 0.5)
-                            .min(arrival - 0.25)
-                            .max(p.incoming_start_bar + 0.25);
-                        result.push([
-                            [
-                                voice_out,
-                                Fade {
-                                    start: rhythm_out,
-                                    end: (rhythm_out + 1.).min(n),
-                                },
-                                Fade { start, end },
-                                Fade {
-                                    start: bass - 0.25,
-                                    end: bass,
-                                },
-                            ],
-                            [
-                                voice_in,
-                                Fade {
-                                    start: rhythm_in,
-                                    end: (rhythm_in + 1.).min(n),
-                                },
-                                Fade {
-                                    start: input_start,
-                                    end: input_end,
-                                },
-                                Fade {
-                                    start: bass,
-                                    end: (bass + 0.25).min(n),
-                                },
-                            ],
-                        ]);
-                    }
+                    visit([
+                        [
+                            [voice_out, d0_a, out_mel, out_bass],
+                            [voice_in, d1_0, in_mel, in_bass],
+                        ],
+                        [
+                            [voice_out, d0_b, out_mel, out_bass],
+                            [voice_in, d1_1, in_mel, in_bass],
+                        ],
+                        [
+                            [voice_out, d0_b, out_mel, out_bass],
+                            [voice_in, d1_2, in_mel, in_bass],
+                        ],
+                    ]);
                 }
             }
         }
     }
-    result
 }

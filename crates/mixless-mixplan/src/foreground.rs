@@ -11,14 +11,78 @@ use crate::cursor::PolylineCursor;
 // Exact `((1. + (600. / 20000.0f32).powi(4)) * (1. + (20.0f32 / 600.).powi(4))).sqrt()`.
 const NEUTRAL_MID_DENOM: f32 = f32::from_bits(0x3f800008);
 
-#[inline]
-fn mid_filter_denom(lp: f32, hp: f32) -> f32 {
-    if lp == 20000. && hp == 20. {
-        return NEUTRAL_MID_DENOM;
-    }
+struct MidFilterTable {
+    exp20: f32,
+    exp250: f32,
+    exp20k: f32,
+    gain_db_two: f32,
+    lin_gain_two: f32,
+    denom_20k_exp20: f32,
+    denom_20k_exp250: f32,
+    denom_exp20k_exp20: f32,
+    denom_exp20k_exp250: f32,
+}
+
+#[inline(always)]
+fn mid_filter_denom_raw(lp: f32, hp: f32) -> f32 {
     let lp = lp.max(20.);
     let hp = hp.max(20.);
     ((1. + (600. / lp).powi(4)) * (1. + (hp / 600.).powi(4))).sqrt()
+}
+
+#[inline(always)]
+fn mid_filter_table() -> &'static MidFilterTable {
+    static TABLE: std::sync::OnceLock<MidFilterTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let exp20 = crate::cursor::exp_ln_20();
+        let exp250 = crate::cursor::exp_ln_250();
+        let exp20k = crate::cursor::exp_ln_20k();
+        MidFilterTable {
+            exp20,
+            exp250,
+            exp20k,
+            gain_db_two: crate::part_routing::gain_db_two(),
+            lin_gain_two: crate::part_routing::lin_gain_two(),
+            denom_20k_exp20: mid_filter_denom_raw(20000., exp20),
+            denom_20k_exp250: mid_filter_denom_raw(20000., exp250),
+            denom_exp20k_exp20: mid_filter_denom_raw(exp20k, exp20),
+            denom_exp20k_exp250: mid_filter_denom_raw(exp20k, exp250),
+        }
+    })
+}
+
+#[inline(always)]
+fn mid_filter_denom_with(mf: &MidFilterTable, lp: f32, hp: f32) -> f32 {
+    if lp == 20000. {
+        if hp == mf.exp20 {
+            return mf.denom_20k_exp20;
+        }
+        if hp == 20. {
+            return NEUTRAL_MID_DENOM;
+        }
+        if hp == mf.exp250 {
+            return mf.denom_20k_exp250;
+        }
+    } else if lp == mf.exp20k {
+        if hp == mf.exp20 {
+            return mf.denom_exp20k_exp20;
+        }
+        if hp == mf.exp250 {
+            return mf.denom_exp20k_exp250;
+        }
+    }
+    mid_filter_denom_raw(lp, hp)
+}
+
+#[inline(always)]
+fn db_to_amp(mf: &MidFilterTable, db: f32) -> f32 {
+    if db == 0. {
+        1.
+    } else if db == mf.gain_db_two {
+        mf.lin_gain_two
+    } else {
+        10f32.powf(db / 20.)
+    }
 }
 
 #[inline]
@@ -44,6 +108,8 @@ fn frame_at_hint<'a>(
 /// a drum-only preload or the residual deck's final stop.
 pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
+    let mf = mid_filter_table();
+    let grid = crate::level::routed::projection(p);
     let mut risk = 0f32;
     for (side, track, source, gain, eq, filter) in [
         (
@@ -67,27 +133,60 @@ pub(crate) fn uncertainty(p: &MixPlan, ctx: &PlanContext<'_>) -> f32 {
         let sec = if n < 2. || source.nodes.is_empty() {
             boundary
         } else {
-            let reference = gain.sample(if side == 0 { 0. } else { n });
+            let reference = grid
+                .as_ref()
+                .and_then(|g| {
+                    if side == 0 {
+                        g.endpoint_zero().map(|k| k.gain(0))
+                    } else {
+                        g.endpoint_end().map(|k| k.gain(1))
+                    }
+                })
+                .unwrap_or_else(|| gain.sample(if side == 0 { 0. } else { n }));
             let mut xf_c = PolylineCursor::new(&p.lanes.xfader);
             let mut gain_c = PolylineCursor::new(gain);
             let mut eq_c = PolylineCursor::new(&eq.mid);
             let mut lp_c = PolylineCursor::new(&filter.lp_hz);
             let mut hp_c = PolylineCursor::new(&filter.hp_hz);
             let mut stem_c = p.stem_lines(side == 1).map(|s| PolylineCursor::new(&s[0]));
-            (0..=(n * 16.) as usize)
+            let start = if side == 0 {
+                0
+            } else {
+                (p.incoming_start_bar.max(0.) * 16.).floor() as usize
+            };
+            (start..=(n * 16.) as usize)
                 .map(|i| i as f32 / 16.)
                 .filter(|u| side == 0 || *u >= p.incoming_start_bar)
                 .find(|&u| {
-                    let x = ((1. + xf_c.sample(u)) * 0.5).clamp(0., 1.);
-                    let fader = if side == 0 { 1. - x } else { x };
-                    let stem = stem_c.as_mut().map_or(1., |c| c.sample(u));
-                    let amplitude = if fader == 0. || stem == 0. {
-                        0.
+                    let amplitude = if let Some((row, interior)) =
+                        grid.as_ref().and_then(|g| g.get_any(u))
+                    {
+                        let x = ((1. + row.route.crossfader) * 0.5).clamp(0., 1.);
+                        let fader = if side == 0 { 1. - x } else { x };
+                        let stem = row.route.stems[side][0];
+                        if fader == 0. || stem == 0. {
+                            0.
+                        } else {
+                            let db = row.gain(side) - reference + row.eq[side][1];
+                            let hp = if interior {
+                                row.cutoff(side)
+                            } else {
+                                row.hp[side]
+                            };
+                            fader.sqrt() * stem * db_to_amp(mf, db)
+                                / mid_filter_denom_with(mf, 20000., hp)
+                        }
                     } else {
-                        let db = gain_c.sample(u) - reference + eq_c.sample(u);
-                        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
-                        fader.sqrt() * stem * g
-                            / mid_filter_denom(lp_c.sample_log(u), hp_c.sample_log(u))
+                        let x = ((1. + xf_c.sample(u)) * 0.5).clamp(0., 1.);
+                        let fader = if side == 0 { 1. - x } else { x };
+                        let stem = stem_c.as_mut().map_or(1., |c| c.sample(u));
+                        if fader == 0. || stem == 0. {
+                            0.
+                        } else {
+                            let db = gain_c.sample(u) - reference + eq_c.sample(u);
+                            fader.sqrt() * stem * db_to_amp(mf, db)
+                                / mid_filter_denom_with(mf, lp_c.sample_log(u), hp_c.sample_log(u))
+                        }
                     };
                     if side == 0 {
                         amplitude < 0.5
@@ -160,10 +259,13 @@ fn preserved_inner(
     // IN alone is insufficient when a later stem/fader envelope hides the
     // beginning of the word and reveals its middle.
     let l = &p.lanes;
-    let reference_b = l.gain_b.sample(n);
+    let mf = mid_filter_table();
+    let reference_b = grid
+        .and_then(|g| g.endpoint_end().map(|k| k.gain(1)))
+        .unwrap_or_else(|| l.gain_b.sample(n));
     let stem_in_line = p.stem_lines(true).map(|s| &s[StemKind::Vocals.index()]);
     let projected = |u: f32, deck: usize, part: usize| {
-        let row = grid?.get(u)?;
+        let (row, interior) = grid?.get_any(u)?;
         let x = row.route.crossfader;
         let fader = ((if deck == 0 { 1. - x } else { 1. + x }) * 0.5).clamp(0., 1.);
         let stem = row.route.stems[deck][part];
@@ -177,10 +279,15 @@ fn preserved_inner(
         if part == 0 {
             db += row.eq[deck][1];
         }
-        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        let g = db_to_amp(mf, db);
         let amp = fader.sqrt() * stem * g;
         Some(if part == 0 {
-            amp / mid_filter_denom(20000., row.cutoff(deck))
+            let hp = if interior {
+                row.cutoff(deck)
+            } else {
+                row.hp[deck]
+            };
+            amp / mid_filter_denom_with(mf, 20000., hp)
         } else {
             amp
         })
@@ -200,9 +307,10 @@ fn preserved_inner(
         }
         let db = ss(&l.gain_b, &mut in_hints[2], u, br) - reference_b
             + ss(&l.eq_b.mid, &mut in_hints[3], u, br);
-        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        let g = db_to_amp(mf, db);
         fader.sqrt() * stem * g
-            / mid_filter_denom(
+            / mid_filter_denom_with(
+                mf,
                 crate::cursor::sample_log_with_hint(&l.filter_b.lp_hz, &mut in_hints[4], u),
                 crate::cursor::sample_log_with_hint(&l.filter_b.hp_hz, &mut in_hints[5], u),
             )
@@ -265,9 +373,10 @@ fn preserved_inner(
         }
         let db =
             ss(&l.gain_a, &mut out_hints[2], u, br) + ss(&l.eq_a.mid, &mut out_hints[3], u, br);
-        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        let g = db_to_amp(mf, db);
         fader.sqrt() * stem * g
-            / mid_filter_denom(
+            / mid_filter_denom_with(
+                mf,
                 crate::cursor::sample_log_with_hint(&l.filter_a.lp_hz, &mut out_hints[4], u),
                 crate::cursor::sample_log_with_hint(&l.filter_a.hp_hz, &mut out_hints[5], u),
             )
@@ -290,7 +399,7 @@ fn preserved_inner(
             return 0.;
         }
         let db = ss(&l.gain_a, &mut bed_hints[2], u, br);
-        let g = if db == 0. { 1. } else { 10f32.powf(db / 20.) };
+        let g = db_to_amp(mf, db);
         fader.sqrt() * stem * g
     };
     let mut prior = voice_gain(0.);

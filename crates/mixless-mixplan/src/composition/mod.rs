@@ -63,6 +63,8 @@ fn highpass(g: [f32; 4], other: [f32; 4]) -> f32 {
     let exp = (1. - g[0]) * (1. - g[2]) * (1. - g[3]) * g[1] * other[3];
     if exp == 0. {
         20.
+    } else if exp == 1. {
+        250.
     } else {
         20. * 12.5f32.powf(exp)
     }
@@ -84,6 +86,17 @@ const HP20_DENOM: [f32; 3] = {
     ]
 };
 
+const HP250_DENOM: [f32; 3] = {
+    let d0 = 250f32 / 70.;
+    let d1 = 250f32 / 600.;
+    let d2 = 250f32 / 5000.;
+    [
+        1. + (d0 * d0) * (d0 * d0),
+        1. + (d1 * d1) * (d1 * d1),
+        1. + (d2 * d2) * (d2 * d2),
+    ]
+};
+
 #[inline(always)]
 fn power_with_filters(f: &Frame, g: [[f32; 4]; 2], highpass: [f32; 2]) -> [[f32; 3]; 2] {
     #[inline(always)]
@@ -92,23 +105,27 @@ fn power_with_filters(f: &Frame, g: [[f32; 4]; 2], highpass: [f32; 2]) -> [[f32;
         let g1 = gd[1] * gd[1];
         let g2 = gd[2] * gd[2];
         let g3 = gd[3] * gd[3];
-        let denom = if hp == 20. {
-            HP20_DENOM
+        let s0 = bands[0][0] * g0 + bands[1][0] * g1 + bands[2][0] * g2 + bands[3][0] * g3;
+        let s1 = bands[0][1] * g0 + bands[1][1] * g1 + bands[2][1] * g2 + bands[3][1] * g3;
+        let s2 = bands[0][2] * g0 + bands[1][2] * g1 + bands[2][2] * g2 + bands[3][2] * g3;
+        if hp == 20. {
+            [s0 / HP20_DENOM[0], s1 / HP20_DENOM[1], s2 / HP20_DENOM[2]]
+        } else if hp == 250. {
+            [
+                s0 / HP250_DENOM[0],
+                s1 / HP250_DENOM[1],
+                s2 / HP250_DENOM[2],
+            ]
         } else {
             let r0 = hp / 70.;
             let r1 = hp / 600.;
             let r2 = hp / 5000.;
             [
-                1. + (r0 * r0) * (r0 * r0),
-                1. + (r1 * r1) * (r1 * r1),
-                1. + (r2 * r2) * (r2 * r2),
+                s0 / (1. + (r0 * r0) * (r0 * r0)),
+                s1 / (1. + (r1 * r1) * (r1 * r1)),
+                s2 / (1. + (r2 * r2) * (r2 * r2)),
             ]
-        };
-        [
-            (bands[0][0] * g0 + bands[1][0] * g1 + bands[2][0] * g2 + bands[3][0] * g3) / denom[0],
-            (bands[0][1] * g0 + bands[1][1] * g1 + bands[2][1] * g2 + bands[3][1] * g3) / denom[1],
-            (bands[0][2] * g0 + bands[1][2] * g1 + bands[2][2] * g2 + bands[3][2] * g3) / denom[2],
-        ]
+        }
     }
     [
         deck(&f.bands[0], g[0], highpass[0]),
@@ -168,6 +185,7 @@ pub(crate) fn voice_release_after(
         .map(|f| f.start)
 }
 
+pub(crate) use cost::envelopes::Envelopes;
 pub(crate) use evaluation::{Budget, Metrics, Outcome};
 pub(crate) type Schedules = std::sync::Arc<[evaluation::Candidate]>;
 

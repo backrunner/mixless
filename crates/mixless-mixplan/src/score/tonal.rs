@@ -54,6 +54,107 @@ pub(crate) const DISSONANT: f32 = 0.15;
 /// Minimum meaningful change in measured overlap dissonance.
 pub(super) const MIN_GAIN: f32 = 0.03;
 
+struct OverlapSamples {
+    len: usize,
+    ca: [[f32; 12]; 32],
+    sx: [f32; 32],
+    // Doubled chroma for zero-copy, zero-modulo cyclic rotation `&cb2[12 - shift..24 - shift]`.
+    cb2: [[f32; 24]; 32],
+}
+
+impl OverlapSamples {
+    fn extract(
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        ra: (f32, f32),
+        rb: (f32, f32),
+    ) -> Option<Self> {
+        if a.tonal_frames.is_empty() || b.tonal_frames.is_empty() || ra.1 <= ra.0 || rb.1 <= rb.0 {
+            return None;
+        }
+        let mut ia = a.tonal_frames.partition_point(|f| f.end_sec <= ra.0);
+        let mut ib = b.tonal_frames.partition_point(|f| f.end_sec <= rb.0);
+        let at = |frames: &[mixless_protocol::TonalFrame], idx: &mut usize, sec: f32| {
+            while *idx < frames.len() && frames[*idx].end_sec <= sec {
+                *idx += 1;
+            }
+            frames
+                .get(*idx)
+                .filter(|f| f.start_sec <= sec)
+                .map(|f| f.chroma)
+        };
+        let mut out = Self {
+            len: 0,
+            ca: [[0.; 12]; 32],
+            sx: [0.; 32],
+            cb2: [[0.; 24]; 32],
+        };
+        for k in 0..32 {
+            let x = (k as f32 + 0.5) / 32.;
+            let (Some(ca), Some(cb)) = (
+                at(&a.tonal_frames, &mut ia, ra.0 + (ra.1 - ra.0) * x),
+                at(&b.tonal_frames, &mut ib, rb.0 + (rb.1 - rb.0) * x),
+            ) else {
+                continue;
+            };
+            let sx = ca.iter().sum::<f32>();
+            if !(sx > 1e-8) {
+                continue;
+            }
+            let idx = out.len;
+            out.ca[idx] = ca;
+            out.sx[idx] = sx;
+            out.cb2[idx][..12].copy_from_slice(&cb);
+            out.cb2[idx][12..].copy_from_slice(&cb);
+            out.len = idx + 1;
+        }
+        (out.len >= 16).then_some(out)
+    }
+
+    fn dissonance_at(&self, pa: f32, pb: f32) -> Option<f32> {
+        let shift = ((pb - pa).round() as i32).rem_euclid(12) as usize;
+        let off = 12 - shift;
+        let mut sum = 0f32;
+        let mut count = 0usize;
+        for idx in 0..self.len {
+            let cb = &self.cb2[idx][off..off + 12];
+            let sy: f32 = cb.iter().sum();
+            if !(sy > 1e-8) {
+                continue;
+            }
+            let ca = &self.ca[idx];
+            let cb_arr: &[f32; 12] = cb.try_into().unwrap();
+            let mut total = 0.;
+            // Matches `dissonance(&ca, cb_arr)` bit-for-bit.
+            const TERMS: [[(usize, f32); 3]; 12] = {
+                let mut terms = [[(0, 0.); 3]; 12];
+                let mut i = 0usize;
+                while i < 12 {
+                    let (mut j, mut k) = (0, 0);
+                    while j < 12 {
+                        let d = i.abs_diff(j);
+                        if matches!(d, 1 | 6 | 11) {
+                            terms[i][k] = (j, if d == 6 { 0.5 } else { 1. });
+                            k += 1;
+                        }
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                terms
+            };
+            for (&xi, terms) in ca.iter().zip(&TERMS) {
+                for &(j, w) in terms {
+                    total += xi * cb_arr[j] * w;
+                }
+            }
+            sum += total / (self.sx[idx] * sy);
+            count += 1;
+        }
+        (count >= 16).then(|| sum / count as f32)
+    }
+}
+
 /// A transposition for B, within the automatic limit, that measured simultaneous
 /// chroma supports when key labels are too weak to choose one. It must reach
 /// the compatible range and clearly improve on the native pitch. Pitch
@@ -66,12 +167,13 @@ pub(crate) fn measured_shift(
     pa: f32,
     pb: f32,
 ) -> Option<f32> {
-    let native = overlap_dissonance(a, b, ra, rb, pa, pb)?;
+    let samples = OverlapSamples::extract(a, b, ra, rb)?;
+    let native = samples.dissonance_at(pa, pb)?;
     targets(pa)
         .filter_map(|target| {
             let shift = target - pb;
             (shift.abs() > 0.5)
-                .then(|| overlap_dissonance(a, b, ra, rb, pa, target).map(|d| (shift, d)))
+                .then(|| samples.dissonance_at(pa, target).map(|d| (shift, d)))
                 .flatten()
         })
         .filter(|(_, d)| {
@@ -106,39 +208,7 @@ pub(crate) fn overlap_dissonance(
     pa: f32,
     pb: f32,
 ) -> Option<f32> {
-    if a.tonal_frames.is_empty() || b.tonal_frames.is_empty() || ra.1 <= ra.0 || rb.1 <= rb.0 {
-        return None;
-    }
-    let shift = ((pb - pa).round() as i32).rem_euclid(12) as usize;
-    let mut ia = a.tonal_frames.partition_point(|f| f.end_sec <= ra.0);
-    let mut ib = b.tonal_frames.partition_point(|f| f.end_sec <= rb.0);
-    let at = |frames: &[mixless_protocol::TonalFrame], idx: &mut usize, sec: f32| {
-        while *idx < frames.len() && frames[*idx].end_sec <= sec {
-            *idx += 1;
-        }
-        frames
-            .get(*idx)
-            .filter(|f| f.start_sec <= sec)
-            .map(|f| f.chroma)
-    };
-    let mut sum = 0f32;
-    let mut count = 0usize;
-    for k in 0..32 {
-        let x = (k as f32 + 0.5) / 32.;
-        let (Some(ca), Some(cb)) = (
-            at(&a.tonal_frames, &mut ia, ra.0 + (ra.1 - ra.0) * x),
-            at(&b.tonal_frames, &mut ib, rb.0 + (rb.1 - rb.0) * x),
-        ) else {
-            continue;
-        };
-        let cb: [f32; 12] = std::array::from_fn(|i| cb[(i + 12 - shift) % 12]);
-        if let Some(d) = dissonance(&ca, &cb) {
-            sum += d;
-            count += 1;
-        }
-    }
-    // Half the window must be observed; silence cannot certify a blend.
-    (count >= 16).then(|| sum / count as f32)
+    OverlapSamples::extract(a, b, ra, rb)?.dissonance_at(pa, pb)
 }
 
 /// Allow a quiet pitched release only with measured support at the actual
@@ -300,17 +370,55 @@ pub(crate) fn local_keys(
         (true, true) => {}
         _ => return Some(LocalKeys(Vec::new())),
     }
-    let mut edges = vec![0., 1.];
+    let mut stack = [0f32; 32];
+    let mut heap = Vec::new();
+    let mut len = 2usize;
+    stack[0] = 0.;
+    stack[1] = 1.;
     for (t, range) in [(a, ra), (b, rb)] {
-        edges.extend(
-            tonal_intervals(t, range.0, range.1)
-                .into_iter()
-                .flat_map(|(start, end)| [start, end])
-                .map(|sec| ((sec - range.0) / (range.1 - range.0)).clamp(0., 1.)),
-        );
+        let span = range.1 - range.0;
+        for (start, end) in tonal_intervals(t, range.0, range.1) {
+            for sec in [start, end] {
+                let v = ((sec - range.0) / span).clamp(0., 1.);
+                if !heap.is_empty() {
+                    heap.push(v);
+                } else if len < stack.len() {
+                    stack[len] = v;
+                    len += 1;
+                } else {
+                    heap.reserve(len + 8);
+                    heap.extend_from_slice(&stack[..len]);
+                    heap.push(v);
+                }
+            }
+        }
     }
-    edges.sort_by(f32::total_cmp);
-    edges.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
+    let edges: &mut [f32] = if heap.is_empty() {
+        &mut stack[..len]
+    } else {
+        &mut heap
+    };
+    if edges.len() <= 32 {
+        for i in 1..edges.len() {
+            let v = edges[i];
+            let mut j = i;
+            while j > 0 && v.total_cmp(&edges[j - 1]).is_lt() {
+                edges[j] = edges[j - 1];
+                j -= 1;
+            }
+            edges[j] = v;
+        }
+    } else {
+        edges.sort_by(f32::total_cmp);
+    }
+    let mut dedup_len = 1usize;
+    for i in 1..edges.len() {
+        if (edges[i] - edges[dedup_len - 1]).abs() >= 0.0001 {
+            edges[dedup_len] = edges[i];
+            dedup_len += 1;
+        }
+    }
+    let edges = &edges[..dedup_len];
     let cache_a = crate::memo::tonal_cache(a);
     let cache_b = crate::memo::tonal_cache(b);
     let mut pieces = Vec::with_capacity(edges.len().saturating_sub(1));

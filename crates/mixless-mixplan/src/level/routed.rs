@@ -200,8 +200,29 @@ impl SourceGrid {
 #[derive(Default)]
 pub(crate) struct Projection {
     first: usize,
+    n_steps: usize,
+    has_neutral_prefix: bool,
+    suffix_first: usize,
+    suffix_knot: Option<Knot>,
+    knot_zero: Option<Knot>,
+    knot_end: Option<Knot>,
+    end_is_interior: bool,
+    xf_neg1_end: Option<f32>,
+    xf_pos1_start: Option<f32>,
+    has_xf_edges: bool,
     rows: Vec<Knot>,
 }
+
+const NEUTRAL_PREFIX_KNOT: Knot = Knot {
+    route: crate::part_routing::Routing {
+        crossfader: -1.,
+        gain_db: 0.,
+        stems: [[1.; 4], [0.; 4]],
+    },
+    gain_a: 0.,
+    hp: [20., 20.],
+    eq: [[0.; 3]; 2],
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Knot {
@@ -226,7 +247,9 @@ impl Knot {
         // Even at an interior knot, sample_log does a log/exp round trip.
         let hz = self.hp[deck];
         if hz == 20. {
-            20.0f32.ln().exp()
+            crate::cursor::exp_ln_20()
+        } else if hz == 250. {
+            crate::cursor::exp_ln_250()
         } else {
             hz.max(1.).ln().exp()
         }
@@ -234,9 +257,59 @@ impl Knot {
 }
 
 impl Projection {
-    pub fn reset(&mut self, count: usize) {
+    pub fn reset(&mut self, count: usize, n: f32, has_neutral_prefix: bool, end_is_interior: bool) {
         self.rows.clear();
         self.rows.reserve(count);
+        self.first = 0;
+        self.n_steps = (n * 32.).round() as usize;
+        self.has_neutral_prefix = has_neutral_prefix;
+        self.suffix_first = usize::MAX;
+        self.suffix_knot = None;
+        self.knot_zero = None;
+        self.knot_end = None;
+        self.end_is_interior = end_is_interior;
+        self.xf_neg1_end = None;
+        self.xf_pos1_start = None;
+        self.has_xf_edges = false;
+    }
+
+    #[inline]
+    pub fn set_zero(&mut self, knot: Knot) {
+        self.knot_zero = Some(knot);
+    }
+
+    #[inline]
+    pub fn set_end(&mut self, knot: Knot) {
+        self.knot_end = Some(knot);
+    }
+
+    #[inline]
+    pub fn set_suffix(&mut self, suffix_first: usize, knot: Knot) {
+        self.suffix_first = suffix_first;
+        self.suffix_knot = Some(knot);
+    }
+
+    #[inline]
+    pub fn finish(&mut self, xf_neg1_end: Option<f32>, xf_pos1_start: Option<f32>) {
+        self.xf_neg1_end = xf_neg1_end;
+        self.xf_pos1_start = xf_pos1_start;
+        self.has_xf_edges = true;
+    }
+
+    #[inline]
+    pub fn endpoint_zero(&self) -> Option<&Knot> {
+        self.knot_zero.as_ref()
+    }
+
+    #[inline]
+    pub fn endpoint_end(&self) -> Option<&Knot> {
+        self.knot_end.as_ref()
+    }
+
+    #[inline]
+    pub fn xf_flat_edges(&self) -> Option<(Option<f32>, Option<f32>)> {
+        self.has_xf_edges
+            .then_some((self.xf_neg1_end, self.xf_pos1_start))
     }
 
     #[inline]
@@ -263,10 +336,43 @@ impl Projection {
     pub fn get(&self, u: f32) -> Option<&Knot> {
         let step = u * 32.;
         let i = step as usize;
+        if i as f32 != step || i == 0 || i >= self.n_steps {
+            return None;
+        }
+        if !self.rows.is_empty() {
+            if let Some(k) = self.rows.get(i.wrapping_sub(self.first)) {
+                return Some(k);
+            }
+        }
+        if self.has_neutral_prefix
+            && (self.rows.is_empty() || i < self.first)
+            && i < self.suffix_first
+        {
+            return Some(&NEUTRAL_PREFIX_KNOT);
+        }
+        if i >= self.suffix_first {
+            return self.suffix_knot.as_ref();
+        }
+        None
+    }
+
+    /// Look up any `1/32`-bar grid point including `u == 0.` and `u == n`,
+    /// returning `(knot, is_interior)` where `is_interior` indicates whether
+    /// `sample_log` applies a `ln().exp()` round-trip to the highpass cutoff.
+    #[inline]
+    pub fn get_any(&self, u: f32) -> Option<(&Knot, bool)> {
+        let step = u * 32.;
+        let i = step as usize;
         if i as f32 != step {
             return None;
         }
-        self.rows.get(i.wrapping_sub(self.first))
+        if i == 0 {
+            return self.knot_zero.as_ref().map(|k| (k, false));
+        }
+        if i == self.n_steps {
+            return self.knot_end.as_ref().map(|k| (k, self.end_is_interior));
+        }
+        self.get(u).map(|k| (k, true))
     }
 }
 
@@ -494,8 +600,13 @@ pub(super) fn eval_full(
                 Some(c) => c,
                 None => {
                     let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
-                    let c = match (pre, cache.projection.as_ref().and_then(|grid| grid.get(u))) {
-                        (Some(src), Some(row)) => super::projected_controls(p, u, row, src),
+                    let c = match (
+                        pre,
+                        cache.projection.as_ref().and_then(|grid| grid.get_any(u)),
+                    ) {
+                        (Some(src), Some((row, interior))) => {
+                            super::projected_controls(p, u, row, interior, src)
+                        }
                         _ => compute_controls(&mut cache.hints, pre),
                     };
                     cache.slot(k).controls = Some(c);
@@ -568,8 +679,13 @@ pub(super) fn eval_foreground(
                 Some(c) => c,
                 None => {
                     let pre = cache.sources.as_ref().and_then(|s| s.slots.get(k).copied());
-                    let c = match (pre, cache.projection.as_ref().and_then(|grid| grid.get(u))) {
-                        (Some(src), Some(row)) => super::projected_controls(p, u, row, src),
+                    let c = match (
+                        pre,
+                        cache.projection.as_ref().and_then(|grid| grid.get_any(u)),
+                    ) {
+                        (Some(src), Some((row, interior))) => {
+                            super::projected_controls(p, u, row, interior, src)
+                        }
                         _ => compute_controls(&mut cache.hints, pre),
                     };
                     cache.slot(k).controls = Some(c);

@@ -92,6 +92,29 @@ fn loss_cost_inner(
     bound: Option<(f32, f32)>,
 ) -> Option<f32> {
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
+    let body = loss_cost_body_inner(p, a, b, reference, n);
+    if let Some((base_total, cutoff)) = bound {
+        if base_total + (body + arrival_term) >= cutoff {
+            return None;
+        }
+    }
+    // `gap_cost = 0.18 * fg / (1 + fg)` is strictly `< 0.18`, so once `body`
+    // saturates at `0.18`, `body.max(gap) == body` without running continuity.
+    let gap = if body >= 0.18 {
+        0.
+    } else {
+        crate::experience::continuity(p, a, b).map_or(0., |c| c.gap_cost())
+    };
+    Some(body.max(gap) + arrival_term)
+}
+
+fn loss_cost_body_inner(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    reference: [f32; 2],
+    n: f32,
+) -> f32 {
     let [ra, rb] = reference;
     // Average a complete local bar so one kick is not a gap. Longer power
     // windows let occasional build impacts conceal several quiet bars.
@@ -158,22 +181,8 @@ fn loss_cost_inner(
             seconds += dt;
         }
     }
-    let body = 0.18
-        * ((sum / seconds.max(0.001)).max(foreground_loss / foreground_seconds.max(0.001)) / 6.)
-            .min(1.);
-    if let Some((base_total, cutoff)) = bound {
-        if base_total + (body + arrival_term) >= cutoff {
-            return None;
-        }
-    }
-    // `gap_cost = 0.18 * fg / (1 + fg)` is strictly `< 0.18`, so once `body`
-    // saturates at `0.18`, `body.max(gap) == body` without running continuity.
-    let gap = if body >= 0.18 {
-        0.
-    } else {
-        crate::experience::continuity(p, a, b).map_or(0., |c| c.gap_cost())
-    };
-    Some(body.max(gap) + arrival_term)
+    0.18 * ((sum / seconds.max(0.001)).max(foreground_loss / foreground_seconds.max(0.001)) / 6.)
+        .min(1.)
 }
 
 #[cfg(test)]

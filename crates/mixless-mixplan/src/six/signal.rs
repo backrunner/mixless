@@ -12,22 +12,40 @@ pub(crate) struct Reading {
     pub voice: bool,
 }
 
+#[inline]
+fn stem_frame_at(t: &TrackAnalysis, sec: f32) -> Option<&mixless_protocol::StemFrame> {
+    let stems = t.stems.as_ref()?;
+    if let Some(i) = crate::level::evidence::frame_index(t, sec) {
+        return stems.frames.get(i).filter(|f| f.start_sec <= sec);
+    }
+    stems.frame_at(sec)
+}
+
 pub(crate) fn measure(p: &MixPlan, t: &TrackAnalysis, d: usize, u: f32) -> Reading {
     let mut result = Reading::default();
     let Some(mix) = p.six_stem_mix.as_deref() else {
         return result;
     };
     let sec = p.source_seconds_at(d == 1, u);
-    let Some(frame) = t.stems.as_ref().and_then(|s| s.frame_at(sec)) else {
+    let Some(frame) = stem_frame_at(t, sec) else {
         return result;
     };
     let Some(power) = frame.power.as_deref() else {
         return result;
     };
-    let gains = amplitudes(lines(mix, d), u);
-    let deck = channel_gains(p, u)[d];
-    let bands = band_gains(p, d, u, deck);
     result.voice = frame.vocal_activity >= 0.2;
+    let deck = channel_gains(p, u)[d];
+    if deck == 0. {
+        for band in 0..3 {
+            for lane in [VOICE, DRUMS, BASS] {
+                result.dry[lane] += power.bands[band][lane];
+            }
+            result.dry[OTHER] += power.backing_power(band, 1., 1.);
+        }
+        return result;
+    }
+    let gains = amplitudes(lines(mix, d), u);
+    let bands = band_gains(p, d, u, deck);
     for (band, gain) in bands.into_iter().enumerate() {
         let g2 = gain * gain;
         result.total += g2 * power.projected(band, gains);
@@ -62,12 +80,7 @@ pub(crate) fn backing_gain(
         return other;
     }
     let sec = p.source_seconds_at(incoming, u);
-    let Some(power) = t
-        .stems
-        .as_ref()
-        .and_then(|s| s.frame_at(sec))
-        .and_then(|f| f.power.as_deref())
-    else {
+    let Some(power) = stem_frame_at(t, sec).and_then(|f| f.power.as_deref()) else {
         return other;
     };
     // Match the three-band foreground in measure(). A bass-register piano

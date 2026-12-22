@@ -173,23 +173,34 @@ pub(crate) fn overlap_with_reference(
     let mut audible = 0.;
     // A deck has exactly zero power on the flat, fully closed part of
     // the fader curve. Retain both interpolation brackets at its edges.
-    let span = &p.lanes.xfader.nodes;
     let mut first = 0;
     let mut last = (n * 8.) as usize;
-    if span.len() >= 2 {
-        if span[0].1 == -1. {
-            let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+    if let Some((neg1_end, pos1_start)) =
+        crate::level::routed::projection(p).and_then(|g| g.xf_flat_edges())
+    {
+        if let Some(edge) = neg1_end {
             first = (edge * 8.).floor() as usize;
         }
-        if span[span.len() - 1].1 == 1. {
-            let edge = span
-                .iter()
-                .rev()
-                .take_while(|v| v.1 == 1.)
-                .last()
-                .unwrap()
-                .0;
+        if let Some(edge) = pos1_start {
             last = last.min((edge * 8.).ceil() as usize);
+        }
+    } else {
+        let span = &p.lanes.xfader.nodes;
+        if span.len() >= 2 {
+            if span[0].1 == -1. {
+                let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+                first = (edge * 8.).floor() as usize;
+            }
+            if span[span.len() - 1].1 == 1. {
+                let edge = span
+                    .iter()
+                    .rev()
+                    .take_while(|v| v.1 == 1.)
+                    .last()
+                    .unwrap()
+                    .0;
+                last = last.min((edge * 8.).ceil() as usize);
+            }
         }
     }
     for i in first..last {

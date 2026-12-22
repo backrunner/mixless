@@ -8,7 +8,10 @@ use std::{
     collections::{HashMap, VecDeque},
     marker::PhantomData,
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 mod blends;
@@ -48,6 +51,10 @@ struct Values {
 #[derive(Default)]
 struct TrackCache {
     grooves: Mutex<HashMap<[u32; 2], Option<Groove>>>,
+    owed_peak_zero: OnceLock<Option<(f32, f32)>>,
+    owed_peaks: Mutex<HashMap<u32, Option<(f32, f32)>>>,
+    bar_energy: OnceLock<Arc<crate::energy::TrackBarEnergy>>,
+    full_avg_rms: OnceLock<Option<f32>>,
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,
     peaks: OnceLock<mixless_protocol::TrackPeaks>,
@@ -64,14 +71,23 @@ struct TrackCache {
     tempo_masking: [OnceLock<Arc<crate::tempo_masking::TrackMasking>>; 8],
 }
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Shared {
+    id: u64,
     blends: blends::Cache,
     tracks: HashMap<usize, Arc<TrackCache>>,
     values: Mutex<Values>,
     sources: crate::evidence::Sources,
     limits: Limits,
 }
-thread_local! { static CURRENT: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) }; }
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+    // Lock-free per-thread tiny ring for non-zero `owed_peak(track, entry)`
+    // queries scoped by monotonic `Shared::id` (never aliases across sessions).
+    static OWED_TLS: RefCell<([(u64, usize, u32, Option<(f32, f32)>); 4], usize)> =
+        const { RefCell::new(([(0, 0, 0, None); 4], 0)) };
+}
 
 /// The input borrows remain live until all synchronous worker jobs have joined.
 /// Pointer identity is never reused across independent planning requests.
@@ -102,6 +118,7 @@ impl<'a> Session<'a> {
                         .or_insert_with(|| Arc::new(TrackCache::default()));
                 }
                 Arc::new(Shared {
+                    id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
                     blends: Default::default(),
                     tracks: map,
                     values: Mutex::new(Values::default()),
@@ -227,6 +244,82 @@ pub(crate) fn validate_track(
 pub(crate) fn bar_floor(t: &TrackAnalysis, compute: impl FnOnce(&TrackAnalysis) -> f32) -> f32 {
     if let Some(cache) = track_cache(t) {
         return *cache.bar_floor.get_or_init(|| compute(t));
+    }
+    compute(t)
+}
+
+fn track_cache_with_session(t: &TrackAnalysis) -> Option<(u64, Arc<TrackCache>)> {
+    if cfg!(feature = "trace") {
+        return None;
+    }
+    let key = t as *const _ as usize;
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|s| s.tracks.get(&key).map(|tc| (s.id, Arc::clone(tc))))
+    })
+}
+
+pub(crate) fn owed_peak(
+    t: &TrackAnalysis,
+    entry: f32,
+    compute: impl FnOnce(&TrackAnalysis, f32) -> Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let Some((session_id, cache)) = track_cache_with_session(t) else {
+        return compute(t, entry);
+    };
+    let key = entry.to_bits();
+    if key == 0.0f32.to_bits() {
+        return *cache.owed_peak_zero.get_or_init(|| compute(t, 0.));
+    }
+    let ptr = t as *const _ as usize;
+    if let Some(hit) = OWED_TLS.with(|tls| {
+        let borrow = tls.borrow();
+        borrow
+            .0
+            .iter()
+            .find(|&&(sid, p, k, _)| sid == session_id && p == ptr && k == key)
+            .map(|&(_, _, _, v)| v)
+    }) {
+        return hit;
+    }
+    let cached = cache.owed_peaks.lock().unwrap().get(&key).copied();
+    let value = match cached {
+        Some(v) => v,
+        None => {
+            let v = compute(t, entry);
+            let mut entries = cache.owed_peaks.lock().unwrap();
+            if entries.len() < 256 {
+                entries.insert(key, v);
+            }
+            v
+        }
+    };
+    OWED_TLS.with(|tls| {
+        let mut borrow = tls.borrow_mut();
+        let slot = borrow.1 & 3;
+        borrow.0[slot] = (session_id, ptr, key, value);
+        borrow.1 = borrow.1.wrapping_add(1);
+    });
+    value
+}
+
+pub(crate) fn track_bar_energy(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> crate::energy::TrackBarEnergy,
+) -> Option<Arc<crate::energy::TrackBarEnergy>> {
+    let cache = track_cache(t)?;
+    Some(Arc::clone(
+        cache.bar_energy.get_or_init(|| Arc::new(compute(t))),
+    ))
+}
+
+pub(crate) fn full_average_rms(
+    t: &TrackAnalysis,
+    compute: impl FnOnce(&TrackAnalysis) -> Option<f32>,
+) -> Option<f32> {
+    if let Some(cache) = track_cache(t) {
+        return *cache.full_avg_rms.get_or_init(|| compute(t));
     }
     compute(t)
 }

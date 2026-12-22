@@ -79,8 +79,85 @@ pub(crate) fn balance(levels: [Option<f32>; 2]) -> f32 {
     }
 }
 
+pub(crate) struct TrackBarEnergy {
+    // `(start_sec, end_sec, body_pow, activity, drive_pow)` for bars with finite `rms`.
+    bars: Vec<(f32, f32, f32, f32, f32)>,
+    monotonic: bool,
+}
+
+impl TrackBarEnergy {
+    fn new(track: &TrackAnalysis) -> Self {
+        let reference = mixless_protocol::energy_reference(track);
+        let mut bars = Vec::with_capacity(track.bars.len());
+        let mut monotonic = true;
+        let mut prev_start = f32::NEG_INFINITY;
+        let mut prev_end = f32::NEG_INFINITY;
+        for b in &track.bars {
+            if !b.rms.is_finite() {
+                continue;
+            }
+            if !(b.start_sec >= prev_start && b.end_sec >= prev_end) {
+                monotonic = false;
+            }
+            prev_start = b.start_sec;
+            prev_end = b.end_sec;
+            let e = mixless_protocol::bar_energy(b, reference);
+            bars.push((
+                b.start_sec,
+                b.end_sec,
+                10f32.powf(e.body_db / 10.),
+                e.activity,
+                10f32.powf(e.drive_db / 10.),
+            ));
+        }
+        Self { bars, monotonic }
+    }
+
+    fn window(&self, start: f32, end: f32) -> Option<mixless_protocol::MusicalEnergy> {
+        let mut totals = [0f32; 4];
+        let slice = if self.monotonic {
+            let first = self.bars.partition_point(|b| b.1 <= start);
+            &self.bars[first..]
+        } else {
+            &self.bars[..]
+        };
+        for &(s, e, body_pow, activity, drive_pow) in slice {
+            if self.monotonic && s >= end {
+                break;
+            }
+            let width = (end.min(e) - start.max(s)).max(0.);
+            if width == 0. {
+                continue;
+            }
+            totals[0] += width;
+            totals[1] += width * body_pow;
+            totals[2] += width * activity;
+            totals[3] += width * drive_pow;
+        }
+        (totals[0] > 0.).then(|| mixless_protocol::MusicalEnergy {
+            body_db: 10. * (totals[1] / totals[0]).max(1e-12).log10(),
+            activity: totals[2] / totals[0],
+            drive_db: 10. * (totals[3] / totals[0]).max(1e-12).log10(),
+        })
+    }
+}
+
+fn musical_energy_cached(
+    track: &TrackAnalysis,
+    start: f32,
+    end: f32,
+) -> Option<mixless_protocol::MusicalEnergy> {
+    if let Some(cache) = crate::memo::track_bar_energy(track, TrackBarEnergy::new) {
+        return cache.window(start, end);
+    }
+    mixless_protocol::musical_energy(track, start, end)
+}
+
 pub(crate) fn weakness(track: &TrackAnalysis, rms: Option<f32>) -> f32 {
-    rms.zip(crate::musical::average_rms(track, 0., track.duration_sec))
+    let avg = crate::memo::full_average_rms(track, |t| {
+        crate::musical::average_rms(t, 0., t.duration_sec)
+    });
+    rms.zip(avg)
         .filter(|(local, reference)| *local > 0. && *reference > 0.001)
         .map_or(0., |(local, reference)| {
             ((20. * (reference / local).log10() - 3.) / 9.).clamp(0., 1.)
@@ -353,8 +430,8 @@ pub(crate) fn contrast_cost(a: &TrackAnalysis, b: &TrackAnalysis, out: f32, inpu
     let span_a = 2. * crate::grid::Grid(a).meter() * 60. / a.tempo.global_bpm.max(20.);
     let span_b = 2. * crate::grid::Grid(b).meter() * 60. / b.tempo.global_bpm.max(20.);
     match (
-        mixless_protocol::musical_energy(a, (out - span_a).max(0.), out),
-        mixless_protocol::musical_energy(b, input, (input + span_b).min(b.duration_sec)),
+        musical_energy_cached(a, (out - span_a).max(0.), out),
+        musical_energy_cached(b, input, (input + span_b).min(b.duration_sec)),
     ) {
         (Some(a), Some(b)) => {
             let loss = a.drive_db - b.drive_db;
@@ -369,14 +446,13 @@ pub(crate) fn contrast_cost(a: &TrackAnalysis, b: &TrackAnalysis, out: f32, inpu
 /// excess. All windows use local source clocks, including tempo changes.
 pub(crate) fn unearned_rise(a: &TrackAnalysis, b: &TrackAnalysis, out: f32, input: f32) -> f32 {
     let (ga, gb) = (crate::grid::Grid(a), crate::grid::Grid(b));
-    let before =
-        mixless_protocol::musical_energy(a, ga.sec((ga.beat(out) - 2. * ga.meter()).max(0.)), out);
-    let after = mixless_protocol::musical_energy(
+    let before = musical_energy_cached(a, ga.sec((ga.beat(out) - 2. * ga.meter()).max(0.)), out);
+    let after = musical_energy_cached(
         b,
         input,
         gb.sec(gb.beat(input) + 2. * gb.meter()).min(b.duration_sec),
     );
-    let natural = mixless_protocol::musical_energy(
+    let natural = musical_energy_cached(
         a,
         out,
         ga.sec(ga.beat(out) + 2. * ga.meter()).min(a.duration_sec),
