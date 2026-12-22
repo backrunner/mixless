@@ -98,12 +98,11 @@ impl Drop for PeakScope<'_> {
 
 fn with_track<T>(t: &TrackAnalysis, f: impl FnOnce(&TrackPeaksInner) -> T) -> Option<T> {
     let key = t as *const _ as usize;
-    let peaks = CACHE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-    })?;
-    Some(f(&peaks.0))
+    CACHE.with(|c| {
+        let borrow = c.borrow();
+        let (_, peaks) = borrow.as_ref()?.iter().find(|(k, _)| *k == key)?;
+        Some(f(&peaks.0))
+    })
 }
 
 pub(super) fn with_cached_peak_ranges<T>(
@@ -112,15 +111,18 @@ pub(super) fn with_cached_peak_ranges<T>(
     f: impl FnOnce(&[(f32, f32)]) -> T,
 ) -> T {
     let key = t as *const _ as usize;
-    let peaks = CACHE.with(|c| {
-        c.borrow()
+    CACHE.with(|c| {
+        let borrow = c.borrow();
+        if let Some((_, p)) = borrow
             .as_ref()
-            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-    });
-    match peaks {
-        Some(p) => f(p.0.ranges.get_or_init(|| compute(t))),
-        None => f(&compute(t)),
-    }
+            .and_then(|c| c.iter().find(|(k, _)| *k == key))
+        {
+            f(p.0.ranges.get_or_init(|| compute(t)))
+        } else {
+            drop(borrow);
+            f(&compute(t))
+        }
+    })
 }
 
 pub(super) fn with_cached_peak_units<T>(
@@ -129,15 +131,18 @@ pub(super) fn with_cached_peak_units<T>(
     f: impl FnOnce(&[(f32, f32)]) -> T,
 ) -> T {
     let key = t as *const _ as usize;
-    let peaks = CACHE.with(|c| {
-        c.borrow()
+    CACHE.with(|c| {
+        let borrow = c.borrow();
+        if let Some((_, p)) = borrow
             .as_ref()
-            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-    });
-    match peaks {
-        Some(p) => f(p.0.units.get_or_init(|| compute(t))),
-        None => f(&compute(t)),
-    }
+            .and_then(|c| c.iter().find(|(k, _)| *k == key))
+        {
+            f(p.0.units.get_or_init(|| compute(t)))
+        } else {
+            drop(borrow);
+            f(&compute(t))
+        }
+    })
 }
 
 pub(super) fn with_cached_major_peaks<T>(
@@ -146,15 +151,18 @@ pub(super) fn with_cached_major_peaks<T>(
     f: impl FnOnce(&[(f32, f32)]) -> T,
 ) -> T {
     let key = t as *const _ as usize;
-    let peaks = CACHE.with(|c| {
-        c.borrow()
+    CACHE.with(|c| {
+        let borrow = c.borrow();
+        if let Some((_, p)) = borrow
             .as_ref()
-            .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-    });
-    match peaks {
-        Some(p) => f(p.0.major.get_or_init(|| compute(t))),
-        None => f(&compute(t)),
-    }
+            .and_then(|c| c.iter().find(|(k, _)| *k == key))
+        {
+            f(p.0.major.get_or_init(|| compute(t)))
+        } else {
+            drop(borrow);
+            f(&compute(t))
+        }
+    })
 }
 
 pub(super) fn cached_peak_ranges(

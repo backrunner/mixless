@@ -4,7 +4,9 @@
 use mixless_protocol::TrackAnalysis;
 
 mod arrangement;
-pub(crate) use arrangement::{arrival_loss_cost, loss_cost, loss_cost_bounded};
+pub(crate) use arrangement::{
+    arrival_loss_cost, arrival_loss_cost_at, loss_cost, loss_cost_body, loss_cost_bounded,
+};
 
 pub(crate) fn reference(t: &TrackAnalysis) -> Option<f32> {
     crate::memo::energy_reference(t, |t| {

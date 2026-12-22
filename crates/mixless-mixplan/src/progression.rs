@@ -3,9 +3,13 @@
 use mixless_protocol::{Polyline, TrackAnalysis};
 
 fn pitch(t: &TrackAnalysis, sec: f32) -> Option<([f32; 12], f32, f32)> {
-    if let Some(f) = t.stems.as_ref().and_then(|s| s.frame_at(sec)) {
-        if f.note_chroma.iter().any(|v| *v > 0.1) {
-            return Some((f.note_chroma, f.rms[0] + f.rms[2], 0.9));
+    if let Some(stems) = &t.stems {
+        let i = crate::level::evidence::frame_index(t, sec)
+            .unwrap_or_else(|| stems.frames.partition_point(|f| f.end_sec <= sec));
+        if let Some(f) = stems.frames.get(i).filter(|f| f.start_sec <= sec) {
+            if f.note_chroma.iter().any(|v| *v > 0.1) {
+                return Some((f.note_chroma, f.rms[0] + f.rms[2], 0.9));
+            }
         }
     }
     crate::continuity::moment(t, sec).map(|m| (m.chroma, m.rms, m.sustain))
@@ -20,6 +24,46 @@ pub(crate) fn tension(
     shift_a: f32,
     shift_b: f32,
 ) -> f32 {
+    tension_with(
+        a,
+        b,
+        |u| crate::smooth::timing::sample_nodes(&sa.nodes, u),
+        |u| crate::smooth::timing::sample_nodes(&sb.nodes, u),
+        n,
+        shift_a,
+        shift_b,
+    )
+}
+
+pub(crate) fn tension_grid(
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    sa: &crate::smooth::timing::SourceGrid,
+    sb: &crate::smooth::timing::SourceGrid,
+    n: f32,
+    shift_a: f32,
+    shift_b: f32,
+) -> f32 {
+    tension_with(
+        a,
+        b,
+        |u| sa.sample(a, u),
+        |u| sb.sample(b, u),
+        n,
+        shift_a,
+        shift_b,
+    )
+}
+
+fn tension_with(
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    sample_a: impl Fn(f32) -> f32,
+    sample_b: impl Fn(f32) -> f32,
+    n: f32,
+    shift_a: f32,
+    shift_b: f32,
+) -> f32 {
     let relative = (shift_b - shift_a).round() as i32;
     let mut total = 0.;
     let mut weight = 0.;
@@ -28,7 +72,7 @@ pub(crate) fn tension(
     // Sample all of the musical interval, bounded independently of FFT count.
     for i in 0..128 {
         let u = n * (i as f32 + 0.5) / 128.;
-        let (Some(a), Some(b)) = (pitch(a, sa.sample(u)), pitch(b, sb.sample(u))) else {
+        let (Some(a), Some(b)) = (pitch(a, sample_a(u)), pitch(b, sample_b(u))) else {
             continue;
         };
         let w = a.2.min(b.2) * (std::f32::consts::PI * u / n.max(0.01)).sin().max(0.);

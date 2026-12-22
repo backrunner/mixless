@@ -138,6 +138,7 @@ pub(super) struct DeckCursors<'a> {
     stems: Option<[crate::cursor::PolylineCursor<'a>; 4]>,
     power_loaded: bool,
     power: Option<std::sync::Arc<crate::level::evidence::TrackPower>>,
+    frame_hint: usize,
 }
 
 pub(super) struct Sampler<'a> {
@@ -170,6 +171,7 @@ impl<'a> Sampler<'a> {
                     .map(|s| std::array::from_fn(|i| crate::cursor::PolylineCursor::new(&s[i]))),
                 power_loaded: false,
                 power: None,
+                frame_hint: 0,
             };
         Self {
             plan: p,
@@ -286,8 +288,12 @@ impl<'a> Sampler<'a> {
             d.power = crate::level::evidence::track_power_arc(t);
             d.power_loaded = true;
         }
-        let (frame, power) =
-            crate::level::evidence::frame_with_power(t, source, d.power.as_deref())?;
+        let (frame, power) = crate::level::evidence::frame_with_power_hint(
+            t,
+            source,
+            d.power.as_deref(),
+            &mut d.frame_hint,
+        )?;
         let mut result = Sample {
             raw: [0.; 4],
             heard: [0.; 4],
@@ -316,7 +322,12 @@ impl<'a> Sampler<'a> {
             let lp = d.lp.sample_log(u).max(1.);
             let hp = d.hp.sample_log(u).max(1.);
             let stem_gain = match &mut d.stems {
-                Some(stems) => std::array::from_fn(|part| stems[part].sample(u).clamp(0., 1.)),
+                Some(stems) => [
+                    stems[0].sample(u).clamp(0., 1.),
+                    stems[1].sample(u).clamp(0., 1.),
+                    stems[2].sample(u).clamp(0., 1.),
+                    stems[3].sample(u).clamp(0., 1.),
+                ],
                 None => [1.; 4],
             };
             (eq, gain, lp, hp, stem_gain)

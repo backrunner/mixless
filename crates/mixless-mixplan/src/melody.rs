@@ -522,11 +522,12 @@ fn structural(
     let lower = source.sample(0.);
     let upper = source.sample(n);
     let anchor = if outgoing { end } else { start };
-    let mut choices = Vec::new();
-    if quiet(t, start, end) {
-        choices.push((desired, 0.));
-    }
+    let has_quiet = quiet(t, start, end);
     if t.phrase_boundaries.is_empty() && t.sections.len() <= 1 {
+        let mut choices = Vec::new();
+        if has_quiet {
+            choices.push((desired, 0.));
+        }
         let grid = crate::grid::Grid(t);
         let mut anchors = edges(t);
         anchors.push(anchor);
@@ -551,27 +552,69 @@ fn structural(
                 }
             }
         }
-    } else {
-        let list = proposals.structure.get_or_init(|| {
-            let cache = cached_melody(t);
-            let list = if outgoing {
-                &cache.outgoing_windows
-            } else {
-                &cache.incoming_windows
-            };
-            list.iter()
-                .filter(|w| w.lo >= lower - 0.05 && w.hi <= upper + 0.05)
-                .map(|w| ((coordinate(source, w.lo), coordinate(source, w.hi)), *w))
-                .collect()
-        });
-        choices.reserve(list.len());
-        choices.extend(list.iter().map(|&(pos, w)| {
-            (
-                pos,
-                (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. },
-            )
-        }));
+        choices.sort_by(|a, b| a.1.total_cmp(&b.1));
+        return choices.into_iter().map(|p| p.0).collect();
     }
+    let list = proposals.structure.get_or_init(|| {
+        let cache = cached_melody(t);
+        let list = if outgoing {
+            &cache.outgoing_windows
+        } else {
+            &cache.incoming_windows
+        };
+        list.iter()
+            .filter(|w| w.lo >= lower - 0.05 && w.hi <= upper + 0.05)
+            .map(|w| ((coordinate(source, w.lo), coordinate(source, w.hi)), *w))
+            .collect()
+    });
+    let offset = usize::from(has_quiet);
+    let total = list.len() + offset;
+    if total <= u16::MAX as usize {
+        let mut stack = [0u64; 512];
+        let mut heap = Vec::new();
+        let keys: &mut [u64] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap.resize(total, 0);
+            &mut heap
+        };
+        if has_quiet {
+            keys[0] = 0;
+        }
+        let mut ok = true;
+        for (idx, &(_, w)) in list.iter().enumerate() {
+            let d = (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. };
+            if !d.is_finite() || d < 0. {
+                ok = false;
+                break;
+            }
+            let bits = if d == 0. { 0u32 } else { d.to_bits() };
+            keys[idx + offset] = ((bits as u64) << 16) | ((idx + offset) as u64);
+        }
+        if ok {
+            keys.sort_unstable();
+            let mut out = Vec::with_capacity(total);
+            for &code in keys.iter() {
+                let slot = (code & 0xffff) as usize;
+                out.push(if has_quiet && slot == 0 {
+                    desired
+                } else {
+                    list[slot - offset].0
+                });
+            }
+            return out;
+        }
+    }
+    let mut choices = Vec::with_capacity(total);
+    if has_quiet {
+        choices.push((desired, 0.));
+    }
+    choices.extend(list.iter().map(|&(pos, w)| {
+        (
+            pos,
+            (w.at - anchor).abs() + w.sub_penalty + if w.narrow { 0.01 } else { 0. },
+        )
+    }));
     choices.sort_by(|a, b| a.1.total_cmp(&b.1));
     choices.into_iter().map(|p| p.0).collect()
 }
@@ -601,6 +644,35 @@ fn note_windows(
             .collect()
     });
     let anchor = source.sample(if outgoing { desired.1 } else { desired.0 });
+    let total = points.len();
+    if total <= u16::MAX as usize {
+        let mut stack = [0u64; 512];
+        let mut heap = Vec::new();
+        let keys: &mut [u64] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap.resize(total, 0);
+            &mut heap
+        };
+        let mut ok = true;
+        for (idx, &(_, at)) in points.iter().enumerate() {
+            let d = (at - anchor).abs();
+            if !d.is_finite() || d < 0. {
+                ok = false;
+                break;
+            }
+            let bits = if d == 0. { 0u32 } else { d.to_bits() };
+            keys[idx] = ((bits as u64) << 16) | (idx as u64);
+        }
+        if ok {
+            keys.sort_unstable();
+            let mut out = Vec::with_capacity(total);
+            for &code in keys.iter() {
+                out.push(points[(code & 0xffff) as usize].0);
+            }
+            return out;
+        }
+    }
     let mut choices = points.clone();
     choices.sort_by(|a, b| (a.1 - anchor).abs().total_cmp(&(b.1 - anchor).abs()));
     choices.into_iter().map(|p| p.0).collect()

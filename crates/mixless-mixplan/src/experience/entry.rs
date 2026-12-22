@@ -27,7 +27,10 @@ fn covered(
     reference: f32,
 ) -> Option<bool> {
     let n = p.summary.as_ref()?.length_bars as f32;
-    let trim = 10f32.powf(p.lanes.gain_b.sample(n) / 10.).max(1e-12);
+    let gain_b_n = crate::level::routed::projection(p)
+        .and_then(|g| g.endpoint_end().map(|k| k.gain(1)))
+        .unwrap_or_else(|| p.lanes.gain_b.sample(n));
+    let trim = 10f32.powf(gain_b_n / 10.).max(1e-12);
     let mut raw = [0.; 4];
     let mut heard = [0.; 4];
     let mut voice = false;

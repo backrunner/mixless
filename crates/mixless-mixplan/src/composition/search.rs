@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl FxHasher {
     #[inline]
@@ -38,6 +38,14 @@ impl Hasher for FxHasher {
         }
     }
     #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64);
+    }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.mix(i as u64);
     }
@@ -55,61 +63,52 @@ impl Hasher for FxHasher {
     }
 }
 
-pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-pub(super) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+pub(super) type ShapeKey = [u64; 8];
+pub(super) type SharedKey = [u64; 6];
+
+#[inline(always)]
+fn pack_fade(f: super::Fade) -> u64 {
+    (f.start.to_bits() as u64) | ((f.end.to_bits() as u64) << 32)
+}
 
 #[inline]
-pub(super) fn key(shape: &Shape) -> [u32; 16] {
+pub(super) fn key(shape: &Shape) -> ShapeKey {
     [
-        shape[0][0].start.to_bits(),
-        shape[0][0].end.to_bits(),
-        shape[0][1].start.to_bits(),
-        shape[0][1].end.to_bits(),
-        shape[0][2].start.to_bits(),
-        shape[0][2].end.to_bits(),
-        shape[0][3].start.to_bits(),
-        shape[0][3].end.to_bits(),
-        shape[1][0].start.to_bits(),
-        shape[1][0].end.to_bits(),
-        shape[1][1].start.to_bits(),
-        shape[1][1].end.to_bits(),
-        shape[1][2].start.to_bits(),
-        shape[1][2].end.to_bits(),
-        shape[1][3].start.to_bits(),
-        shape[1][3].end.to_bits(),
+        pack_fade(shape[0][0]),
+        pack_fade(shape[0][1]),
+        pack_fade(shape[0][2]),
+        pack_fade(shape[0][3]),
+        pack_fade(shape[1][0]),
+        pack_fade(shape[1][1]),
+        pack_fade(shape[1][2]),
+        pack_fade(shape[1][3]),
     ]
 }
 
 #[inline]
-pub(super) fn shared_key(k: &[u32; 16]) -> [u32; 12] {
+pub(super) fn shared_key(k: &ShapeKey) -> SharedKey {
+    [k[0], k[2], k[3], k[4], k[6], k[7]]
+}
+
+#[inline]
+pub(super) fn shape_shared_key(shape: &Shape) -> SharedKey {
     [
-        k[0], k[1], k[4], k[5], k[6], k[7], k[8], k[9], k[12], k[13], k[14], k[15],
+        pack_fade(shape[0][0]),
+        pack_fade(shape[0][2]),
+        pack_fade(shape[0][3]),
+        pack_fade(shape[1][0]),
+        pack_fade(shape[1][2]),
+        pack_fade(shape[1][3]),
     ]
 }
 
 #[inline]
-pub(super) fn shape_shared_key(shape: &Shape) -> [u32; 12] {
-    [
-        shape[0][0].start.to_bits(),
-        shape[0][0].end.to_bits(),
-        shape[0][2].start.to_bits(),
-        shape[0][2].end.to_bits(),
-        shape[0][3].start.to_bits(),
-        shape[0][3].end.to_bits(),
-        shape[1][0].start.to_bits(),
-        shape[1][0].end.to_bits(),
-        shape[1][2].start.to_bits(),
-        shape[1][2].end.to_bits(),
-        shape[1][3].start.to_bits(),
-        shape[1][3].end.to_bits(),
-    ]
-}
-
-#[inline]
-fn shard_index(shared: &[u32; 12]) -> usize {
+fn shard_index(shared: &SharedKey) -> usize {
     let mut h = FxHasher::default();
-    for i in 0..6 {
-        let w = (shared[2 * i] as u64) | ((shared[2 * i + 1] as u64) << 32);
+    for &w in shared {
         h.mix(w);
     }
     let v = h.finish();
@@ -118,13 +117,21 @@ fn shard_index(shared: &[u32; 12]) -> usize {
 
 #[derive(Default)]
 struct Cache {
-    values: FxHashMap<[u32; 16], Option<f32>>,
-    rejected: FxHashSet<[u32; 12]>,
+    values: FxHashMap<ShapeKey, Option<f32>>,
+    rejected: FxHashSet<SharedKey>,
 }
 
 #[derive(Default)]
 pub(super) struct SerialCache {
-    values: FxHashMap<[u32; 16], Option<f32>>,
+    values: FxHashMap<ShapeKey, Option<f32>>,
+    pub(super) rejected: FxHashSet<SharedKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharedState {
+    Unprepared,
+    Prepared,
+    Rejected,
 }
 
 pub(super) struct Costs {
@@ -134,35 +141,67 @@ pub(super) struct Costs {
 
 /// A failed gate only constrains the parts it heard over its own interval.
 /// The source frames and sample times are immutable for the whole job.
-struct Conflict {
-    shape: Shape,
+/// Pre-classify each recorded fade once so hot rejection checks skip redundant
+/// `is_finite` and interval comparisons.
+struct Conflict<const K: usize> {
+    fades: [[super::Fade; 2]; K],
+    // Bit 0: `a.start.min(a.end) > last`; Bit 1: `a.end <= first`.
+    flags: [[u8; 2]; K],
     first: f32,
     last: f32,
 }
 
-impl Conflict {
-    #[inline]
-    fn repeats(&self, shape: &Shape, parts: &[usize]) -> bool {
-        for &part in parts {
+impl<const K: usize> Conflict<K> {
+    fn new(shape: &Shape, first: f32, last: f32, parts: [usize; K]) -> Option<Self> {
+        let mut fades = [[super::Fade { start: 0., end: 0. }; 2]; K];
+        let mut flags = [[0u8; 2]; K];
+        for i in 0..K {
+            let part = parts[i];
             for deck in 0..2 {
-                let a = self.shape[deck][part];
+                let a = shape[deck][part];
+                if !a.start.is_finite() || !a.end.is_finite() {
+                    return None;
+                }
+                fades[i][deck] = a;
+                let mut flag = 0u8;
+                if a.start.min(a.end) > last {
+                    flag |= 1;
+                }
+                if a.end <= first {
+                    flag |= 2;
+                }
+                flags[i][deck] = flag;
+            }
+        }
+        Some(Self {
+            fades,
+            flags,
+            first,
+            last,
+        })
+    }
+
+    #[inline(always)]
+    fn repeats(&self, shape: &Shape, parts: [usize; K]) -> bool {
+        for i in 0..K {
+            let part = parts[i];
+            for deck in 0..2 {
+                let a = self.fades[i][deck];
                 let b = shape[deck][part];
-                // A held vocal is represented by (+inf, +inf). Its width
-                // is undefined in the vector path. Leave such schedules to
-                // the original scorer even when the other fade starts later.
-                if !a.start.is_finite()
-                    || !a.end.is_finite()
-                    || !b.start.is_finite()
-                    || !b.end.is_finite()
-                {
+                // Recorded fades are guaranteed finite, so exact equality
+                // proves `b` is finite without separate finiteness checks.
+                if a.start == b.start && a.end == b.end {
+                    continue;
+                }
+                let flag = self.flags[i][deck];
+                if flag == 0 {
                     return false;
                 }
-                // Equal fades, two unopened fades or two completed fades
-                // have identical gains throughout. A step fires at its end,
-                // including when start == end == last.
-                if a.start == b.start && a.end == b.end
-                    || a.start.min(a.end) > self.last && b.start.min(b.end) > self.last
-                    || a.end <= self.first && b.end <= self.first
+                if !b.start.is_finite() || !b.end.is_finite() {
+                    return false;
+                }
+                if ((flag & 1) != 0 && b.start.min(b.end) > self.last)
+                    || ((flag & 2) != 0 && b.end <= self.first)
                 {
                     continue;
                 }
@@ -173,37 +212,95 @@ impl Conflict {
     }
 }
 
-/// Keep one local example per gate. Missing a match just costs a full score.
+/// Fixed-capacity ring of exact conflict certificates per gate. Keeping several
+/// recent examples prevents thrashing when an inner loop cycles over 4-5 voice
+/// alternatives while outer melody/bass fades advance.
+struct ConflictRing<const K: usize, const CAP: usize> {
+    items: [Option<Conflict<K>>; CAP],
+    len: usize,
+    next: usize,
+}
+
+impl<const K: usize, const CAP: usize> Default for ConflictRing<K, CAP> {
+    fn default() -> Self {
+        Self {
+            items: [const { None }; CAP],
+            len: 0,
+            next: 0,
+        }
+    }
+}
+
+impl<const K: usize, const CAP: usize> ConflictRing<K, CAP> {
+    #[inline(always)]
+    fn matches(&self, shape: &Shape, parts: [usize; K]) -> bool {
+        for slot in &self.items[..self.len] {
+            if let Some(c) = slot {
+                if c.repeats(shape, parts) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn push(&mut self, conflict: Option<Conflict<K>>) {
+        let Some(c) = conflict else {
+            return;
+        };
+        self.items[self.next] = Some(c);
+        self.next = (self.next + 1) % CAP;
+        if self.len < CAP {
+            self.len += 1;
+        }
+    }
+}
+
+/// Keep a small local ring per gate. Missing a match just costs a full score.
 #[derive(Default)]
 pub(super) struct Failures {
-    foreground: Option<Conflict>,
-    tonal: Option<Conflict>,
-    level: Option<Conflict>,
-    pub(super) shared: FxHashSet<[u32; 12]>,
+    voice: ConflictRing<1, 8>,
+    foreground: ConflictRing<2, 4>,
+    tonal: ConflictRing<3, 4>,
+    level: ConflictRing<4, 2>,
+    pub(super) shared: FxHashSet<SharedKey>,
 }
 impl Failures {
     #[inline]
+    pub(super) fn rejects_shared(&self, shape: &Shape) -> bool {
+        self.voice.matches(shape, [0])
+            || self.foreground.matches(shape, [2, 0])
+            || self.tonal.matches(shape, [2, 0, 3])
+    }
+
+    #[inline]
+    pub(super) fn rejects_level(&self, shape: &Shape) -> bool {
+        self.level.matches(shape, [1, 2, 0, 3])
+    }
+
+    #[inline]
     pub(super) fn rejects(&self, shape: &Shape) -> bool {
-        self.foreground
-            .as_ref()
-            .is_some_and(|c| c.repeats(shape, &[2, 0]))
-            || self
-                .tonal
-                .as_ref()
-                .is_some_and(|c| c.repeats(shape, &[2, 0, 3]))
-            || self
-                .level
-                .as_ref()
-                .is_some_and(|c| c.repeats(shape, &[1, 2, 0, 3]))
+        self.rejects_shared(shape) || self.rejects_level(shape)
     }
 
     fn record(&mut self, shape: Shape, reason: &Rejection) {
-        let (slot, first, last) = match *reason {
-            Rejection::Foreground { first, last } => (&mut self.foreground, first, last),
-            Rejection::Tonal { first, last } => (&mut self.tonal, first, last),
-            Rejection::Level(at) => (&mut self.level, at, at),
-        };
-        *slot = Some(Conflict { shape, first, last });
+        match *reason {
+            Rejection::Voice(at) => {
+                self.voice.push(Conflict::new(&shape, at, at, [0]));
+            }
+            Rejection::Foreground { first, last } => {
+                self.foreground
+                    .push(Conflict::new(&shape, first, last, [2, 0]));
+            }
+            Rejection::Tonal { first, last } => {
+                self.tonal
+                    .push(Conflict::new(&shape, first, last, [2, 0, 3]));
+            }
+            Rejection::Level(at) => {
+                self.level.push(Conflict::new(&shape, at, at, [1, 2, 0, 3]));
+            }
+        }
     }
 }
 
@@ -275,28 +372,61 @@ impl Costs {
         value
     }
 
-    /// Evaluate drum-only variants sharing the exact same six non-drum fades.
-    /// Releases the shard lock during scoring. A shared rejection immediately
-    /// short-circuits all remaining variants in the batch.
-    pub(super) fn batch_drums<const N: usize>(
+    /// Evaluate drum-only variants sharing the exact same six non-drum fades,
+    /// deduplicating identical trials within the batch and reusing one
+    /// `PreparedShared` across decks and drum anchors of the same seed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn batch_drums_with_prepared<const N: usize>(
         &self,
         shapes: &[Shape; N],
-        local_rejected: &mut FxHashSet<[u32; 12]>,
+        shared: SharedKey,
+        mut serial: Option<&mut SerialCache>,
+        local_rejected: &mut FxHashSet<SharedKey>,
         shared_buf: &mut super::cost::PreparedShared,
+        state: &mut SharedState,
     ) -> [Option<f32>; N] {
         let mut out = [None; N];
-        if N == 0 {
+        if N == 0 || *state == SharedState::Rejected {
             return out;
         }
-        let shared = shape_shared_key(&shapes[0]);
-        if local_rejected.contains(&shared) {
+        if let Some(local) = serial.as_deref() {
+            if local.rejected.contains(&shared) {
+                *state = SharedState::Rejected;
+                return out;
+            }
+        } else if local_rejected.contains(&shared) {
+            *state = SharedState::Rejected;
             return out;
         }
-        let index = shard_index(&shared);
+        let mut keys = [[0u64; 8]; N];
+        let mut dup_of = [usize::MAX; N];
+        for i in 0..N {
+            let k = key(&shapes[i]);
+            keys[i] = k;
+            if let Some(j) = (0..i).find(|&j| keys[j] == k) {
+                dup_of[i] = j;
+            }
+        }
         let mut uncached = [false; N];
-        let mut keys = [[0u32; 16]; N];
         let mut missing = 0usize;
-        {
+        let mut first_missing = 0usize;
+        if let Some(local) = serial.as_deref() {
+            for i in 0..N {
+                if dup_of[i] != usize::MAX {
+                    continue;
+                }
+                if let Some(&value) = local.values.get(&keys[i]) {
+                    out[i] = value;
+                } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
+                    uncached[i] = true;
+                    missing += 1;
+                }
+            }
+        } else {
+            let index = shard_index(&shared);
             let cache = self.values[index].lock().unwrap();
             if cache.rejected.contains(&shared) {
                 drop(cache);
@@ -304,73 +434,61 @@ impl Costs {
                     local_rejected.clear();
                 }
                 local_rejected.insert(shared);
+                *state = SharedState::Rejected;
                 return out;
             }
             for i in 0..N {
-                let k = key(&shapes[i]);
-                keys[i] = k;
-                if let Some(&value) = cache.values.get(&k) {
+                if dup_of[i] != usize::MAX {
+                    continue;
+                }
+                if let Some(&value) = cache.values.get(&keys[i]) {
                     out[i] = value;
                 } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
                     uncached[i] = true;
                     missing += 1;
                 }
             }
         }
         if missing == 0 {
+            for i in 0..N {
+                if dup_of[i] != usize::MAX {
+                    out[i] = out[dup_of[i]];
+                }
+            }
             return out;
         }
-        if missing == 1 {
-            for i in 0..N {
-                if !uncached[i] {
-                    continue;
-                }
-                let value = self.prepared.score(&shapes[i]);
-                let shared_rej = value.as_ref().is_err_and(Rejection::independent_of_drums);
-                let value = value.ok();
-                {
-                    let mut cache = self.values[index].lock().unwrap();
-                    if shared_rej {
+        if *state == SharedState::Unprepared {
+            if self
+                .prepared
+                .prepare_shared(&shapes[first_missing], shared_buf)
+                .is_err()
+            {
+                *state = SharedState::Rejected;
+                if let Some(local) = serial.as_deref_mut() {
+                    if local.rejected.len() >= 4096 {
+                        local.rejected.clear();
+                    }
+                    local.rejected.insert(shared);
+                } else {
+                    let index = shard_index(&shared);
+                    {
+                        let mut cache = self.values[index].lock().unwrap();
                         if cache.rejected.len() >= 128 {
                             cache.rejected.clear();
                         }
                         cache.rejected.insert(shared);
-                    } else {
-                        if cache.values.len() >= 128 {
-                            cache.values.clear();
-                        }
-                        cache.values.insert(keys[i], value);
                     }
-                }
-                if shared_rej {
                     if local_rejected.len() >= 1024 {
                         local_rejected.clear();
                     }
                     local_rejected.insert(shared);
-                    return out;
                 }
-                out[i] = value;
-                break;
+                return out;
             }
-            return out;
-        }
-        if self
-            .prepared
-            .prepare_shared(&shapes[0], shared_buf)
-            .is_err()
-        {
-            {
-                let mut cache = self.values[index].lock().unwrap();
-                if cache.rejected.len() >= 128 {
-                    cache.rejected.clear();
-                }
-                cache.rejected.insert(shared);
-            }
-            if local_rejected.len() >= 1024 {
-                local_rejected.clear();
-            }
-            local_rejected.insert(shared);
-            return out;
+            *state = SharedState::Prepared;
         }
         for i in 0..N {
             if !uncached[i] {
@@ -378,7 +496,18 @@ impl Costs {
             }
             out[i] = self.prepared.score_with_shared(&shapes[i], shared_buf).ok();
         }
-        {
+        if let Some(local) = serial.as_deref_mut() {
+            for i in 0..N {
+                if !uncached[i] {
+                    continue;
+                }
+                if local.values.len() >= 4096 {
+                    local.values.clear();
+                }
+                local.values.insert(keys[i], out[i]);
+            }
+        } else {
+            let index = shard_index(&shared);
             let mut cache = self.values[index].lock().unwrap();
             for i in 0..N {
                 if !uncached[i] {
@@ -388,6 +517,313 @@ impl Costs {
                     cache.values.clear();
                 }
                 cache.values.insert(keys[i], out[i]);
+            }
+        }
+        for i in 0..N {
+            if dup_of[i] != usize::MAX {
+                out[i] = out[dup_of[i]];
+            }
+        }
+        out
+    }
+
+    /// Check whether `shape` is already cached (either `Some` or `Level` failure)
+    /// without mutating caches. Used to avoid redundant `prepare_shared` calls.
+    pub(super) fn is_cached(
+        &self,
+        shape: &Shape,
+        shared: SharedKey,
+        serial: Option<&SerialCache>,
+    ) -> bool {
+        let k = key(shape);
+        if let Some(local) = serial {
+            local.values.contains_key(&k)
+        } else {
+            let index = shard_index(&shared);
+            let cache = self.values[index].lock().unwrap();
+            cache.values.contains_key(&k)
+        }
+    }
+
+    /// Run drum-independent checks (`prepare_shared`) for `template`, caching
+    /// and recording any shared rejection into `failures` and caches.
+    pub(super) fn prepare_template_shared(
+        &self,
+        template: &Shape,
+        shared: SharedKey,
+        failures: &mut Failures,
+        mut serial: Option<&mut SerialCache>,
+        shared_buf: &mut super::cost::PreparedShared,
+    ) -> bool {
+        if let Some(local) = serial.as_deref() {
+            if local.rejected.contains(&shared) {
+                return false;
+            }
+        } else {
+            if failures.shared.contains(&shared) {
+                return false;
+            }
+            let index = shard_index(&shared);
+            let cache = self.values[index].lock().unwrap();
+            if cache.rejected.contains(&shared) {
+                drop(cache);
+                if failures.shared.len() >= 1024 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+                return false;
+            }
+        }
+        match self.prepared.prepare_shared(template, shared_buf) {
+            Ok(()) => true,
+            Err(reason) => {
+                failures.record(*template, &reason);
+                if let Some(local) = serial.as_deref_mut() {
+                    if local.rejected.len() >= 4096 {
+                        local.rejected.clear();
+                    }
+                    local.rejected.insert(shared);
+                } else {
+                    let index = shard_index(&shared);
+                    {
+                        let mut cache = self.values[index].lock().unwrap();
+                        if cache.rejected.len() >= 128 {
+                            cache.rejected.clear();
+                        }
+                        cache.rejected.insert(shared);
+                    }
+                    if failures.shared.len() >= 1024 {
+                        failures.shared.clear();
+                    }
+                    failures.shared.insert(shared);
+                }
+                false
+            }
+        }
+    }
+
+    /// Score one `template` across up to 5 drum-fade pairs sharing the exact same
+    /// six non-drum fades, running `prepare_shared` at most once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_template_drums(
+        &self,
+        template: Shape,
+        shared: SharedKey,
+        drum_pairs: &[[super::Fade; 2]],
+        already_prepared: bool,
+        failures: &mut Failures,
+        mut serial: Option<&mut SerialCache>,
+        shared_buf: &mut super::cost::PreparedShared,
+    ) -> [Option<f32>; 5] {
+        let mut out = [None; 5];
+        let count = drum_pairs.len();
+        debug_assert!(count <= 5);
+        if count == 0 {
+            return out;
+        }
+        if !already_prepared {
+            if let Some(local) = serial.as_deref() {
+                if local.rejected.contains(&shared) {
+                    return out;
+                }
+            } else if failures.shared.contains(&shared) {
+                return out;
+            }
+            if failures.rejects_shared(&template) {
+                return out;
+            }
+        }
+        let mut variants = [template; 5];
+        let mut keys = [[0u64; 8]; 5];
+        let mut dup_of = [usize::MAX; 5];
+        let mut skipped = [false; 5];
+        let mut any_active = false;
+        for i in 0..count {
+            variants[i][0][1] = drum_pairs[i][0];
+            variants[i][1][1] = drum_pairs[i][1];
+            let k = key(&variants[i]);
+            keys[i] = k;
+            if let Some(j) = (0..i).find(|&j| keys[j] == k) {
+                dup_of[i] = j;
+                continue;
+            }
+            if failures.rejects_level(&variants[i]) {
+                skipped[i] = true;
+                continue;
+            }
+            any_active = true;
+        }
+        if !any_active {
+            return out;
+        }
+        let mut uncached = [false; 5];
+        let mut missing = 0usize;
+        let mut first_missing = 0usize;
+        if let Some(local) = serial.as_deref() {
+            for i in 0..count {
+                if dup_of[i] != usize::MAX || skipped[i] {
+                    continue;
+                }
+                if let Some(&v) = local.values.get(&keys[i]) {
+                    out[i] = v;
+                } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
+                    uncached[i] = true;
+                    missing += 1;
+                }
+            }
+        } else {
+            let index = shard_index(&shared);
+            let cache = self.values[index].lock().unwrap();
+            if !already_prepared && cache.rejected.contains(&shared) {
+                drop(cache);
+                if failures.shared.len() >= 1024 {
+                    failures.shared.clear();
+                }
+                failures.shared.insert(shared);
+                return out;
+            }
+            for i in 0..count {
+                if dup_of[i] != usize::MAX || skipped[i] {
+                    continue;
+                }
+                if let Some(&v) = cache.values.get(&keys[i]) {
+                    out[i] = v;
+                } else {
+                    if missing == 0 {
+                        first_missing = i;
+                    }
+                    uncached[i] = true;
+                    missing += 1;
+                }
+            }
+        }
+        if missing == 0 {
+            for i in 0..count {
+                if dup_of[i] != usize::MAX {
+                    out[i] = out[dup_of[i]];
+                }
+            }
+            return out;
+        }
+        if !already_prepared {
+            if missing == 1 {
+                let i = first_missing;
+                let value = self.prepared.score(&variants[i]);
+                if let Err(reason) = &value {
+                    failures.record(variants[i], reason);
+                }
+                let shared_rej = value.as_ref().is_err_and(Rejection::independent_of_drums);
+                let value = value.ok();
+                if let Some(local) = serial.as_deref_mut() {
+                    if shared_rej {
+                        if local.rejected.len() >= 4096 {
+                            local.rejected.clear();
+                        }
+                        local.rejected.insert(shared);
+                    } else {
+                        if local.values.len() >= 4096 {
+                            local.values.clear();
+                        }
+                        local.values.insert(keys[i], value);
+                    }
+                } else {
+                    let index = shard_index(&shared);
+                    {
+                        let mut cache = self.values[index].lock().unwrap();
+                        if shared_rej {
+                            if cache.rejected.len() >= 128 {
+                                cache.rejected.clear();
+                            }
+                            cache.rejected.insert(shared);
+                        } else {
+                            if cache.values.len() >= 128 {
+                                cache.values.clear();
+                            }
+                            cache.values.insert(keys[i], value);
+                        }
+                    }
+                    if shared_rej {
+                        if failures.shared.len() >= 1024 {
+                            failures.shared.clear();
+                        }
+                        failures.shared.insert(shared);
+                    }
+                }
+                out[i] = value;
+                for j in 0..count {
+                    if dup_of[j] != usize::MAX {
+                        out[j] = out[dup_of[j]];
+                    }
+                }
+                return out;
+            }
+            if let Err(reason) = self
+                .prepared
+                .prepare_shared(&variants[first_missing], shared_buf)
+            {
+                failures.record(variants[first_missing], &reason);
+                if let Some(local) = serial.as_deref_mut() {
+                    if local.rejected.len() >= 4096 {
+                        local.rejected.clear();
+                    }
+                    local.rejected.insert(shared);
+                } else {
+                    let index = shard_index(&shared);
+                    {
+                        let mut cache = self.values[index].lock().unwrap();
+                        if cache.rejected.len() >= 128 {
+                            cache.rejected.clear();
+                        }
+                        cache.rejected.insert(shared);
+                    }
+                    if failures.shared.len() >= 1024 {
+                        failures.shared.clear();
+                    }
+                    failures.shared.insert(shared);
+                }
+                return out;
+            }
+        }
+        let mut to_store = [(false, [0u64; 8], None::<f32>); 5];
+        for i in 0..count {
+            if !uncached[i] || failures.rejects_level(&variants[i]) {
+                continue;
+            }
+            let value = match self.prepared.score_with_shared(&variants[i], shared_buf) {
+                Ok(v) => Some(v),
+                Err(at) => {
+                    failures.record(variants[i], &Rejection::Level(at));
+                    None
+                }
+            };
+            out[i] = value;
+            if let Some(local) = serial.as_deref_mut() {
+                if local.values.len() >= 4096 {
+                    local.values.clear();
+                }
+                local.values.insert(keys[i], value);
+            } else {
+                to_store[i] = (true, keys[i], value);
+            }
+        }
+        if serial.is_none() && to_store.iter().any(|x| x.0) {
+            let index = shard_index(&shared);
+            let mut cache = self.values[index].lock().unwrap();
+            for &(store, k, value) in &to_store {
+                if store {
+                    if cache.values.len() >= 128 {
+                        cache.values.clear();
+                    }
+                    cache.values.insert(k, value);
+                }
+            }
+        }
+        for i in 0..count {
+            if dup_of[i] != usize::MAX {
+                out[i] = out[dup_of[i]];
             }
         }
         out
@@ -403,7 +839,7 @@ impl Costs {
     ) -> Option<f32> {
         let k = key(shape);
         let shared = shared_key(&k);
-        if failures.shared.contains(&shared) {
+        if local.rejected.contains(&shared) {
             return None;
         }
         if let Some(&value) = local.values.get(&k) {
@@ -416,10 +852,10 @@ impl Costs {
         let shared_rejection = value.as_ref().is_err_and(Rejection::independent_of_drums);
         let value = value.ok();
         if shared_rejection {
-            if failures.shared.len() >= 4096 {
-                failures.shared.clear();
+            if local.rejected.len() >= 4096 {
+                local.rejected.clear();
             }
-            failures.shared.insert(shared);
+            local.rejected.insert(shared);
         } else {
             if local.values.len() >= 4096 {
                 local.values.clear();
@@ -429,85 +865,6 @@ impl Costs {
         value
     }
 
-    pub(super) fn batch_drums_serial<const N: usize>(
-        &self,
-        shapes: &[Shape; N],
-        local: &mut SerialCache,
-        local_rejected: &mut FxHashSet<[u32; 12]>,
-        shared_buf: &mut super::cost::PreparedShared,
-    ) -> [Option<f32>; N] {
-        let mut out = [None; N];
-        if N == 0 {
-            return out;
-        }
-        let shared = shape_shared_key(&shapes[0]);
-        if local_rejected.contains(&shared) {
-            return out;
-        }
-        let mut uncached = [false; N];
-        let mut keys = [[0u32; 16]; N];
-        let mut missing = 0usize;
-        for i in 0..N {
-            let k = key(&shapes[i]);
-            keys[i] = k;
-            if let Some(&value) = local.values.get(&k) {
-                out[i] = value;
-            } else {
-                uncached[i] = true;
-                missing += 1;
-            }
-        }
-        if missing == 0 {
-            return out;
-        }
-        if missing == 1 {
-            for i in 0..N {
-                if !uncached[i] {
-                    continue;
-                }
-                let value = self.prepared.score(&shapes[i]);
-                if value.as_ref().is_err_and(Rejection::independent_of_drums) {
-                    if local_rejected.len() >= 4096 {
-                        local_rejected.clear();
-                    }
-                    local_rejected.insert(shared);
-                    return out;
-                }
-                let value = value.ok();
-                if local.values.len() >= 4096 {
-                    local.values.clear();
-                }
-                local.values.insert(keys[i], value);
-                out[i] = value;
-                break;
-            }
-            return out;
-        }
-        if self
-            .prepared
-            .prepare_shared(&shapes[0], shared_buf)
-            .is_err()
-        {
-            if local_rejected.len() >= 4096 {
-                local_rejected.clear();
-            }
-            local_rejected.insert(shared);
-            return out;
-        }
-        for i in 0..N {
-            if !uncached[i] {
-                continue;
-            }
-            let value = self.prepared.score_with_shared(&shapes[i], shared_buf).ok();
-            if local.values.len() >= 4096 {
-                local.values.clear();
-            }
-            local.values.insert(keys[i], value);
-            out[i] = value;
-        }
-        out
-    }
-
     /// Evaluate a 3-shape rhythm group sharing the exact same 6 non-drum fades,
     /// preserving exact `seen` and `Failures` conflict recording order.
     #[allow(clippy::too_many_arguments)]
@@ -515,19 +872,28 @@ impl Costs {
         &self,
         group: &[Shape; 3],
         failures: &mut Failures,
-        seen: &mut FxHashSet<[u32; 16]>,
+        seen: &mut FxHashSet<ShapeKey>,
         mut serial: Option<&mut SerialCache>,
         shared_buf: &mut super::cost::PreparedShared,
         mut on_score: impl FnMut(Shape, f32),
     ) {
         let shared = shape_shared_key(&group[0]);
-        if failures.shared.contains(&shared) {
+        if let Some(local) = serial.as_deref() {
+            if local.rejected.contains(&shared) {
+                return;
+            }
+        } else if failures.shared.contains(&shared) {
             return;
         }
-        let mut keys = [[0u32; 16]; 3];
+        // All 3 shapes share the exact same 6 non-drum fades; check drum-independent
+        // conflicts once instead of 3 times.
+        if failures.rejects_shared(&group[0]) {
+            return;
+        }
+        let mut keys = [[0u64; 8]; 3];
         let mut eligible = [false; 3];
         for i in 0..3 {
-            if failures.rejects(&group[i]) {
+            if failures.rejects_level(&group[i]) {
                 continue;
             }
             let k = key(&group[i]);
@@ -536,6 +902,9 @@ impl Costs {
             }
             keys[i] = k;
             eligible[i] = true;
+        }
+        if !eligible[0] && !eligible[1] && !eligible[2] {
+            return;
         }
         let mut cached = [None::<Option<f32>>; 3];
         let mut missing = 0usize;
@@ -620,11 +989,11 @@ impl Costs {
             .prepare_shared(&group[first_missing], shared_buf)
         {
             failures.record(group[first_missing], &reason);
-            if serial.is_some() {
-                if failures.shared.len() >= 4096 {
-                    failures.shared.clear();
+            if let Some(local) = serial.as_deref_mut() {
+                if local.rejected.len() >= 4096 {
+                    local.rejected.clear();
                 }
-                failures.shared.insert(shared);
+                local.rejected.insert(shared);
             } else {
                 let index = shard_index(&shared);
                 {
@@ -649,9 +1018,9 @@ impl Costs {
             }
             return;
         }
-        let mut to_store = [(false, [0u32; 16], None::<f32>); 3];
+        let mut to_store = [(false, [0u64; 8], None::<f32>); 3];
         for i in 0..3 {
-            if !eligible[i] || failures.rejects(&group[i]) || !seen.insert(keys[i]) {
+            if !eligible[i] || failures.rejects_level(&group[i]) || !seen.insert(keys[i]) {
                 continue;
             }
             let score = if let Some(v) = cached[i] {

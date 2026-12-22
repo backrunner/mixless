@@ -8,8 +8,10 @@ use envelopes::Envelopes;
 pub(super) enum Rejection {
     /// All the samples in this run failed the foreground test.
     Foreground { first: f32, last: f32 },
+    /// A single sample had both vocals audible simultaneously; depends only on voice fades.
+    Voice(f32),
     /// The interval contains enough simultaneous tonal material to fail,
-    /// possibly on nonconsecutive samples. A vocal clash needs just one.
+    /// possibly on nonconsecutive samples.
     Tonal { first: f32, last: f32 },
     /// Routed power includes drums, so this rejection is shape-specific.
     Level(f32),
@@ -17,7 +19,10 @@ pub(super) enum Rejection {
 
 impl Rejection {
     pub(super) fn independent_of_drums(&self) -> bool {
-        matches!(self, Self::Foreground { .. } | Self::Tonal { .. })
+        matches!(
+            self,
+            Self::Foreground { .. } | Self::Voice(_) | Self::Tonal { .. }
+        )
     }
 }
 
@@ -35,8 +40,9 @@ struct Pass1Frame {
 
 struct Pass2Frame {
     u: f32,
-    bands: [[[f32; 3]; 4]; 2],
-    pure_bands: [[f32; 3]; 2],
+    // Padded to 4 lanes (`[low, mid, high, 0.]`) for NEON vector arithmetic.
+    bands: [[[f32; 4]; 4]; 2],
+    pure_bands: [[f32; 4]; 2],
     full: [f32; 2],
     level_reject_pure: [bool; 2],
     cost_pure: [f32; 2],
@@ -52,6 +58,7 @@ pub(super) struct Prepared {
     pass2: Vec<Pass2Frame>,
     slope: Vec<SlopeFrame>,
     tonality: Tonality,
+    monotonic_u: bool,
 }
 impl Prepared {
     pub(super) fn new(frames: &[Frame], tonality: Tonality) -> Self {
@@ -114,17 +121,21 @@ impl Prepared {
                 voice_both: f.voice[0].min(f.voice[1]) > 0.35,
                 absent_pure,
             });
-            let pure_bands: [[f32; 3]; 2] = std::array::from_fn(|d| {
+            let bands4: [[[f32; 4]; 4]; 2] = std::array::from_fn(|d| {
+                std::array::from_fn(|s| [f.bands[d][s][0], f.bands[d][s][1], f.bands[d][s][2], 0.])
+            });
+            let pure_bands: [[f32; 4]; 2] = std::array::from_fn(|d| {
                 let b = &f.bands[d];
                 [
                     b[0][0] + b[1][0] + b[2][0] + b[3][0],
                     b[0][1] + b[1][1] + b[2][1] + b[3][1],
                     b[0][2] + b[1][2] + b[2][2] + b[3][2],
+                    0.,
                 ]
             });
             pass2.push(Pass2Frame {
                 u: f.u,
-                bands: f.bands,
+                bands: bands4,
                 pure_bands,
                 full,
                 level_reject_pure,
@@ -139,11 +150,13 @@ impl Prepared {
                 },
             });
         }
+        let monotonic_u = pass1.windows(2).all(|w| w[0].u <= w[1].u);
         Self {
             pass1,
             pass2,
             slope,
             tonality,
+            monotonic_u,
         }
     }
 }
@@ -152,15 +165,17 @@ struct SharedFrame {
     hp_prefix: [f32; 2],
     g_bass: [f32; 2],
     progress: f32,
-    p0: [[f32; 3]; 2],
-    p2: [[f32; 3]; 2],
-    p3: [[f32; 3]; 2],
+    p0: [[f32; 4]; 2],
+    p2: [[f32; 4]; 2],
+    p3: [[f32; 4]; 2],
 }
 
 #[derive(Default)]
 pub(super) struct PreparedShared {
     min_start: f32,
     max_end: f32,
+    active_start: usize,
+    active_end: usize,
     frames: Vec<SharedFrame>,
     slope_terms: Vec<f32>,
 }
@@ -208,71 +223,202 @@ pub(super) fn next_deck_change<const K: usize>(
     next
 }
 
+const HP20_DENOM4: [f32; 4] = [
+    super::HP20_DENOM[0],
+    super::HP20_DENOM[1],
+    super::HP20_DENOM[2],
+    1.,
+];
+const HP250_DENOM4: [f32; 4] = [
+    super::HP250_DENOM[0],
+    super::HP250_DENOM[1],
+    super::HP250_DENOM[2],
+    1.,
+];
+
 #[inline(always)]
-fn hp_denom(hp: f32) -> [f32; 3] {
+fn hp_denom4(hp: f32) -> [f32; 4] {
     if hp == 20. {
-        super::HP20_DENOM
+        HP20_DENOM4
     } else if hp == 250. {
-        super::HP250_DENOM
+        HP250_DENOM4
     } else {
-        let r0 = hp / 70.;
-        let r1 = hp / 600.;
-        let r2 = hp / 5000.;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            const FREQS: [f32; 4] = [70., 600., 5000., 1.];
+            // SAFETY: NEON is enabled on aarch64; exact IEEE-754 `vdivq_f32`/`vmulq_f32`/`vaddq_f32`.
+            unsafe {
+                let r = vdivq_f32(vdupq_n_f32(hp), vld1q_f32(FREQS.as_ptr()));
+                let r2 = vmulq_f32(r, r);
+                let r4 = vmulq_f32(r2, r2);
+                let d = vaddq_f32(vdupq_n_f32(1.), r4);
+                let mut out = [0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), d);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let r0 = hp / 70.;
+            let r1 = hp / 600.;
+            let r2 = hp / 5000.;
+            [
+                1. + (r0 * r0) * (r0 * r0),
+                1. + (r1 * r1) * (r1 * r1),
+                1. + (r2 * r2) * (r2 * r2),
+                1.,
+            ]
+        }
+    }
+}
+
+#[inline(always)]
+fn div4(s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled on aarch64; lane-wise IEEE-754 `vdivq_f32`.
+        unsafe {
+            let v = vdivq_f32(vld1q_f32(s.as_ptr()), vld1q_f32(d.as_ptr()));
+            let mut out = [0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), v);
+            out
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        [s[0] / d[0], s[1] / d[1], s[2] / d[2], 0.]
+    }
+}
+
+#[inline(always)]
+fn hp_denom_for_exp(exp: f32) -> [f32; 4] {
+    if exp == 0. {
+        HP20_DENOM4
+    } else if exp == 1. {
+        HP250_DENOM4
+    } else {
+        hp_denom4(20. * 12.5f32.powf(exp))
+    }
+}
+
+#[inline(always)]
+fn scale_band4_sq(b: [f32; 4], g2: f32) -> [f32; 4] {
+    if g2 == 0. {
+        [0.; 4]
+    } else if g2 == 1. {
+        b
+    } else {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON is enabled on aarch64; exact lane-wise `vmulq_f32`.
+            unsafe {
+                let v = vmulq_f32(vld1q_f32(b.as_ptr()), vdupq_n_f32(g2));
+                let mut out = [0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), v);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            [b[0] * g2, b[1] * g2, b[2] * g2, 0.]
+        }
+    }
+}
+
+#[inline(always)]
+fn scale_band4(b: [f32; 4], g: f32) -> [f32; 4] {
+    if g == 0. {
+        [0.; 4]
+    } else if g == 1. {
+        b
+    } else {
+        scale_band4_sq(b, g * g)
+    }
+}
+
+#[inline(always)]
+fn combine_shared_deck(
+    p0: [f32; 4],
+    b1: [f32; 4],
+    g1_sq: f32,
+    p2: [f32; 4],
+    p3: [f32; 4],
+) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled on aarch64; exact left-to-right `((p0 + b1*g1_sq) + p2) + p3`
+        // without FMA preserves bit-exact IEEE-754 rounding.
+        unsafe {
+            let p1 = vmulq_f32(vld1q_f32(b1.as_ptr()), vdupq_n_f32(g1_sq));
+            let s = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vld1q_f32(p0.as_ptr()), p1),
+                    vld1q_f32(p2.as_ptr()),
+                ),
+                vld1q_f32(p3.as_ptr()),
+            );
+            let mut out = [0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), s);
+            out
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
         [
-            1. + (r0 * r0) * (r0 * r0),
-            1. + (r1 * r1) * (r1 * r1),
-            1. + (r2 * r2) * (r2 * r2),
+            ((p0[0] + b1[0] * g1_sq) + p2[0]) + p3[0],
+            ((p0[1] + b1[1] * g1_sq) + p2[1]) + p3[1],
+            ((p0[2] + b1[2] * g1_sq) + p2[2]) + p3[2],
+            0.,
         ]
     }
 }
 
 #[inline(always)]
 fn power_from_bands_bounded(
-    bands: &[[[f32; 3]; 4]; 2],
-    pure_bands: &[[f32; 3]; 2],
+    bands: &[[[f32; 4]; 4]; 2],
+    pure_bands: &[[f32; 4]; 2],
     g: [[f32; 4]; 2],
     target: f32,
-) -> Option<([[f32; 3]; 2], f32)> {
+) -> Option<([[f32; 4]; 2], f32)> {
     #[inline(always)]
-    fn sum_deck(bands: &[[f32; 3]; 4], pure: [f32; 3], gd: [f32; 4]) -> [f32; 3] {
+    fn sum_deck(bands: &[[f32; 4]; 4], pure: [f32; 4], gd: [f32; 4]) -> [f32; 4] {
         let g0 = gd[0] * gd[0];
         let g1 = gd[1] * gd[1];
         let g2 = gd[2] * gd[2];
         let g3 = gd[3] * gd[3];
         if g0 == 0. && g1 == 0. && g2 == 0. && g3 == 0. {
-            return [0.; 3];
+            return [0.; 4];
         }
         if g0 == 1. && g1 == 1. && g2 == 1. && g3 == 1. {
             return pure;
         }
-        [
-            bands[0][0] * g0 + bands[1][0] * g1 + bands[2][0] * g2 + bands[3][0] * g3,
-            bands[0][1] * g0 + bands[1][1] * g1 + bands[2][1] * g2 + bands[3][1] * g3,
-            bands[0][2] * g0 + bands[1][2] * g1 + bands[2][2] * g2 + bands[3][2] * g3,
-        ]
-    }
-    #[inline(always)]
-    fn apply_hp(s: [f32; 3], hp: f32) -> [f32; 3] {
-        if hp == 20. {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON is enabled on aarch64; exact left-to-right `vmulq_f32` + `vaddq_f32`
+            // (no FMA) preserves bit-exact sums for all 3 bands simultaneously.
+            unsafe {
+                let p0 = vmulq_f32(vld1q_f32(bands[0].as_ptr()), vdupq_n_f32(g0));
+                let p1 = vmulq_f32(vld1q_f32(bands[1].as_ptr()), vdupq_n_f32(g1));
+                let p2 = vmulq_f32(vld1q_f32(bands[2].as_ptr()), vdupq_n_f32(g2));
+                let p3 = vmulq_f32(vld1q_f32(bands[3].as_ptr()), vdupq_n_f32(g3));
+                let sum = vaddq_f32(vaddq_f32(vaddq_f32(p0, p1), p2), p3);
+                let mut out = [0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), sum);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
             [
-                s[0] / super::HP20_DENOM[0],
-                s[1] / super::HP20_DENOM[1],
-                s[2] / super::HP20_DENOM[2],
-            ]
-        } else if hp == 250. {
-            [
-                s[0] / super::HP250_DENOM[0],
-                s[1] / super::HP250_DENOM[1],
-                s[2] / super::HP250_DENOM[2],
-            ]
-        } else {
-            let r0 = hp / 70.;
-            let r1 = hp / 600.;
-            let r2 = hp / 5000.;
-            [
-                s[0] / (1. + (r0 * r0) * (r0 * r0)),
-                s[1] / (1. + (r1 * r1) * (r1 * r1)),
-                s[2] / (1. + (r2 * r2) * (r2 * r2)),
+                bands[0][0] * g0 + bands[1][0] * g1 + bands[2][0] * g2 + bands[3][0] * g3,
+                bands[0][1] * g0 + bands[1][1] * g1 + bands[2][1] * g2 + bands[3][1] * g3,
+                bands[0][2] * g0 + bands[1][2] * g1 + bands[2][2] * g2 + bands[3][2] * g3,
+                0.,
             ]
         }
     }
@@ -283,29 +429,18 @@ fn power_from_bands_bounded(
     // Highpass only attenuates (`hp >= 20` for `exp >= 0`), so if even the
     // unattenuated `hp = 20` upper bound fails -6 dB, skip `powf(12.5, exp)`.
     if ((exp0 > 0. && exp0 != 1.) || (exp1 > 0. && exp1 != 1.)) && exp0 >= 0. && exp1 >= 0. {
-        let p0_hi = apply_hp(s0, 20.);
-        let p1_hi = apply_hp(s1, 20.);
+        let p0_hi = div4(s0, HP20_DENOM4);
+        let p1_hi = div4(s1, HP20_DENOM4);
         let heard_hi =
             (((((p0_hi[0] + p0_hi[1]) + p0_hi[2]) + p1_hi[0]) + p1_hi[1]) + p1_hi[2]).max(1e-12);
         if heard_hi / target < 0.2511885 {
             return None;
         }
     }
-    let hp0 = if exp0 == 0. {
-        20.
-    } else if exp0 == 1. {
-        250.
-    } else {
-        20. * 12.5f32.powf(exp0)
-    };
-    let hp1 = if exp1 == 0. {
-        20.
-    } else if exp1 == 1. {
-        250.
-    } else {
-        20. * 12.5f32.powf(exp1)
-    };
-    let p = [apply_hp(s0, hp0), apply_hp(s1, hp1)];
+    let p = [
+        div4(s0, hp_denom_for_exp(exp0)),
+        div4(s1, hp_denom_for_exp(exp1)),
+    ];
     let heard = (((((p[0][0] + p[0][1]) + p[0][2]) + p[1][0]) + p[1][1]) + p[1][2]).max(1e-12);
     let ratio = heard / target;
     if ratio_rejected(ratio) {
@@ -369,11 +504,17 @@ impl Prepared {
         } else {
             &mut heap_g
         };
+        let use_span = self.monotonic_u
+            && min_start.is_finite()
+            && max_end.is_finite()
+            && min_start <= max_end;
+        let mut active_start = if use_span { len } else { 0 };
+        let mut active_end = if use_span { len } else { len };
         let mut flat_until = [deck_min[0], deck_min[1]];
         let mut cached_g = [[1f32, 1., 1.], [0f32, 0., 0.]];
         for (i, data) in self.pass1.iter().enumerate() {
             let u = data.u;
-            let (g0, g1) = if u < min_start {
+            if u < min_start {
                 if data.absent_pure[0] {
                     if absent == 0. {
                         absent_start = u;
@@ -389,8 +530,18 @@ impl Prepared {
                     absent = 0.;
                 }
                 previous = u;
-                ([1f32, 1., 1.], [0f32, 0., 0.])
-            } else if u >= max_end {
+                if !use_span {
+                    all_g[i].write([[1f32, 1., 1.], [0f32, 0., 0.]]);
+                }
+                continue;
+            }
+            if use_span && active_start == len {
+                active_start = i;
+            }
+            if u >= max_end {
+                if use_span && active_end == len {
+                    active_end = i;
+                }
                 if data.absent_pure[1] {
                     if absent == 0. {
                         absent_start = u;
@@ -406,137 +557,150 @@ impl Prepared {
                     absent = 0.;
                 }
                 previous = u;
-                ([0f32, 0., 0.], [1f32, 1., 1.])
-            } else {
-                for d in 0..2 {
-                    if u >= flat_until[d] {
-                        if u >= deck_max[d] {
-                            cached_g[d] = if d == 0 { [0.; 3] } else { [1.; 3] };
-                            flat_until[d] = f32::INFINITY;
-                        } else {
-                            let gd = envelopes.at_deck(d, u);
-                            cached_g[d] = [gd[0], gd[2], gd[3]];
-                            flat_until[d] = next_deck_change(&shape[d], [0, 2, 3], u);
-                        }
+                if !use_span {
+                    all_g[i].write([[0f32, 0., 0.], [1f32, 1., 1.]]);
+                }
+                continue;
+            }
+            for d in 0..2 {
+                if u >= flat_until[d] {
+                    if u >= deck_max[d] {
+                        cached_g[d] = if d == 0 { [0.; 3] } else { [1.; 3] };
+                        flat_until[d] = f32::INFINITY;
+                    } else {
+                        let gd = envelopes.at_deck(d, u);
+                        cached_g[d] = [gd[0], gd[2], gd[3]];
+                        flat_until[d] = next_deck_change(&shape[d], [0, 2, 3], u);
                     }
                 }
-                let g0 = cached_g[0];
-                let g1 = cached_g[1];
-                if tonality != Tonality::Compatible {
-                    let sounding = |d: usize, s: usize| data.sounding[d][s];
-                    if sounding(0, 0) && sounding(1, 0) && g0[0] * g1[0] > 0.0001 {
-                        return Err(Rejection::Tonal { first: u, last: u });
-                    }
-                    let tonal = |d: usize, gd: [f32; 3]| {
-                        let mut m = 0f32;
-                        if sounding(d, 0) {
-                            m = m.max(gd[0]);
-                        }
-                        if sounding(d, 2) {
-                            m = m.max(gd[1]);
-                        }
-                        if sounding(d, 3) {
-                            m = m.max(gd[2]);
-                        }
-                        m
-                    };
-                    if tonal(0, g0) > floor && tonal(1, g1) > floor {
-                        if shared == 0. {
-                            shared_start = u;
-                        }
-                        shared += u - previous;
-                        if shared > 1. + 1e-4 {
-                            return Err(Rejection::Tonal {
-                                first: shared_start,
-                                last: u,
-                            });
-                        }
-                    }
+            }
+            let g0 = cached_g[0];
+            let g1 = cached_g[1];
+            if tonality != Tonality::Compatible {
+                let sounding = |d: usize, s: usize| data.sounding[d][s];
+                if sounding(0, 0) && sounding(1, 0) && g0[0] * g1[0] > 0.0001 {
+                    return Err(Rejection::Voice(u));
                 }
-                if data.voice_both && g0[0] * g1[0] > 0.01 {
-                    return Err(Rejection::Tonal { first: u, last: u });
-                }
-                let progress = g1[1];
-                let bed = data.melody[0] * (g0[1] * g0[1]) + data.melody[1] * (g1[1] * g1[1]);
-                let voice = data.vocal[0] * (g0[0] * g0[0]) + data.vocal[1] * (g1[0] * g1[0]);
-                let expected = data.foreground[0] * (1. - progress) + data.foreground[1] * progress;
-                if (data.available > data.full_sum_05
-                    && bed < data.available * 0.0001
-                    && voice < data.available * 0.125)
-                    || (expected > data.full_sum_05 && bed + voice < expected * 0.25)
-                {
-                    if absent == 0. {
-                        absent_start = u;
+                let tonal = |d: usize, gd: [f32; 3]| {
+                    let mut m = 0f32;
+                    if sounding(d, 0) {
+                        m = m.max(gd[0]);
                     }
-                    absent += u - previous;
-                    if absent >= 1. {
-                        return Err(Rejection::Foreground {
-                            first: absent_start,
+                    if sounding(d, 2) {
+                        m = m.max(gd[1]);
+                    }
+                    if sounding(d, 3) {
+                        m = m.max(gd[2]);
+                    }
+                    m
+                };
+                if tonal(0, g0) > floor && tonal(1, g1) > floor {
+                    if shared == 0. {
+                        shared_start = u;
+                    }
+                    shared += u - previous;
+                    if shared > 1. + 1e-4 {
+                        return Err(Rejection::Tonal {
+                            first: shared_start,
                             last: u,
                         });
                     }
-                } else {
-                    absent = 0.;
                 }
-                previous = u;
-                (g0, g1)
-            };
+            }
+            if data.voice_both && g0[0] * g1[0] > 0.01 {
+                return Err(Rejection::Voice(u));
+            }
+            let progress = g1[1];
+            let bed = data.melody[0] * (g0[1] * g0[1]) + data.melody[1] * (g1[1] * g1[1]);
+            let voice = data.vocal[0] * (g0[0] * g0[0]) + data.vocal[1] * (g1[0] * g1[0]);
+            let expected = data.foreground[0] * (1. - progress) + data.foreground[1] * progress;
+            if (data.available > data.full_sum_05
+                && bed < data.available * 0.0001
+                && voice < data.available * 0.125)
+                || (expected > data.full_sum_05 && bed + voice < expected * 0.25)
+            {
+                if absent == 0. {
+                    absent_start = u;
+                }
+                absent += u - previous;
+                if absent >= 1. {
+                    return Err(Rejection::Foreground {
+                        first: absent_start,
+                        last: u,
+                    });
+                }
+            } else {
+                absent = 0.;
+            }
+            previous = u;
             all_g[i].write([g0, g1]);
         }
-        // SAFETY: Pass 1 initialized `all_g[0..len]` before reaching this point.
-        let all_g: &[[[f32; 3]; 2]] =
-            unsafe { std::slice::from_raw_parts(all_g.as_ptr().cast(), len) };
+        if active_end < active_start {
+            active_end = active_start;
+        }
         out.min_start = min_start;
         out.max_end = max_end;
+        out.active_start = active_start;
+        out.active_end = active_end;
+        let active_len = active_end - active_start;
         out.frames.clear();
-        if out.frames.capacity() < len {
-            out.frames.reserve(len - out.frames.len());
+        if out.frames.capacity() < active_len {
+            out.frames.reserve(active_len - out.frames.len());
         }
         out.slope_terms.clear();
-        #[inline(always)]
-        fn scale_band(b: [f32; 3], g: f32) -> [f32; 3] {
-            if g == 0. {
-                [0.; 3]
-            } else if g == 1. {
-                b
-            } else {
-                let g2 = g * g;
-                [b[0] * g2, b[1] * g2, b[2] * g2]
-            }
-        }
-        let mut prev_melody = [0f32; 2];
-        for (i, ((&gs, data), sl)) in all_g.iter().zip(&self.pass2).zip(&self.slope).enumerate() {
-            let [g0, g1] = gs;
-            let cur_melody = [g0[1], g1[1]];
-            if i > 0 {
-                for d in 0..2 {
-                    let before = prev_melody[d];
-                    let after = cur_melody[d];
-                    if after != before {
-                        let slope = (after - before).abs() / sl.dt;
-                        out.slope_terms.push(16. * sl.weight[d] * slope.powi(2));
+        if len > 1 && active_start < len {
+            let slope_lo = active_start.max(1);
+            let slope_hi = active_end.min(len - 1);
+            let melody_at = |idx: usize| -> [f32; 2] {
+                if idx < active_start {
+                    [1., 0.]
+                } else if idx >= active_end {
+                    [0., 1.]
+                } else {
+                    // SAFETY: Pass 1 initialized every index in `active_start..active_end`.
+                    let [g0, g1] = unsafe { all_g[idx].assume_init() };
+                    [g0[1], g1[1]]
+                }
+            };
+            if slope_lo <= slope_hi {
+                let mut prev_melody = melody_at(slope_lo - 1);
+                for i in slope_lo..=slope_hi {
+                    let cur_melody = melody_at(i);
+                    let sl = &self.slope[i];
+                    for d in 0..2 {
+                        let before = prev_melody[d];
+                        let after = cur_melody[d];
+                        if after != before {
+                            let slope = (after - before).abs() / sl.dt;
+                            out.slope_terms.push(16. * sl.weight[d] * slope.powi(2));
+                        }
                     }
+                    prev_melody = cur_melody;
                 }
             }
-            prev_melody = cur_melody;
+        }
+        for i in active_start..active_end {
+            // SAFETY: Pass 1 initialized every index in `active_start..active_end`.
+            let [g0, g1] = unsafe { all_g[i].assume_init() };
+            let data = &self.pass2[i];
             let bands = &data.bands;
             if data.u < min_start {
                 out.frames.push(SharedFrame {
                     hp_prefix: [0., 1.],
                     g_bass: [1., 0.],
                     progress: 0.,
-                    p0: [bands[0][0], [0.; 3]],
-                    p2: [bands[0][2], [0.; 3]],
-                    p3: [bands[0][3], [0.; 3]],
+                    p0: [bands[0][0], [0.; 4]],
+                    p2: [bands[0][2], [0.; 4]],
+                    p3: [bands[0][3], [0.; 4]],
                 });
             } else if data.u >= max_end {
                 out.frames.push(SharedFrame {
                     hp_prefix: [1., 0.],
                     g_bass: [0., 1.],
                     progress: 1.,
-                    p0: [[0.; 3], bands[1][0]],
-                    p2: [[0.; 3], bands[1][2]],
-                    p3: [[0.; 3], bands[1][3]],
+                    p0: [[0.; 4], bands[1][0]],
+                    p2: [[0.; 4], bands[1][2]],
+                    p3: [[0.; 4], bands[1][3]],
                 });
             } else {
                 out.frames.push(SharedFrame {
@@ -547,16 +711,16 @@ impl Prepared {
                     g_bass: [g0[2], g1[2]],
                     progress: g1[1],
                     p0: [
-                        scale_band(bands[0][0], g0[0]),
-                        scale_band(bands[1][0], g1[0]),
+                        scale_band4(bands[0][0], g0[0]),
+                        scale_band4(bands[1][0], g1[0]),
                     ],
                     p2: [
-                        scale_band(bands[0][2], g0[1]),
-                        scale_band(bands[1][2], g1[1]),
+                        scale_band4(bands[0][2], g0[1]),
+                        scale_band4(bands[1][2], g1[1]),
                     ],
                     p3: [
-                        scale_band(bands[0][3], g0[2]),
-                        scale_band(bands[1][3], g1[2]),
+                        scale_band4(bands[0][3], g0[2]),
+                        scale_band4(bands[1][3], g1[2]),
                     ],
                 });
             }
@@ -595,8 +759,10 @@ impl Prepared {
         } else {
             &mut heap_terms
         };
+        let active_start = shared.active_start;
+        let active_end = shared.active_end;
         // Stage 1: verify every frame clears the -6 dB level gate before calling `log10f`.
-        for (i, (data, sf)) in self.pass2.iter().zip(&shared.frames).enumerate() {
+        for (i, data) in self.pass2.iter().enumerate() {
             if data.u < min_start {
                 if data.level_reject_pure[0] {
                     return Err(data.u);
@@ -614,32 +780,37 @@ impl Prepared {
             let g01_sq = g01 * g01;
             let g11_sq = g11 * g11;
             let bands = &data.bands;
-            let s0 = [
-                ((sf.p0[0][0] + bands[0][1][0] * g01_sq) + sf.p2[0][0]) + sf.p3[0][0],
-                ((sf.p0[0][1] + bands[0][1][1] * g01_sq) + sf.p2[0][1]) + sf.p3[0][1],
-                ((sf.p0[0][2] + bands[0][1][2] * g01_sq) + sf.p2[0][2]) + sf.p3[0][2],
-            ];
-            let s1 = [
-                ((sf.p0[1][0] + bands[1][1][0] * g11_sq) + sf.p2[1][0]) + sf.p3[1][0],
-                ((sf.p0[1][1] + bands[1][1][1] * g11_sq) + sf.p2[1][1]) + sf.p3[1][1],
-                ((sf.p0[1][2] + bands[1][1][2] * g11_sq) + sf.p2[1][2]) + sf.p3[1][2],
-            ];
-            let progress = sf.progress;
-            let target = (data.full[0] * (1. - progress) + data.full[1] * progress).max(1e-12);
-            let exp0 = (sf.hp_prefix[0] * g01) * sf.g_bass[1];
-            let exp1 = (sf.hp_prefix[1] * g11) * sf.g_bass[0];
+            let (s0, s1, target, exp0, exp1) = if i < active_start {
+                (
+                    combine_shared_deck(bands[0][0], bands[0][1], g01_sq, bands[0][2], bands[0][3]),
+                    scale_band4_sq(bands[1][1], g11_sq),
+                    data.full[0].max(1e-12),
+                    0.,
+                    g11,
+                )
+            } else if i >= active_end {
+                (
+                    scale_band4_sq(bands[0][1], g01_sq),
+                    combine_shared_deck(bands[1][0], bands[1][1], g11_sq, bands[1][2], bands[1][3]),
+                    data.full[1].max(1e-12),
+                    g01,
+                    0.,
+                )
+            } else {
+                let sf = &shared.frames[i - active_start];
+                let progress = sf.progress;
+                (
+                    combine_shared_deck(sf.p0[0], bands[0][1], g01_sq, sf.p2[0], sf.p3[0]),
+                    combine_shared_deck(sf.p0[1], bands[1][1], g11_sq, sf.p2[1], sf.p3[1]),
+                    (data.full[0] * (1. - progress) + data.full[1] * progress).max(1e-12),
+                    (sf.hp_prefix[0] * g01) * sf.g_bass[1],
+                    (sf.hp_prefix[1] * g11) * sf.g_bass[0],
+                )
+            };
             if ((exp0 > 0. && exp0 != 1.) || (exp1 > 0. && exp1 != 1.)) && exp0 >= 0. && exp1 >= 0.
             {
-                let p0_hi = [
-                    s0[0] / super::HP20_DENOM[0],
-                    s0[1] / super::HP20_DENOM[1],
-                    s0[2] / super::HP20_DENOM[2],
-                ];
-                let p1_hi = [
-                    s1[0] / super::HP20_DENOM[0],
-                    s1[1] / super::HP20_DENOM[1],
-                    s1[2] / super::HP20_DENOM[2],
-                ];
+                let p0_hi = div4(s0, HP20_DENOM4);
+                let p1_hi = div4(s1, HP20_DENOM4);
                 let heard_hi = (((((p0_hi[0] + p0_hi[1]) + p0_hi[2]) + p1_hi[0]) + p1_hi[1])
                     + p1_hi[2])
                     .max(1e-12);
@@ -647,24 +818,8 @@ impl Prepared {
                     return Err(data.u);
                 }
             }
-            let hp0 = if exp0 == 0. {
-                20.
-            } else if exp0 == 1. {
-                250.
-            } else {
-                20. * 12.5f32.powf(exp0)
-            };
-            let hp1 = if exp1 == 0. {
-                20.
-            } else if exp1 == 1. {
-                250.
-            } else {
-                20. * 12.5f32.powf(exp1)
-            };
-            let d0 = hp_denom(hp0);
-            let d1 = hp_denom(hp1);
-            let p0 = [s0[0] / d0[0], s0[1] / d0[1], s0[2] / d0[2]];
-            let p1 = [s1[0] / d1[0], s1[1] / d1[1], s1[2] / d1[2]];
+            let p0 = div4(s0, hp_denom_for_exp(exp0));
+            let p1 = div4(s1, hp_denom_for_exp(exp1));
             let heard = (((((p0[0] + p0[1]) + p0[2]) + p1[0]) + p1[1]) + p1[2]).max(1e-12);
             let ratio = heard / target;
             if ratio_rejected(ratio) {
@@ -773,13 +928,11 @@ impl Prepared {
                     absent = 0.;
                 }
                 previous = u;
-                if u >= min_start {
+                if !(u < min_start) {
                     all_gains[i].write([
                         [1., eval_fade_exact(shape[0][1], u, true), 1., 1.],
                         [0., eval_fade_exact(shape[1][1], u, false), 0., 0.],
                     ]);
-                } else {
-                    all_gains[i].write([[1.; 4], [0.; 4]]);
                 }
                 continue;
             }
@@ -799,13 +952,11 @@ impl Prepared {
                     absent = 0.;
                 }
                 previous = u;
-                if u < max_end {
+                if !(u >= max_end) {
                     all_gains[i].write([
                         [0., eval_fade_exact(shape[0][1], u, true), 0., 0.],
                         [1., eval_fade_exact(shape[1][1], u, false), 1., 1.],
                     ]);
-                } else {
-                    all_gains[i].write([[0.; 4], [1.; 4]]);
                 }
                 continue;
             }
@@ -824,7 +975,7 @@ impl Prepared {
             if tonality != Tonality::Compatible {
                 let sounding = |d: usize, s: usize| data.sounding[d][s];
                 if sounding(0, 0) && sounding(1, 0) && g[0][0] * g[1][0] > 0.0001 {
-                    return Err(Rejection::Tonal { first: u, last: u });
+                    return Err(Rejection::Voice(u));
                 }
                 let tonal = |d: usize| {
                     let mut m = 0f32;
@@ -853,7 +1004,7 @@ impl Prepared {
                 }
             }
             if data.voice_both && g[0][0] * g[1][0] > 0.01 {
-                return Err(Rejection::Tonal { first: u, last: u });
+                return Err(Rejection::Voice(u));
             }
             let progress = g[1][2];
             let bed = data.melody[0] * (g[0][2] * g[0][2]) + data.melody[1] * (g[1][2] * g[1][2]);
@@ -880,9 +1031,6 @@ impl Prepared {
             previous = u;
             all_gains[i].write(g);
         }
-        // SAFETY: Pass 1 wrote every element `0..len` before reaching Pass 2.
-        let all_gains: &[[[f32; 4]; 2]] =
-            unsafe { std::slice::from_raw_parts(all_gains.as_ptr().cast(), len) };
         // Pass 2a: check level gate across all frames before calling `log10f`.
         let mut stack_terms = [std::mem::MaybeUninit::<[f32; 3]>::uninit(); 130];
         let mut heap_terms = if len > stack_terms.len() {
@@ -908,7 +1056,9 @@ impl Prepared {
                 }
                 continue;
             }
-            let g = all_gains[i];
+            // SAFETY: Pass 1 initialized `all_gains[i]` for every frame where
+            // `!(u < min_start) && !(u >= max_end)`.
+            let g = unsafe { all_gains[i].assume_init() };
             let progress = g[1][2];
             let target = (data.full[0] * (1. - progress) + data.full[1] * progress).max(1e-12);
             let Some((p, ratio)) =
@@ -938,16 +1088,33 @@ impl Prepared {
             cost += m1;
             cost += m2;
         }
-        for i in 1..len {
-            let data = &self.slope[i];
-            let dt = data.dt;
-            for d in 0..2 {
-                let before = all_gains[i - 1][d][2];
-                let after = all_gains[i][d][2];
-                if after != before {
-                    let slope = (after - before).abs() / dt;
-                    cost += 16. * data.weight[d] * slope.powi(2);
+        if len > 1 {
+            let melody_at = |idx: usize| -> [f32; 2] {
+                let u = self.pass2[idx].u;
+                if u < min_start {
+                    [1., 0.]
+                } else if u >= max_end {
+                    [0., 1.]
+                } else {
+                    // SAFETY: Pass 1 initialized `all_gains[idx]` for active frames.
+                    let g = unsafe { all_gains[idx].assume_init() };
+                    [g[0][2], g[1][2]]
                 }
+            };
+            let mut prev_mel = melody_at(0);
+            for i in 1..len {
+                let cur_mel = melody_at(i);
+                let data = &self.slope[i];
+                let dt = data.dt;
+                for d in 0..2 {
+                    let before = prev_mel[d];
+                    let after = cur_mel[d];
+                    if after != before {
+                        let slope = (after - before).abs() / dt;
+                        cost += 16. * data.weight[d] * slope.powi(2);
+                    }
+                }
+                prev_mel = cur_mel;
             }
         }
         Ok(cost / len as f32)

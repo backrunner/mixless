@@ -82,8 +82,14 @@ pub fn key_candidates(chroma: &[f32; 12]) -> Vec<KeyCandidate> {
 use std::sync::OnceLock;
 
 struct KeyTemplates {
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     centered: [[f32; 12]; 24],
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     bb: [f32; 24],
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    centered_t: [[[f32; 4]; 12]; 6],
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    bb4: [[f32; 4]; 6],
 }
 
 fn key_templates() -> &'static KeyTemplates {
@@ -111,6 +117,22 @@ fn key_templates() -> &'static KeyTemplates {
                 idx += 1;
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            let mut centered_t = [[[0f32; 4]; 12]; 6];
+            let mut bb4 = [[0f32; 4]; 6];
+            for g in 0..6 {
+                for lane in 0..4 {
+                    let t_idx = g * 4 + lane;
+                    bb4[g][lane] = bb[t_idx];
+                    for i in 0..12 {
+                        centered_t[g][i][lane] = centered[t_idx][i];
+                    }
+                }
+            }
+            KeyTemplates { centered_t, bb4 }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         KeyTemplates { centered, bb }
     })
 }
@@ -134,6 +156,35 @@ fn raw_correlations(chroma: &[f32; 12]) -> Option<[(f32, usize, usize); 24]> {
     }
     let templates = key_templates();
     let mut scores = [(0f32, 0usize, 0usize); 24];
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled on aarch64; each lane computes exact left-to-right
+        // `vmulq_f32` + `vaddq_f32` (no FMA), `vsqrtq_f32`, `vmaxnmq_f32`, `vdivq_f32`.
+        unsafe {
+            let v_aa = vdupq_n_f32(aa);
+            let v_eps = vdupq_n_f32(1e-8);
+            let mut out4 = [0f32; 4];
+            for g in 0..6 {
+                let t_group = &templates.centered_t[g];
+                let mut dot = vdupq_n_f32(0.);
+                for i in 0..12 {
+                    let vc = vdupq_n_f32(centered[i]);
+                    let vt = vld1q_f32(t_group[i].as_ptr());
+                    dot = vaddq_f32(dot, vmulq_f32(vc, vt));
+                }
+                let bb = vld1q_f32(templates.bb4[g].as_ptr());
+                let denom = vmaxnmq_f32(vsqrtq_f32(vmulq_f32(v_aa, bb)), v_eps);
+                let sc = vdivq_f32(dot, denom);
+                vst1q_f32(out4.as_mut_ptr(), sc);
+                for lane in 0..4 {
+                    let idx = g * 4 + lane;
+                    scores[idx] = (out4[lane], idx / 12, idx % 12);
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for idx in 0..24 {
         let tmpl = &templates.centered[idx];
         let mut dot = 0f32;

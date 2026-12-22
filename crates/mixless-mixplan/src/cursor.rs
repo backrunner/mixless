@@ -64,7 +64,7 @@ impl<'a> PolylineCursor<'a> {
             return 0.0;
         }
         let (first, value) = self.nodes[0];
-        if len == 1 || bar <= first {
+        if len == 1 || bar <= first || (len == 2 && value.to_bits() == self.nodes[1].1.to_bits()) {
             return value;
         }
         let next = self.locate(bar);

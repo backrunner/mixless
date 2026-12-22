@@ -172,6 +172,21 @@ pub(super) fn for_each_shape(
             false
         }
     });
+    // Exact duplicate `(start, end)` entries from phrase + note windows emit
+    // bit-identical shape groups that `seen` later discards. Keep first-seen order.
+    let mut out_write = 0usize;
+    for i in 0..outgoing.len() {
+        let f = outgoing[i];
+        let bits = (f.0.to_bits(), f.1.to_bits());
+        if !outgoing[..out_write]
+            .iter()
+            .any(|g| (g.0.to_bits(), g.1.to_bits()) == bits)
+        {
+            outgoing[out_write] = f;
+            out_write += 1;
+        }
+    }
+    outgoing.truncate(out_write);
     if outgoing.is_empty() {
         return;
     }
@@ -203,9 +218,12 @@ pub(super) fn for_each_shape(
     let mut incoming: Vec<(f32, f32)> = Vec::with_capacity(16);
     let mut starts: Vec<f32> = Vec::with_capacity(4);
     let mut cached_out_end: Option<u32> = None;
+    let mut cached_gate: Option<u32> = None;
+    let mut cached_in_voice: Option<(usize, u32)> = None;
     let mut out_voice_buf = [Fade { start: 0., end: 0. }; 4];
     let mut out_voice_len = 0usize;
     let mut in_voice_buf = [Fade { start: 0., end: 0. }; 4];
+    let mut in_len = 0usize;
     for (start, end) in outgoing {
         let end_bits = end.to_bits();
         if cached_out_end != Some(end_bits) {
@@ -218,44 +236,61 @@ pub(super) fn for_each_shape(
             } else {
                 end.max(voice_out.end)
             };
-            let in_w = windows.windows(false, (gate - 1., gate + 1.));
-            let in_n = windows.note_windows(false, (gate - 1., gate + 1.));
-            incoming.clear();
-            incoming.extend(
-                in_w.iter()
-                    .chain(in_n.iter())
-                    .copied()
-                    .filter(|f| {
-                        f.0 >= p.incoming_start_bar - 0.001
-                            && f.1 <= n + 0.01
-                            && (harmonic || f.0 >= gate - 1.5)
-                    })
-                    .take(8),
-            );
-            // A foreground opening can precede the nearest exchange rest.
-            // Preserve distinct entrances that finish before B's first peak,
-            // instead of considering only fades centred on A's melodic gate.
-            if !arrival_windows.is_empty() {
-                starts.clear();
-                for &f in &arrival_windows {
-                    if (!harmonic && f.0 < gate - 1.5)
-                        || incoming
-                            .iter()
-                            .any(|old| (old.0 - f.0).abs() < 0.001 && (old.1 - f.1).abs() < 0.001)
-                    {
-                        continue;
-                    }
-                    if !starts.iter().any(|s| (*s - f.0).abs() < 0.001) {
-                        if starts.len() == 4 {
+            let gate_bits = gate.to_bits();
+            if cached_gate != Some(gate_bits) {
+                let in_w = windows.windows(false, (gate - 1., gate + 1.));
+                let in_n = windows.note_windows(false, (gate - 1., gate + 1.));
+                incoming.clear();
+                incoming.extend(
+                    in_w.iter()
+                        .chain(in_n.iter())
+                        .copied()
+                        .filter(|f| {
+                            f.0 >= p.incoming_start_bar - 0.001
+                                && f.1 <= n + 0.01
+                                && (harmonic || f.0 >= gate - 1.5)
+                        })
+                        .take(8),
+                );
+                // A foreground opening can precede the nearest exchange rest.
+                // Preserve distinct entrances that finish before B's first peak,
+                // instead of considering only fades centred on A's melodic gate.
+                if !arrival_windows.is_empty() {
+                    starts.clear();
+                    for &f in &arrival_windows {
+                        if (!harmonic && f.0 < gate - 1.5)
+                            || incoming.iter().any(|old| {
+                                (old.0 - f.0).abs() < 0.001 && (old.1 - f.1).abs() < 0.001
+                            })
+                        {
                             continue;
                         }
-                        starts.push(f.0);
+                        if !starts.iter().any(|s| (*s - f.0).abs() < 0.001) {
+                            if starts.len() == 4 {
+                                continue;
+                            }
+                            starts.push(f.0);
+                        }
+                        incoming.push(f);
                     }
-                    incoming.push(f);
                 }
-            }
-            if !harmonic && arrival >= gate && arrival_safe {
-                incoming.push((arrival, arrival));
+                if !harmonic && arrival >= gate && arrival_safe {
+                    incoming.push((arrival, arrival));
+                }
+                let mut in_write = 0usize;
+                for i in 0..incoming.len() {
+                    let f = incoming[i];
+                    let bits = (f.0.to_bits(), f.1.to_bits());
+                    if !incoming[..in_write]
+                        .iter()
+                        .any(|g| (g.0.to_bits(), g.1.to_bits()) == bits)
+                    {
+                        incoming[in_write] = f;
+                        in_write += 1;
+                    }
+                }
+                incoming.truncate(in_write);
+                cached_gate = Some(gate_bits);
             }
             if incoming.is_empty() {
                 continue;
@@ -270,18 +305,31 @@ pub(super) fn for_each_shape(
             if prev_first != Some(first) {
                 incoming_groups.rebuild(eligible);
                 prev_first = Some(first);
+                cached_in_voice = None;
             }
             let landed_voice = (arrival >= voice_gate && arrival_safe).then_some(Fade {
                 start: arrival,
                 end: arrival,
             });
             for &(input_start, input_end) in &incoming {
-                let in_len = incoming_groups.select_into(eligible, input_end, &mut in_voice_buf);
+                let in_voice_key = (first, input_end.to_bits());
+                if cached_in_voice != Some(in_voice_key) {
+                    in_len = incoming_groups.select_into(eligible, input_end, &mut in_voice_buf);
+                    cached_in_voice = Some(in_voice_key);
+                }
                 let mut voice_iter_buf = [Fade { start: 0., end: 0. }; 5];
                 voice_iter_buf[..in_len].copy_from_slice(&in_voice_buf[..in_len]);
                 let total_in = if let Some(landed) = landed_voice {
-                    voice_iter_buf[in_len] = landed;
-                    in_len + 1
+                    let landed_bits = (landed.start.to_bits(), landed.end.to_bits());
+                    if voice_iter_buf[..in_len]
+                        .iter()
+                        .any(|v| (v.start.to_bits(), v.end.to_bits()) == landed_bits)
+                    {
+                        in_len
+                    } else {
+                        voice_iter_buf[in_len] = landed;
+                        in_len + 1
+                    }
                 } else {
                     in_len
                 };

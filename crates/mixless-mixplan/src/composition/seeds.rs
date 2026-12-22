@@ -120,7 +120,11 @@ pub(super) fn generate<'a>(
                windows: &mut crate::melody::Search<'_>,
                mut serial: Option<&mut search::SerialCache>| {
         let mut candidates = Vec::new();
-        let mut seen = search::FxHashSet::default();
+        let mut seen = if index == 4 {
+            search::FxHashSet::with_capacity_and_hasher(256, Default::default())
+        } else {
+            search::FxHashSet::default()
+        };
         let mut failures = search::Failures::default();
         let mut shared_buf = cost::PreparedShared::default();
         if index == 4 {
@@ -139,20 +143,6 @@ pub(super) fn generate<'a>(
                 );
             });
         } else {
-            let mut consider = |failures: &mut search::Failures,
-                                serial: &mut Option<&mut search::SerialCache>,
-                                shape: Shape| {
-                if failures.rejects(&shape) {
-                    return;
-                }
-                let key = search::key(&shape);
-                if !seen.insert(key) {
-                    return;
-                }
-                if let Some(c) = candidate(shape, failures, serial.as_deref_mut()) {
-                    candidates.push(c);
-                }
-            };
             // Short windows can clamp multiple seeds onto exactly the
             // same anchor. Keep the first occurrence in search order.
             let anchors =
@@ -211,6 +201,8 @@ pub(super) fn generate<'a>(
             if templates.is_empty() {
                 return candidates;
             }
+            let mut drum_anchors = [0f32; 5];
+            let mut d_count = 0usize;
             let mut previous = None;
             for drums in [
                 handoff - 4.,
@@ -224,16 +216,35 @@ pub(super) fn generate<'a>(
                     continue;
                 }
                 previous = Some(drums);
-
-                for (seed, shapes) in &templates {
-                    // Only drum-independent rejections can eliminate all
-                    // widths before descent. A level failure can be repaired.
-                    if shapes
-                        .iter()
-                        .all(|shape| failures.shared.contains(&search::shape_shared_key(shape)))
-                    {
-                        continue;
-                    }
+                drum_anchors[d_count] = drums;
+                d_count += 1;
+            }
+            let shared_rejected = |serial: &Option<&mut search::SerialCache>,
+                                   failures: &search::Failures,
+                                   k: &search::SharedKey| {
+                match serial.as_deref() {
+                    Some(local) => local.rejected.contains(k),
+                    None => failures.shared.contains(k),
+                }
+            };
+            let mut seed_shared_buf = cost::PreparedShared::default();
+            let mut scored: Vec<(u8, u32, u32, Shape, f32)> = Vec::new();
+            for (t_idx, (seed, shapes)) in templates.iter().enumerate() {
+                // Only drum-independent rejections can eliminate all
+                // widths before descent. A level failure can be repaired.
+                if shapes.iter().all(|shape| {
+                    shared_rejected(&serial, &failures, &search::shape_shared_key(shape))
+                }) {
+                    continue;
+                }
+                let seed_shared = search::shape_shared_key(seed);
+                let mut seed_state = search::SharedState::Unprepared;
+                let solve_drums = |drums: f32,
+                                   serial: &mut Option<&mut search::SerialCache>,
+                                   failures: &mut search::Failures,
+                                   seed_shared_buf: &mut cost::PreparedShared,
+                                   seed_state: &mut search::SharedState|
+                 -> [Fade; 2] {
                     let mut shape = *seed;
                     for deck in &mut shape {
                         deck[1] = Fade {
@@ -244,10 +255,11 @@ pub(super) fn generate<'a>(
                     // Coordinate descent, with independent widths on the two decks.
                     // Voice fades stay inside measured silent breaths and bass stays
                     // complementary, so neither can be stretched into an unsafe line.
-                    let shared = search::shape_shared_key(&shape);
-                    if !failures.shared.contains(&shared) {
+                    if *seed_state != search::SharedState::Rejected
+                        && !shared_rejected(serial, failures, &seed_shared)
+                    {
                         for deck in 0..2 {
-                            if deck == 1 && failures.shared.contains(&shared) {
+                            if *seed_state == search::SharedState::Rejected {
                                 break;
                             }
                             let mut selected = shape;
@@ -257,19 +269,14 @@ pub(super) fn generate<'a>(
                                 variant[deck][1].end = (variant[deck][1].start + width).min(n);
                                 trials[i + 1] = variant;
                             }
-                            let scores = match serial.as_deref_mut() {
-                                Some(local) => costs.batch_drums_serial(
-                                    &trials,
-                                    local,
-                                    &mut failures.shared,
-                                    &mut shared_buf,
-                                ),
-                                None => costs.batch_drums(
-                                    &trials,
-                                    &mut failures.shared,
-                                    &mut shared_buf,
-                                ),
-                            };
+                            let scores = costs.batch_drums_with_prepared(
+                                &trials,
+                                seed_shared,
+                                serial.as_deref_mut(),
+                                &mut failures.shared,
+                                seed_shared_buf,
+                                seed_state,
+                            );
                             if scores.iter().any(Option::is_some) {
                                 scored_drum.store(true, Ordering::Relaxed);
                             }
@@ -283,11 +290,124 @@ pub(super) fn generate<'a>(
                             shape = selected;
                         }
                     }
+                    [shape[0][1], shape[1][1]]
+                };
 
-                    for mut template in shapes.iter().copied() {
-                        template[0][1] = shape[0][1];
-                        template[1][1] = shape[1][1];
-                        consider(&mut failures, &mut serial, template);
+                let mut chosen_drums = [[Fade { start: 0., end: 0. }; 2]; 5];
+                chosen_drums[0] = solve_drums(
+                    drum_anchors[0],
+                    &mut serial,
+                    &mut failures,
+                    &mut seed_shared_buf,
+                    &mut seed_state,
+                );
+                let mut solved_rest = d_count <= 1;
+
+                for (s_idx, &template) in shapes.iter().enumerate() {
+                    let shared = search::shape_shared_key(&template);
+                    if shared_rejected(&serial, &failures, &shared)
+                        || failures.rejects_shared(&template)
+                    {
+                        continue;
+                    }
+                    let mut already_prepared = false;
+                    if !solved_rest {
+                        if shared == seed_shared {
+                            if seed_state == search::SharedState::Rejected {
+                                continue;
+                            }
+                            for d in 1..d_count {
+                                chosen_drums[d] = solve_drums(
+                                    drum_anchors[d],
+                                    &mut serial,
+                                    &mut failures,
+                                    &mut seed_shared_buf,
+                                    &mut seed_state,
+                                );
+                            }
+                            solved_rest = true;
+                        } else {
+                            let mut first_variant = template;
+                            first_variant[0][1] = chosen_drums[0][0];
+                            first_variant[1][1] = chosen_drums[0][1];
+                            if costs.is_cached(&first_variant, shared, serial.as_deref()) {
+                                for d in 1..d_count {
+                                    chosen_drums[d] = solve_drums(
+                                        drum_anchors[d],
+                                        &mut serial,
+                                        &mut failures,
+                                        &mut seed_shared_buf,
+                                        &mut seed_state,
+                                    );
+                                }
+                                solved_rest = true;
+                            } else if costs.prepare_template_shared(
+                                &first_variant,
+                                shared,
+                                &mut failures,
+                                serial.as_deref_mut(),
+                                &mut shared_buf,
+                            ) {
+                                already_prepared = true;
+                                for d in 1..d_count {
+                                    chosen_drums[d] = solve_drums(
+                                        drum_anchors[d],
+                                        &mut serial,
+                                        &mut failures,
+                                        &mut seed_shared_buf,
+                                        &mut seed_state,
+                                    );
+                                }
+                                solved_rest = true;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                    let scores = costs.score_template_drums(
+                        template,
+                        shared,
+                        &chosen_drums[..d_count],
+                        already_prepared,
+                        &mut failures,
+                        serial.as_deref_mut(),
+                        &mut shared_buf,
+                    );
+                    for (d_idx, score) in scores[..d_count].iter().enumerate() {
+                        if let Some(score) = *score {
+                            let mut variant = template;
+                            variant[0][1] = chosen_drums[d_idx][0];
+                            variant[1][1] = chosen_drums[d_idx][1];
+                            scored.push((d_idx as u8, t_idx as u32, s_idx as u32, variant, score));
+                        }
+                    }
+                }
+
+                // Preserve exact `scored_drum` semantics if a template was only
+                // skipped via a local `failures.rejects_shared` conflict rather
+                // than the shared-rejection cache.
+                if !solved_rest
+                    && !scored_drum.load(Ordering::Relaxed)
+                    && !shapes.iter().all(|shape| {
+                        shared_rejected(&serial, &failures, &search::shape_shared_key(shape))
+                    })
+                {
+                    for d in 1..d_count {
+                        chosen_drums[d] = solve_drums(
+                            drum_anchors[d],
+                            &mut serial,
+                            &mut failures,
+                            &mut seed_shared_buf,
+                            &mut seed_state,
+                        );
+                    }
+                }
+            }
+            scored.sort_unstable_by_key(|x| (x.0, x.1, x.2));
+            for (_, _, _, shape, score) in scored {
+                if seen.insert(search::key(&shape)) {
+                    if let Some(c) = candidate_with_score(shape, Some(score)) {
+                        candidates.push(c);
                     }
                 }
             }
@@ -306,7 +426,10 @@ pub(super) fn generate<'a>(
             evidence.run(|| job(i, &mut crate::melody::Search::new(ctx, p, n), None))
         })
     };
-    let mut seen = search::FxHashSet::default();
+    let mut seen = search::FxHashSet::with_capacity_and_hasher(
+        groups.iter().map(Vec::len).sum(),
+        Default::default(),
+    );
     let mut result: Vec<_> = groups
         .into_iter()
         .flatten()

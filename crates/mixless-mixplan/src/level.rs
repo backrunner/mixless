@@ -210,6 +210,114 @@ pub(crate) fn at(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -
     10. * total.max(1e-12).log10()
 }
 
+pub(crate) struct ForegroundSession<'a>(routed::Session<'a>);
+
+impl ForegroundSession<'_> {
+    #[inline]
+    pub(crate) fn foreground_at_slot(
+        &mut self,
+        plan: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+    ) -> Option<([f32; 2], [f32; 2])> {
+        a.stems.as_ref()?;
+        b.stems.as_ref()?;
+        Some(self.0.eval_foreground_slot(
+            plan,
+            slot,
+            u,
+            |hints, pre_sources| compute_controls(plan, a, b, u, hints, pre_sources),
+            |controls, pre_raw, powers| {
+                let mask = [1., 0., 1., 0.];
+                let raw = pre_raw.unwrap_or_else(|| {
+                    let tracks = [a, b];
+                    std::array::from_fn(|d| {
+                        let p = controls[d]
+                            .and_then(|c| {
+                                if c.nearby_count == 0 {
+                                    None
+                                } else if let Some(tp) = powers.and_then(|ps| ps[d].as_ref()) {
+                                    Some(tp.bands_from_indices_raw(
+                                        &c.nearby_idx,
+                                        c.nearby_count,
+                                        mask,
+                                    ))
+                                } else {
+                                    evidence::bands_from_indices(
+                                        tracks[d],
+                                        &c.nearby_idx,
+                                        c.nearby_count,
+                                        Some(mask),
+                                    )
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                let src = if d == 0 {
+                                    plan.outgoing_source.sample(u)
+                                } else {
+                                    plan.incoming_source.sample(u)
+                                };
+                                bands(tracks[d], src, Some(mask))
+                            });
+                        p[0] + p[1] + p[2]
+                    })
+                });
+                let heard = apply_controls_with_powers(controls, a, b, mask, powers);
+                (raw, heard)
+            },
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn peak_at_slot(
+        &mut self,
+        plan: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+        sec_a: f32,
+    ) -> (f32, f32) {
+        let reference = self
+            .0
+            .unmixed_a_at_slot(slot)
+            .unwrap_or_else(|| 10f32.powf(unmixed(a, sec_a) / 10.));
+        let heard = self
+            .0
+            .eval_full_slot(
+                plan,
+                slot,
+                u,
+                |hints, pre_sources| compute_controls(plan, a, b, u, hints, pre_sources),
+                |controls, powers| apply_controls_with_powers(controls, a, b, [1.; 4], powers),
+            )
+            .iter()
+            .sum::<f32>()
+            .max(1e-12);
+        (reference, heard)
+    }
+}
+
+pub(crate) fn with_foreground_session<T>(
+    plan: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    f: impl FnOnce(Option<&mut ForegroundSession<'_>>) -> T,
+) -> T {
+    if plan.six_stem_mix.is_some() {
+        return f(None);
+    }
+    routed::with_session(plan, a, b, |session| match session {
+        Some(s) => {
+            let mut fg = ForegroundSession(s);
+            f(Some(&mut fg))
+        }
+        None => f(None),
+    })
+}
+
 /// Separate routed powers so musical comparisons can remove each recording's
 /// mastering gain without changing any playback controls.
 pub(crate) fn deck_power(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -> [f32; 2] {
@@ -375,14 +483,19 @@ fn deck_controls(
     lp: f32,
     hp: f32,
 ) -> routed::Deck {
-    let eq0 = lin(db0);
-    let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
-    let eq2 = if db2 == db1 {
-        eq1
-    } else if db2 == db0 {
-        eq0
+    let [eq0, eq1, eq2] = if db0 == 0. && db1 == 0. && db2 == 0. {
+        [1., 1., 1.]
     } else {
-        lin(db2)
+        let eq0 = lin(db0);
+        let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+        let eq2 = if db2 == db1 {
+            eq1
+        } else if db2 == db0 {
+            eq0
+        } else {
+            lin(db2)
+        };
+        [eq0, eq1, eq2]
     };
     let ft = filter_gain_table();
     let [fg0, fg1, fg2] = if lp == 20000. {
@@ -440,34 +553,70 @@ fn projected_controls(
     src: [routed::SourceDeck; 2],
 ) -> routed::Controls {
     let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
-    std::array::from_fn(|d| {
-        let (power, db) = if d == 0 {
-            if p.outgoing_source.nodes.is_empty() {
-                return None;
-            }
-            (1. - x, row.gain_a)
+    let ft = filter_gain_table();
+    let build = |d: usize, power: f32, db: f32| -> routed::Deck {
+        let g = power.sqrt() * lin(db);
+        let [db0, db1, db2] = row.eq[d];
+        let [eq0, eq1, eq2] = if db0 == 0. && db1 == 0. && db2 == 0. {
+            [1., 1., 1.]
         } else {
-            if p.incoming_source.nodes.is_empty() || u + 0.0001 < p.incoming_start_bar {
-                return None;
-            }
-            (x, row.route.gain_db)
-        };
-        if power <= 0. {
-            return None;
-        }
-        Some(deck_controls(
-            src[d],
-            row.route.stems[d].map(|v| v.clamp(0., 1.)),
-            power.sqrt() * lin(db),
-            row.eq[d],
-            20000.,
-            if is_interior {
-                row.cutoff(d)
+            let eq0 = lin(db0);
+            let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+            let eq2 = if db2 == db1 {
+                eq1
+            } else if db2 == db0 {
+                eq0
             } else {
-                row.hp[d]
-            },
-        ))
-    })
+                lin(db2)
+            };
+            [eq0, eq1, eq2]
+        };
+        let hz = row.hp[d];
+        let [fg0, fg1, fg2] = if hz == 20. {
+            if is_interior {
+                ft.fg_20k_exp20
+            } else {
+                NEUTRAL_FILTER_GAIN
+            }
+        } else if hz == 250. && is_interior {
+            ft.fg_20k_exp250
+        } else {
+            let hp = if is_interior {
+                hz.max(1.).ln().exp()
+            } else {
+                hz
+            };
+            [
+                filter_gain_band(20000., hp, 0),
+                filter_gain_band(20000., hp, 1),
+                filter_gain_band(20000., hp, 2),
+            ]
+        };
+        let (source, nearby_idx, nearby_count) = src[d];
+        routed::Deck {
+            source,
+            selected: row.route.stems[d].map(|v| v.clamp(0., 1.)),
+            multiplier: [
+                (g * eq0 * fg0).powi(2),
+                (g * eq1 * fg1).powi(2),
+                (g * eq2 * fg2).powi(2),
+            ],
+            nearby_idx,
+            nearby_count,
+        }
+    };
+    let d0 = if !p.outgoing_source.nodes.is_empty() && (1. - x) > 0. {
+        Some(build(0, 1. - x, row.gain_a))
+    } else {
+        None
+    };
+    let d1 = if !p.incoming_source.nodes.is_empty() && u + 0.0001 >= p.incoming_start_bar && x > 0.
+    {
+        Some(build(1, x, row.route.gain_db))
+    } else {
+        None
+    };
+    [d0, d1]
 }
 
 #[inline]

@@ -126,9 +126,10 @@ fn full(f: &Frame, deck: usize) -> f32 {
 
 struct PreparedFrame {
     sec: f32,
-    // Transposed `[deck][band][stem]` for contiguous 4-lane access.
-    bands_t: [[[f32; 4]; 3]; 2],
-    rhythmic_power: [[f32; 4]; 2],
+    // `[deck][stem] = [band0, band1, band2, rhythmic_power]` so a single
+    // 4-lane NEON reduction computes all 3 bands and rhythmic power together.
+    stem_power: [[[f32; 4]; 4]; 2],
+    pure_deck_sum: [[f32; 4]; 2],
     target: f32,
     onset_min: [f32; 3],
     voice_clash: bool,
@@ -156,6 +157,7 @@ struct ScoreCache {
     valid: bool,
     g: Vec<[[f32; 4]; 2]>,
     g2: Vec<[[f32; 4]; 2]>,
+    deck_sum: Vec<[[f32; 4]; 2]>,
     frame_loss: Vec<f32>,
     prefix_loss: Vec<f32>,
     suffix_lb: Vec<f32>,
@@ -167,6 +169,7 @@ impl ScoreCache {
             valid: false,
             g: vec![[[0.; 4]; 2]; len],
             g2: vec![[[0.; 4]; 2]; len],
+            deck_sum: vec![[[0.; 4]; 2]; len],
             frame_loss: vec![0.; len],
             prefix_loss: vec![0.; len + 1],
             suffix_lb: vec![0.; len + 1],
@@ -209,27 +212,23 @@ impl PreparedCost {
             prev_sec = f.sec;
             let x = ease(f.sec / duration);
             let target = (full(f, 0) * (1. - x) + full(f, 1) * x).max(1e-12);
-            let bands_t: [[[f32; 4]; 3]; 2] = std::array::from_fn(|d| {
-                std::array::from_fn(|band| std::array::from_fn(|s| f.bands[d][s][band]))
-            });
-            let rhythmic_power: [[f32; 4]; 2] = std::array::from_fn(|d| {
+            let stem_power: [[[f32; 4]; 4]; 2] = std::array::from_fn(|d| {
                 std::array::from_fn(|s| {
-                    if s == 1 || f.onset[d][s.min(2)] >= 0.4 {
+                    let rp = if s == 1 || f.onset[d][s.min(2)] >= 0.4 {
                         f.bands[d][s].iter().sum::<f32>()
                     } else {
                         0.
-                    }
+                    };
+                    [f.bands[d][s][0], f.bands[d][s][1], f.bands[d][s][2], rp]
                 })
             });
+            let pure_deck_sum: [[f32; 4]; 2] =
+                std::array::from_fn(|d| Self::deck_power(&stem_power[d], &[1.; 4]));
             // Compute exact deck-0-only and deck-1-only frame losses matching
             // the original band_power -> flatten -> sum accumulation order.
             let pure_loss = |deck: usize| -> f32 {
-                let mut power = 0f32;
-                for band in 0..3 {
-                    let b = &bands_t[deck][band];
-                    let bp = (((0f32 + b[0]) + b[1]) + b[2]) + b[3];
-                    power += bp;
-                }
+                let d = &pure_deck_sum[deck];
+                let power = ((0f32 + d[0]) + d[1]) + d[2];
                 let delta = 10. * (power.max(1e-12) / target).log10();
                 delta.min(0.).powi(2) + 0.25 * delta.max(0.).powi(2)
             };
@@ -244,8 +243,8 @@ impl PreparedCost {
             }
             prepared.push(PreparedFrame {
                 sec: f.sec,
-                bands_t,
-                rhythmic_power,
+                stem_power,
+                pure_deck_sum,
                 target,
                 onset_min: std::array::from_fn(|s| f.onset[0][s].min(f.onset[1][s])),
                 voice_clash,
@@ -271,12 +270,39 @@ impl PreparedCost {
     }
 
     #[inline(always)]
-    fn frame_gate_and_power(
+    fn deck_power(sp: &[[f32; 4]; 4], gd: &[f32; 4]) -> [f32; 4] {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON is enabled on aarch64; exact left-to-right `vmulq_f32` + `vaddq_f32`
+            // (no FMA) preserves bit-exact band and rhythmic sums across all 4 lanes.
+            unsafe {
+                let p0 = vmulq_f32(vld1q_f32(sp[0].as_ptr()), vdupq_n_f32(gd[0]));
+                let p1 = vmulq_f32(vld1q_f32(sp[1].as_ptr()), vdupq_n_f32(gd[1]));
+                let p2 = vmulq_f32(vld1q_f32(sp[2].as_ptr()), vdupq_n_f32(gd[2]));
+                let p3 = vmulq_f32(vld1q_f32(sp[3].as_ptr()), vdupq_n_f32(gd[3]));
+                let acc = vaddq_f32(vaddq_f32(vaddq_f32(p0, p1), p2), p3);
+                let mut out = [0f32; 4];
+                vst1q_f32(out.as_mut_ptr(), acc);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            std::array::from_fn(|lane| {
+                ((sp[0][lane] * gd[0] + sp[1][lane] * gd[1]) + sp[2][lane] * gd[2])
+                    + sp[3][lane] * gd[3]
+            })
+        }
+    }
+
+    #[inline(always)]
+    fn frame_gate_and_power_with_sums(
         f: &PreparedFrame,
         g: &[[f32; 4]; 2],
         g2: &[[f32; 4]; 2],
         harmonic: bool,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<(f32, f32, [[f32; 4]; 2])> {
         if g[0][1] * g[1][1] > 0.0001 || g[0][3] * g[1][3] > 0.0001 {
             return None;
         }
@@ -290,43 +316,44 @@ impl PreparedCost {
         if f.voice_clash && g[0][0] * g[1][0] > 0.01 {
             return None;
         }
+        let d0 = Self::deck_power(&f.stem_power[0], &g2[0]);
+        let d1 = Self::deck_power(&f.stem_power[1], &g2[1]);
         // Preserve exact band_power -> flatten -> sum addition order.
-        let mut power = 0f32;
-        for d in 0..2 {
-            let gd = &g2[d];
-            for band in 0..3 {
-                let b = &f.bands_t[d][band];
-                let bp = ((b[0] * gd[0] + b[1] * gd[1]) + b[2] * gd[2]) + b[3] * gd[3];
-                power += bp;
-            }
-        }
-        let rp0 = &f.rhythmic_power[0];
-        let rp1 = &f.rhythmic_power[1];
-        let r0 = ((rp0[0] * g2[0][0] + rp0[1] * g2[0][1]) + rp0[2] * g2[0][2]) + rp0[3] * g2[0][3];
-        let r1 = ((rp1[0] * g2[1][0] + rp1[1] * g2[1][1]) + rp1[2] * g2[1][2]) + rp1[3] * g2[1][3];
-        if r0.min(r1) > power.max(1e-12) * 0.01 {
+        let power = (((((0f32 + d0[0]) + d0[1]) + d0[2]) + d1[0]) + d1[1]) + d1[2];
+        if d0[3].min(d1[3]) > power.max(1e-12) * 0.01 {
             return None;
         }
         let onset = 6.
             * (f.onset_min[0] * g[0][0] * g[1][0]
                 + f.onset_min[1] * g[0][1] * g[1][1]
                 + f.onset_min[2] * g[0][2] * g[1][2]);
+        Some((power, onset, [d0, d1]))
+    }
+
+    #[inline(always)]
+    fn frame_gate_and_power(
+        f: &PreparedFrame,
+        g: &[[f32; 4]; 2],
+        g2: &[[f32; 4]; 2],
+        harmonic: bool,
+    ) -> Option<(f32, f32)> {
+        let (power, onset, _) = Self::frame_gate_and_power_with_sums(f, g, g2, harmonic)?;
         Some((power, onset))
     }
 
     #[inline(always)]
-    fn frame_loss_for(
+    fn frame_loss_for_with_sums(
         &self,
         f: &PreparedFrame,
         g: &[[f32; 4]; 2],
         g2: &[[f32; 4]; 2],
         harmonic: bool,
-    ) -> Option<f32> {
-        let (power, onset) = Self::frame_gate_and_power(f, g, g2, harmonic)?;
+    ) -> Option<(f32, [[f32; 4]; 2])> {
+        let (power, onset, sums) = Self::frame_gate_and_power_with_sums(f, g, g2, harmonic)?;
         let delta = 10. * (power.max(1e-12) / f.target).log10();
         let mut fl = delta.min(0.).powi(2) + 0.25 * delta.max(0.).powi(2);
         fl += onset;
-        Some(fl)
+        Some((fl, sums))
     }
 
     #[inline]
@@ -383,23 +410,26 @@ impl PreparedCost {
     }
 
     /// Evaluate `shape` and populate `cache` for incremental single-fade updates.
+    /// On infeasibility, returns `Err(Some(fail_idx))` when a specific frame
+    /// gate failed so subsequent descent trials can probe that witness first.
     fn score_into_cache(
         &self,
         shape: &Shape,
         harmonic: bool,
         cache: &mut ScoreCache,
-    ) -> Option<f32> {
+    ) -> Result<f32, Option<usize>> {
         cache.valid = false;
         let len = self.frames.len();
         let (first_active, last_active) = self.active_span(shape);
         if self.monotonic_secs && first_active < last_active {
             if self.quick_reject(shape, harmonic, first_active, last_active) {
-                return None;
+                return Err(None);
             }
         }
         for i in 0..first_active {
             cache.g[i] = [[1.; 4], [0.; 4]];
             cache.g2[i] = [[1.; 4], [0.; 4]];
+            cache.deck_sum[i] = [self.frames[i].pure_deck_sum[0], [0.; 4]];
             cache.frame_loss[i] = self.frame_loss_0[i];
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -424,19 +454,23 @@ impl PreparedCost {
                     g[1][3] * g[1][3],
                 ],
             ];
-            let fl = self.frame_loss_for(f, &g, &g2, harmonic)?;
+            let Some((fl, sums)) = self.frame_loss_for_with_sums(f, &g, &g2, harmonic) else {
+                return Err(Some(i));
+            };
             cache.g[i] = g;
             cache.g2[i] = g2;
+            cache.deck_sum[i] = sums;
             cache.frame_loss[i] = fl;
         }
         for i in last_active..len {
             cache.g[i] = [[0.; 4], [1.; 4]];
             cache.g2[i] = [[0.; 4], [1.; 4]];
+            cache.deck_sum[i] = [[0.; 4], self.frames[i].pure_deck_sum[1]];
             cache.frame_loss[i] = self.frame_loss_1[i];
         }
         cache.rebuild_bounds();
         cache.valid = true;
-        Some(cache.prefix_loss[len] / len as f32)
+        Ok(cache.prefix_loss[len] / len as f32)
     }
 
     /// Score a single-fade mutation of the cached feasible `shape`, evaluating
@@ -500,20 +534,52 @@ impl PreparedCost {
         } else {
             &mut heap_terms
         };
-        // Stage 1: verify all clash and rhythmic gates before calling `log10f`.
+        // Stage 1: verify all clash and rhythmic gates before calling `log10f`,
+        // recomputing only the single mutated deck while reusing the other deck's sums.
+        let other = 1 - deck;
         for (slot, i) in (diff_first..diff_last).enumerate() {
             let f = &self.frames[i];
             let x = new_fade.at(f.sec);
             let gv = if deck == 0 { 1. - x } else { x };
-            if gv.to_bits() == cache.g[i][deck][part].to_bits() {
+            let cg = &cache.g[i];
+            if gv.to_bits() == cg[deck][part].to_bits() {
                 terms[slot].write((cache.frame_loss[i], 0., true));
                 continue;
             }
-            let mut g = cache.g[i];
-            let mut g2 = cache.g2[i];
-            g[deck][part] = gv;
-            g2[deck][part] = gv * gv;
-            let (power, onset) = Self::frame_gate_and_power(f, &g, &g2, harmonic)?;
+            if (part == 1 || part == 3) && gv * cg[other][part] > 0.0001 {
+                return None;
+            }
+            if !harmonic && part != 1 {
+                let mut g_deck = cg[deck];
+                g_deck[part] = gv;
+                let a = g_deck[0].max(g_deck[2]).max(g_deck[3]);
+                let b = cg[other][0].max(cg[other][2]).max(cg[other][3]);
+                if a * b > 0.0001 {
+                    return None;
+                }
+            }
+            if part == 0 && f.voice_clash && gv * cg[other][0] > 0.01 {
+                return None;
+            }
+            let mut gd = cache.g2[i][deck];
+            gd[part] = gv * gv;
+            let changed_sum = Self::deck_power(&f.stem_power[deck], &gd);
+            let other_sum = cache.deck_sum[i][other];
+            let (d0, d1) = if deck == 0 {
+                (changed_sum, other_sum)
+            } else {
+                (other_sum, changed_sum)
+            };
+            let power = (((((0f32 + d0[0]) + d0[1]) + d0[2]) + d1[0]) + d1[1]) + d1[2];
+            if d0[3].min(d1[3]) > power.max(1e-12) * 0.01 {
+                return None;
+            }
+            let mut g_pair = *cg;
+            g_pair[deck][part] = gv;
+            let onset = 6.
+                * (f.onset_min[0] * g_pair[0][0] * g_pair[1][0]
+                    + f.onset_min[1] * g_pair[0][1] * g_pair[1][1]
+                    + f.onset_min[2] * g_pair[0][2] * g_pair[1][2]);
             terms[slot].write((power, onset, false));
         }
         // Stage 2: accumulate exact left-to-right frame losses with pruning.
@@ -559,9 +625,11 @@ impl PreparedCost {
             let gv = if deck == 0 { 1. - x } else { x };
             cache.g[i][deck][part] = gv;
             cache.g2[i][deck][part] = gv * gv;
-            cache.frame_loss[i] = self
-                .frame_loss_for(f, &cache.g[i], &cache.g2[i], harmonic)
+            let (fl, sums) = self
+                .frame_loss_for_with_sums(f, &cache.g[i], &cache.g2[i], harmonic)
                 .expect("accepted delta must be feasible");
+            cache.deck_sum[i] = sums;
+            cache.frame_loss[i] = fl;
         }
         cache.rebuild_bounds();
     }
@@ -660,10 +728,21 @@ impl PreparedCost {
         self.has_voice_clash(shape, first_active, last_active)
     }
 
-    /// Exact cost with optional safe upper-bound pruning. Every frame adds a
-    /// nonnegative finite term, so exceeding `cutoff_sum` guarantees the final
-    /// score exceeds the caller's strict improvement threshold.
+    #[cfg(test)]
     fn score(&self, shape: &Shape, harmonic: bool, cutoff_sum: f32) -> Option<f32> {
+        self.score_with_witness(shape, harmonic, cutoff_sum, &mut None)
+    }
+
+    /// Exact cost with optional safe upper-bound pruning and witness-first
+    /// gate rejection. Every frame adds a nonnegative finite term, so exceeding
+    /// `cutoff_sum` guarantees the final score exceeds the improvement floor.
+    fn score_with_witness(
+        &self,
+        shape: &Shape,
+        harmonic: bool,
+        cutoff_sum: f32,
+        witness: &mut Option<usize>,
+    ) -> Option<f32> {
         let len = self.frames.len();
         let (first_active, last_active) = self.active_span(shape);
         let suffix_lb = self.suffix_loss_lb[last_active];
@@ -677,6 +756,34 @@ impl PreparedCost {
         {
             return None;
         }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let (start0, width0, start1, width1) = unsafe { Self::load_neon(shape) };
+        if let Some(w) = *witness {
+            if w >= first_active && w < last_active {
+                let f = &self.frames[w];
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                let g = unsafe { Self::eval_neon(f.sec, start0, width0, start1, width1) };
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                let g = gains(shape, f.sec);
+                let g2 = [
+                    [
+                        g[0][0] * g[0][0],
+                        g[0][1] * g[0][1],
+                        g[0][2] * g[0][2],
+                        g[0][3] * g[0][3],
+                    ],
+                    [
+                        g[1][0] * g[1][0],
+                        g[1][1] * g[1][1],
+                        g[1][2] * g[1][2],
+                        g[1][3] * g[1][3],
+                    ],
+                ];
+                if Self::frame_gate_and_power(f, &g, &g2, harmonic).is_none() {
+                    return None;
+                }
+            }
+        }
         let span = last_active.saturating_sub(first_active);
         let mut stack_terms = [std::mem::MaybeUninit::<(f32, f32)>::uninit(); 130];
         let mut heap_terms = if span > stack_terms.len() {
@@ -689,8 +796,6 @@ impl PreparedCost {
         } else {
             &mut heap_terms
         };
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let (start0, width0, start1, width1) = unsafe { Self::load_neon(shape) };
         for (slot, f) in self.frames[first_active..last_active].iter().enumerate() {
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             let g = unsafe { Self::eval_neon(f.sec, start0, width0, start1, width1) };
@@ -710,7 +815,10 @@ impl PreparedCost {
                     g[1][3] * g[1][3],
                 ],
             ];
-            let pair = Self::frame_gate_and_power(f, &g, &g2, harmonic)?;
+            let Some(pair) = Self::frame_gate_and_power(f, &g, &g2, harmonic) else {
+                *witness = Some(first_active + slot);
+                return None;
+            };
             terms[slot].write(pair);
         }
         for (slot, f) in self.frames[first_active..last_active].iter().enumerate() {
@@ -1065,9 +1173,14 @@ fn fit(
             // Coordinate descent gives each part/deck its own fade width.
             // Evaluate the complete sum, including the energy left by the
             // other parts, instead of four independently attractive holes.
-            let mut score = prepared
-                .score_into_cache(&shape, harmonic, &mut score_cache)
-                .unwrap_or(f32::INFINITY);
+            let mut witness = None;
+            let mut score = match prepared.score_into_cache(&shape, harmonic, &mut score_cache) {
+                Ok(s) => s,
+                Err(w) => {
+                    witness = w;
+                    f32::INFINITY
+                }
+            };
             for _ in 0..2 {
                 let pass_start = score;
                 for part in [2, 0, 1, 3] {
@@ -1127,7 +1240,12 @@ fn fit(
                                     &score_cache,
                                 )
                             } else {
-                                prepared.score(&candidate, harmonic, cutoff)
+                                prepared.score_with_witness(
+                                    &candidate,
+                                    harmonic,
+                                    cutoff,
+                                    &mut witness,
+                                )
                             };
                             if let Some(c) = eval.filter(|c| *c < score - 0.0001) {
                                 score = c;
@@ -1227,7 +1345,7 @@ fn fit(
                 f32::INFINITY
             };
             if let Some(c) = prepared
-                .score(&shape, harmonic, cutoff)
+                .score_with_witness(&shape, harmonic, cutoff, &mut witness)
                 .filter(|c| *c < best_cost - 0.0001)
             {
                 best_cost = c;

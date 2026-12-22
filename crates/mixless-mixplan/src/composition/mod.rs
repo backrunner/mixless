@@ -187,6 +187,7 @@ pub(crate) fn voice_release_after(
 
 pub(crate) use cost::envelopes::Envelopes;
 pub(crate) use evaluation::{Budget, Metrics, Outcome};
+pub(crate) use search::{FxHashMap, FxHashSet, FxHasher};
 pub(crate) type Schedules = std::sync::Arc<[evaluation::Candidate]>;
 
 /// Deficit cost when a multi-bar blend (`n >= 4`) collapses below 4 audible

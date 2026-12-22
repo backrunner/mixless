@@ -1,7 +1,7 @@
 //! Reuse phrase-window searches while fitting one immutable pair of clocks.
-use crate::PlanContext;
+use crate::{composition::FxHashMap, PlanContext};
 use mixless_protocol::{MixPlan, Polyline, TrackAnalysis};
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 
 type Windows = Rc<[(f32, f32)]>;
 pub(crate) struct Search<'a> {
@@ -9,7 +9,7 @@ pub(crate) struct Search<'a> {
     sources: [&'a Polyline; 2],
     n: f32,
     proposals: [super::Proposals; 2],
-    values: HashMap<(bool, bool, u32, u32), Windows>,
+    values: FxHashMap<(bool, bool, u32, u32), Windows>,
 }
 impl<'a> Search<'a> {
     pub(crate) fn new(ctx: &'a PlanContext<'_>, p: &'a MixPlan, n: f32) -> Self {
@@ -18,7 +18,7 @@ impl<'a> Search<'a> {
             sources: [&p.outgoing_source, &p.incoming_source],
             n,
             proposals: Default::default(),
-            values: HashMap::new(),
+            values: FxHashMap::default(),
         }
     }
 
@@ -31,7 +31,12 @@ impl<'a> Search<'a> {
     }
 
     fn get(&mut self, outgoing: bool, desired: (f32, f32), notes: bool) -> Windows {
-        let key = (outgoing, notes, desired.0.to_bits(), desired.1.to_bits());
+        let key = if notes {
+            let anchor = if outgoing { desired.1 } else { desired.0 };
+            (outgoing, true, anchor.to_bits(), 0u32)
+        } else {
+            (outgoing, false, desired.0.to_bits(), desired.1.to_bits())
+        };
         if let Some(value) = self.values.get(&key) {
             return Rc::clone(value);
         }

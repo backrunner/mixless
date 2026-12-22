@@ -73,28 +73,62 @@ pub(crate) fn vocal_release(t: &TrackAnalysis, sec: f32) -> bool {
     })
 }
 
-fn outer_section_boundary(t: &TrackAnalysis, sec: f32) -> bool {
-    let g = Grid(t);
-    let opening = t
-        .sections
-        .iter()
-        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
-        .is_some_and(|s| {
+#[derive(Clone, Copy)]
+pub(crate) struct OuterBoundaries {
+    points: [f32; 5],
+    len: u8,
+}
+
+impl OuterBoundaries {
+    fn new(t: &TrackAnalysis) -> Self {
+        let g = Grid(t);
+        let mut points = [0f32; 5];
+        let mut len = 0usize;
+        if let Some(s) = t
+            .sections
+            .iter()
+            .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        {
+            points[len] = s.start_sec;
+            len += 1;
+            points[len] = g.sec(g.beat(s.start_sec));
+            len += 1;
             let d0 = g.sec(g.ceil_bar(s.start_sec));
-            (sec - s.start_sec).abs() < 0.08
-                || (sec - g.sec(g.beat(s.start_sec))).abs() < 0.08
-                || (d0 < s.end_sec - 0.08 && (sec - d0).abs() < 0.08)
-        });
-    let closing = t
-        .sections
-        .iter()
-        .rev()
-        .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
-        .is_some_and(|s| {
+            if d0 < s.end_sec - 0.08 {
+                points[len] = d0;
+                len += 1;
+            }
+        }
+        if let Some(s) = t
+            .sections
+            .iter()
+            .rev()
+            .find(|s| s.label != mixless_protocol::SectionLabel::Silence)
+        {
+            points[len] = s.end_sec;
+            len += 1;
             let d1 = g.sec(g.floor_bar(s.end_sec));
-            (sec - s.end_sec).abs() < 0.08 || (d1 > s.start_sec + 0.08 && (sec - d1).abs() < 0.08)
-        });
-    opening || closing
+            if d1 > s.start_sec + 0.08 {
+                points[len] = d1;
+                len += 1;
+            }
+        }
+        Self {
+            points,
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    fn contains(self, sec: f32) -> bool {
+        self.points[..self.len as usize]
+            .iter()
+            .any(|&p| (sec - p).abs() < 0.08)
+    }
+}
+
+fn outer_section_boundary(t: &TrackAnalysis, sec: f32) -> bool {
+    crate::memo::outer_boundaries(t, OuterBoundaries::new).contains(sec)
 }
 
 pub(crate) fn boundary_quality(t: &TrackAnalysis, sec: f32) -> f32 {
@@ -105,6 +139,9 @@ pub(crate) fn boundary_quality(t: &TrackAnalysis, sec: f32) -> f32 {
             .filter(|p| (p.time_sec - sec).abs() < 0.08)
             .map(|p| (p.confidence + p.novelty.min(1.) * 0.1).min(1.))
             .fold(0., f32::max);
+        if recorded >= 0.65 {
+            return recorded;
+        }
         return if outer_section_boundary(t, sec) {
             recorded.max(0.65)
         } else {

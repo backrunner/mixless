@@ -264,8 +264,8 @@ fn preserved_inner(
         .and_then(|g| g.endpoint_end().map(|k| k.gain(1)))
         .unwrap_or_else(|| l.gain_b.sample(n));
     let stem_in_line = p.stem_lines(true).map(|s| &s[StemKind::Vocals.index()]);
-    let projected = |u: f32, deck: usize, part: usize| {
-        let (row, interior) = grid?.get_any(u)?;
+    let projected_step = |step32: usize, deck: usize, part: usize| {
+        let (row, interior) = grid?.get_step32(step32)?;
         let x = row.route.crossfader;
         let fader = ((if deck == 0 { 1. - x } else { 1. + x }) * 0.5).clamp(0., 1.);
         let stem = row.route.stems[deck][part];
@@ -292,10 +292,21 @@ fn preserved_inner(
             amp
         })
     };
+    let projected = |u: f32, deck: usize, part: usize| {
+        let step = u * 32.;
+        let i = step as usize;
+        if i as f32 != step {
+            return None;
+        }
+        projected_step(i, deck, part)
+    };
     let mut in_hints = [0usize; 6];
     let mut src_in = PolylineCursor::new(&p.incoming_source);
-    let mut incoming_voice = |u: f32| {
-        if let Some(v) = projected(u, 1, 0) {
+    let mut incoming_voice = |u: f32, step32: Option<usize>| {
+        if let Some(v) = match step32 {
+            Some(s) => projected_step(s, 1, 0),
+            None => projected(u, 1, 0),
+        } {
             return v;
         }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
@@ -319,7 +330,7 @@ fn preserved_inner(
     // below), a small level restoration cannot reveal a missing word. Fades
     // from silence still pass through the guarded range before this point.
     let launch = p.incoming_start_bar.clamp(0., n);
-    let mut previous = incoming_voice(launch);
+    let mut previous = incoming_voice(launch, None);
     if previous > 0.01
         && crate::constraints::user_range(ctx.cues_in, ctx.incoming.sample_rate).is_none()
         && !crate::vocals::safe_entry(ctx.incoming, src_in.sample(launch))
@@ -329,7 +340,7 @@ fn preserved_inner(
     let mut in_frame_hint = 0usize;
     for i in (launch * 32.).floor() as usize + 1..=(n * 32.) as usize {
         let u = i as f32 / 32.;
-        let current = incoming_voice(u);
+        let current = incoming_voice(u, Some(i));
         if current > previous + 0.0001 && current > 0.01 && previous < 0.7 {
             let sec = src_in.sample(u);
             let sung = ctx.incoming.stems.as_ref().map_or_else(
@@ -360,8 +371,8 @@ fn preserved_inner(
     let stem_out_line = p.stem_lines(false).map(|s| &s[StemKind::Vocals.index()]);
     let mut out_hints = [0usize; 6];
     let mut src_out = PolylineCursor::new(&p.outgoing_source);
-    let mut voice_gain = |u: f32| {
-        if let Some(v) = projected(u, 0, 0) {
+    let mut voice_gain = |u: f32, step32: usize| {
+        if let Some(v) = projected_step(step32, 0, 0) {
             return v;
         }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
@@ -386,8 +397,8 @@ fn preserved_inner(
         .stem_lines(false)
         .map(|s| &s[StemKind::Instruments.index()]);
     let mut bed_hints = [0usize; 3];
-    let mut bed_gain = |u: f32| {
-        if let Some(v) = projected(u, 0, 2) {
+    let mut bed_gain = |u: f32, step32: usize| {
+        if let Some(v) = projected_step(step32, 0, 2) {
             return v;
         }
         use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
@@ -402,7 +413,7 @@ fn preserved_inner(
         let g = db_to_amp(mf, db);
         fader.sqrt() * stem * g
     };
-    let mut prior = voice_gain(0.);
+    let mut prior = voice_gain(0., 0);
     if prior < 0.7 && crate::continuity::voice_active(a, src_out.sample(0.)) > 0.35 {
         return false;
     }
@@ -412,105 +423,119 @@ fn preserved_inner(
     let mut foreground_window = [[0f32; 2]; 16];
     let mut count = 0usize;
     let mut out_frame_hint = 0usize;
-    for i in 1..=(n * 16.) as usize {
-        let u = i as f32 / 16.;
-        let sec = src_out.sample(u);
-        let current = voice_gain(u);
-        // A low syllable or held tail is still part of the line. Check the
-        // whole audible descent, not just its crossing of a -3 dB threshold.
-        let fading = current < prior - 0.0001 && current < 0.95 && (current > 0.01 || prior >= 0.7);
-        if fading && sec < a.duration_sec - 0.001 {
-            let sung = if let Some(stems) = &a.stems {
-                frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_none_or(|f| {
-                    let audible = f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.0001;
-                    audible && (f.vocal_activity >= 0.2 || crate::vocals::held_note(a, sec))
-                })
-            } else {
-                crate::continuity::voice_active(a, sec) > 0.35
-            };
-            if (sung || crate::vocals::continues(a, sec))
-                && crate::vocals::pattern::at(a, sec).is_none()
+    crate::level::with_foreground_session(p, a, ctx.incoming, |mut session| {
+        for i in 1..=(n * 16.) as usize {
+            let u = i as f32 / 16.;
+            let step32 = i * 2;
+            let sec = src_out.sample(u);
+            let current = voice_gain(u, step32);
+            // A low syllable or held tail is still part of the line. Check the
+            // whole audible descent, not just its crossing of a -3 dB threshold.
+            let fading =
+                current < prior - 0.0001 && current < 0.95 && (current > 0.01 || prior >= 0.7);
+            if fading && sec < a.duration_sec - 0.001 {
+                let sung = if let Some(stems) = &a.stems {
+                    frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_none_or(|f| {
+                        let audible =
+                            f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.0001;
+                        audible && (f.vocal_activity >= 0.2 || crate::vocals::held_note(a, sec))
+                    })
+                } else {
+                    crate::continuity::voice_active(a, sec) > 0.35
+                };
+                if (sung || crate::vocals::continues(a, sec))
+                    && crate::vocals::pattern::at(a, sec).is_none()
+                {
+                    return false;
+                }
+            }
+            // A voice muted in one breath must not drop the next whole line while
+            // A's peak arrangement is still plainly heard. That reads as a lyric
+            // edit, and a total-power check cannot see it under a loud bed.
+            // An incoming singer who has taken the floor is a vocal exchange.
+            if current < 0.1
+                && sec < a.duration_sec - 0.001
+                && bed_gain(u, step32) > 0.5
+                && incoming_voice(u, Some(step32)) < 0.5
             {
-                return false;
-            }
-        }
-        // A voice muted in one breath must not drop the next whole line while
-        // A's peak arrangement is still plainly heard. That reads as a lyric
-        // edit, and a total-power check cannot see it under a loud bed.
-        // An incoming singer who has taken the floor is a vocal exchange.
-        if current < 0.1
-            && sec < a.duration_sec - 0.001
-            && bed_gain(u) > 0.5
-            && incoming_voice(u) < 0.5
-        {
-            let in_peak = peaks
-                .iter()
-                .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05);
-            let sung = a.stems.as_ref().is_some_and(|stems| {
-                frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_some_and(|f| {
-                    f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.01
-                        && f.vocal_activity >= 0.5
-                })
-            });
-            if in_peak && sung && crate::vocals::pattern::at(a, sec).is_none() {
-                if let Some(f) = failures {
-                    f.lyric = Some(i);
-                }
-                return false;
-            }
-        }
-        prior = current;
-        if let Some((ra, rb)) = references {
-            if let Some((raw, heard)) = crate::level::foreground_power(p, a, ctx.incoming, u) {
-                foreground_window[(i - 1) % 16] = [raw[0] / ra, heard[0] / ra + heard[1] / rb];
-                if i >= 16 {
-                    let average: [f32; 2] = std::array::from_fn(|d| {
-                        foreground_window.iter().map(|v| v[d]).sum::<f32>() / 16.
-                    });
-                    // A real source break remains a break. Controls cannot
-                    // remove a meaningful foreground for a whole local bar,
-                    // even when loud drums hide the hole in total power.
-                    if foreground_lost(average[0], average[1]) {
-                        if let Some(f) = failures {
-                            f.foreground = Some((i, average[0]));
-                        }
-                        return false;
-                    }
-                }
-            }
-        }
-        if u >= n - 0.25 {
-            continue;
-        }
-        if peaks
-            .iter()
-            .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05)
-        {
-            let reference = crate::level::routed::source_unmixed_a_power(p, a, ctx.incoming, u)
-                .unwrap_or_else(|| 10f32.powf(crate::level::unmixed(a, sec) / 10.));
-            let heard: f32 = crate::level::deck_power(p, a, ctx.incoming, u)
-                .iter()
-                .sum::<f32>()
-                .max(1e-12);
-            power_window[count % 16] = [reference, heard];
-            count += 1;
-            // A single kick or one short pause is not sustained energy loss.
-            // Compare a complete local bar of power, not isolated samples.
-            if count >= 16 {
-                let sum: [f32; 2] =
-                    std::array::from_fn(|d| power_window.iter().map(|p| p[d]).sum());
-                if peak_lost(sum[0], sum[1]) {
+                let in_peak = peaks
+                    .iter()
+                    .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05);
+                let sung = a.stems.as_ref().is_some_and(|stems| {
+                    frame_at_hint(&stems.frames, &mut out_frame_hint, sec).is_some_and(|f| {
+                        f.rms[0].powi(2) > (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.01
+                            && f.vocal_activity >= 0.5
+                    })
+                });
+                if in_peak && sung && crate::vocals::pattern::at(a, sec).is_none() {
                     if let Some(f) = failures {
-                        f.peak = Some((i, count % 16, sum[0]));
+                        f.lyric = Some(i);
                     }
                     return false;
                 }
             }
-        } else {
-            count = 0;
+            prior = current;
+            if let Some((ra, rb)) = references {
+                let fg = match session.as_deref_mut() {
+                    Some(s) => s.foreground_at_slot(p, a, ctx.incoming, i, u),
+                    None => crate::level::foreground_power(p, a, ctx.incoming, u),
+                };
+                if let Some((raw, heard)) = fg {
+                    foreground_window[(i - 1) % 16] = [raw[0] / ra, heard[0] / ra + heard[1] / rb];
+                    if i >= 16 {
+                        let average: [f32; 2] = std::array::from_fn(|d| {
+                            foreground_window.iter().map(|v| v[d]).sum::<f32>() / 16.
+                        });
+                        // A real source break remains a break. Controls cannot
+                        // remove a meaningful foreground for a whole local bar,
+                        // even when loud drums hide the hole in total power.
+                        if foreground_lost(average[0], average[1]) {
+                            if let Some(f) = failures {
+                                f.foreground = Some((i, average[0]));
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+            if u >= n - 0.25 {
+                continue;
+            }
+            if peaks
+                .iter()
+                .any(|p0| sec > p0.0 + 0.05 && sec < p0.1 - 0.05)
+            {
+                let (reference, heard) = match session.as_deref_mut() {
+                    Some(s) => s.peak_at_slot(p, a, ctx.incoming, i, u, sec),
+                    None => (
+                        crate::level::routed::source_unmixed_a_power(p, a, ctx.incoming, u)
+                            .unwrap_or_else(|| 10f32.powf(crate::level::unmixed(a, sec) / 10.)),
+                        crate::level::deck_power(p, a, ctx.incoming, u)
+                            .iter()
+                            .sum::<f32>()
+                            .max(1e-12),
+                    ),
+                };
+                power_window[count % 16] = [reference, heard];
+                count += 1;
+                // A single kick or one short pause is not sustained energy loss.
+                // Compare a complete local bar of power, not isolated samples.
+                if count >= 16 {
+                    let sum: [f32; 2] =
+                        std::array::from_fn(|d| power_window.iter().map(|p| p[d]).sum());
+                    if peak_lost(sum[0], sum[1]) {
+                        if let Some(f) = failures {
+                            f.peak = Some((i, count % 16, sum[0]));
+                        }
+                        return false;
+                    }
+                }
+            } else {
+                count = 0;
+            }
         }
-    }
-    true
+        true
+    })
 }
 
 #[cfg(test)]

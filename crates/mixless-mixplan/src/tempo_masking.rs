@@ -476,14 +476,26 @@ fn allocate_cells(
     // Bound each cell by the minimum capacity across its `[k - pad, k + pad]`
     // Hann kernel support so smoothing never spills high Breakdown slope into an
     // adjacent Drop or pre-drop deceleration guard.
-    let safe_caps: Vec<f32> = (0..n)
-        .map(|k| {
-            let lo = k.saturating_sub(pad);
-            let hi = (k + pad).min(n - 1);
-            caps[lo..=hi].iter().copied().fold(f32::INFINITY, f32::min)
-        })
-        .collect();
-    let caps = &safe_caps;
+    let mut stack_caps = [0f32; 256];
+    let mut heap_caps = Vec::new();
+    let safe_caps: &mut [f32] = if n <= stack_caps.len() {
+        &mut stack_caps[..n]
+    } else {
+        heap_caps.resize(n, 0.);
+        &mut heap_caps
+    };
+    for k in 0..n {
+        let lo = k.saturating_sub(pad);
+        let hi = (k + pad).min(n - 1);
+        let mut m = f32::INFINITY;
+        for &c in &caps[lo..=hi] {
+            if c < m {
+                m = c;
+            }
+        }
+        safe_caps[k] = m;
+    }
+    let caps: &[f32] = safe_caps;
     let min_run = (2 * pad + 2).max(4);
 
     // First try a single compact contiguous Tier <= 2 window that holds the entire move.
@@ -624,13 +636,14 @@ fn allocate_cells(
 
     // Multi-tier bounded water-filling across Tier 1 -> 2 -> 3 -> 4.
     let mut rem = needed_change;
+    let mut eligible = Vec::with_capacity(active_n);
     for target_tier in 1..=4u8 {
         if rem <= 1e-7 {
             break;
         }
         // Eligible inner indices: must have `pad` neighbours of `tier <= target_tier`
         // (or for fallback tier 4, simply within `[pad, active_n - pad)`).
-        let mut eligible = Vec::new();
+        eligible.clear();
         if target_tier == 4 {
             for k in pad..active_n.saturating_sub(pad) {
                 if caps[k] > alloc[k] + 1e-8 {
@@ -980,6 +993,24 @@ pub(crate) fn needed_prep_bars(
     if change <= 1e-6 {
         return Some(1.);
     }
+    crate::memo::prep_bars(
+        a,
+        [
+            join_beat.to_bits(),
+            rate_start.to_bits(),
+            rate_target.to_bits(),
+        ],
+        || needed_prep_bars_uncached(a, join_beat, rate_start, rate_target, change),
+    )
+}
+
+fn needed_prep_bars_uncached(
+    a: &TrackAnalysis,
+    join_beat: f32,
+    rate_start: f32,
+    rate_target: f32,
+    change: f32,
+) -> Option<f32> {
     let ga = Grid(a);
     let meter = ga.meter();
     let max_bars = (join_beat / meter).floor() as usize;
@@ -988,6 +1019,16 @@ pub(crate) fn needed_prep_bars(
     }
     let masking = TrackMasking::cached(a, false, rate_target < rate_start, true);
     let rate_hi = rate_start.max(rate_target);
+    let exact_binary = join_beat.is_finite()
+        && (0. ..=65536.).contains(&join_beat)
+        && join_beat.fract() == 0.
+        && meter.is_finite()
+        && (1. ..=16.).contains(&meter)
+        && meter.fract() == 0.;
+    let mut bar_cells: Vec<([(f32, u8, f32); 8], bool)> = Vec::new();
+    let mut caps = Vec::new();
+    let mut tiers = Vec::new();
+    let mut weights = Vec::new();
     let mut hint = 0usize;
     let mut raw_sum = 0f32;
     let mut s_hi = ga.sec(join_beat);
@@ -1009,10 +1050,71 @@ pub(crate) fn needed_prep_bars(
         } else {
             raw_sum * (k as f32 - 1.) / k as f32
         };
-        if usable >= change
-            && prep_curve_deltas(a, &masking, b_lo, k as f32, rate_start, rate_target).is_some()
-        {
-            return Some(k as f32);
+        if usable >= change {
+            if exact_binary {
+                while bar_cells.len() < k {
+                    let m = bar_cells.len();
+                    let b_start = join_beat - (m + 1) as f32 * meter;
+                    let mut s0 = ga.sec(b_start);
+                    let mut bar_hint = 0usize;
+                    let mut cells = [(0f32, 0u8, 0f32); 8];
+                    let mut ok = true;
+                    for (sub, cell) in cells.iter_mut().enumerate() {
+                        let s1 = ga.sec(b_start + ((sub + 1) as f32 / 8.) * meter);
+                        if s1 <= s0 {
+                            ok = false;
+                            break;
+                        }
+                        let (sig, tier, weight) = masking.at_hint(&mut bar_hint, 0.5 * (s0 + s1));
+                        let cap = 0.90 * sig * (s1 - s0) / rate_hi;
+                        *cell = (cap, tier, weight);
+                        s0 = s1;
+                    }
+                    bar_cells.push((cells, ok));
+                }
+                if bar_cells.iter().any(|&(_, ok)| !ok) {
+                    return None;
+                }
+                let n_cells = k * 8;
+                let pad = 4.min((n_cells / 4).max(1));
+                caps.clear();
+                tiers.clear();
+                weights.clear();
+                caps.reserve(n_cells);
+                tiers.reserve(n_cells);
+                weights.reserve(n_cells);
+                let mut inner_cap_sum = 0f32;
+                let mut c = 0usize;
+                for &(cells, _) in bar_cells.iter().rev() {
+                    for (cap, tier, weight) in cells {
+                        if c >= pad && c < n_cells - pad {
+                            inner_cap_sum += cap;
+                        }
+                        caps.push(cap);
+                        tiers.push(tier);
+                        weights.push(weight);
+                        c += 1;
+                    }
+                }
+                if inner_cap_sum >= change * 0.985 {
+                    let deltas = allocate_cells(
+                        &caps,
+                        &tiers,
+                        &weights,
+                        change,
+                        pad,
+                        AllocMode::OutgoingPrep,
+                    );
+                    let sum: f32 = deltas.iter().sum();
+                    if sum >= change * 0.99 {
+                        return Some(k as f32);
+                    }
+                }
+            } else if prep_curve_deltas(a, &masking, b_lo, k as f32, rate_start, rate_target)
+                .is_some()
+            {
+                return Some(k as f32);
+            }
         }
     }
     None

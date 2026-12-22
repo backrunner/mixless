@@ -122,6 +122,186 @@ pub(super) fn voice_windows(
     let Some(meters) = &t.stems else {
         return vec![];
     };
+    if let Some(windows) = crate::level::evidence::with_track_vocal(t, |power, vi| {
+        Some(voice_windows_indexed(
+            source,
+            t,
+            meters,
+            power,
+            vi,
+            n,
+            minimum_bars,
+        ))
+    }) {
+        return windows;
+    }
+    voice_windows_fallback(source, t, meters, n, minimum_bars)
+}
+
+fn voice_windows_indexed(
+    source: &mixless_protocol::Polyline,
+    t: &TrackAnalysis,
+    meters: &mixless_protocol::StemAnalysis,
+    power: &crate::level::evidence::TrackPower,
+    vi: &crate::vocals::VocalIndex,
+    n: f32,
+    minimum_bars: f32,
+) -> Vec<Fade> {
+    let mut windows = vec![];
+    let window_start = source.sample(0.);
+    let window_end = source.sample(n);
+    // A corroborated repeating sample can fade as a rhythmic part while the
+    // same control would truncate a sentence. Skip entirely when fewer than
+    // 6 vocal notes can reach this window.
+    let may_have_chops = vi.notes_len() >= 6
+        && (!vi.monotonic_ends() || {
+            let lo_idx = power.frame_index_at(window_start);
+            let hi_idx = power
+                .frame_index_at(window_end)
+                .min(meters.frames.len().saturating_sub(1));
+            let lo_pat = meters
+                .frames
+                .get(lo_idx)
+                .map_or(window_start, |f| (f.start_sec + f.end_sec) * 0.5)
+                .min(window_start);
+            let hi_pat = meters
+                .frames
+                .get(hi_idx)
+                .map_or(window_end, |f| (f.start_sec + f.end_sec) * 0.5)
+                .max(window_end);
+            vi.has_any_pattern_near(lo_pat, hi_pat)
+        });
+    if may_have_chops {
+        let min_w = minimum_bars.max(0.25);
+        for i in 0..=(n * 4.) as usize {
+            let u = i as f32 / 4.;
+            let end = u + min_w;
+            if end <= n {
+                let s = crate::smooth::timing::sample_nodes(&source.nodes, u);
+                let e = crate::smooth::timing::sample_nodes(&source.nodes, end);
+                if s.is_finite() && e.is_finite() && e >= s + 0.05 {
+                    let steps = ((e - s) / 0.25).ceil() as usize;
+                    let all_chop = (0..=steps).all(|k| {
+                        let sec = s + (e - s) * k as f32 / steps as f32;
+                        let fi = power.frame_index_at(sec);
+                        meters
+                            .frames
+                            .get(fi)
+                            .filter(|f| f.start_sec <= sec)
+                            .and_then(|f| vi.pattern_at(t, fi, (f.start_sec + f.end_sec) * 0.5))
+                            .is_some()
+                    });
+                    if all_chop {
+                        windows.push(Fade { start: u, end });
+                    }
+                }
+            }
+        }
+    }
+    let chops_pushed = !windows.is_empty();
+    let first_frame = meters
+        .frames
+        .partition_point(|f| f.start_sec < window_start);
+    let last_frame = meters.frames.partition_point(|f| f.start_sec < window_end);
+    let mut bar_hint = 0usize;
+    let mut first_idx = first_frame;
+    let mut last_idx = first_frame;
+    let mut prev_u = f32::NEG_INFINITY;
+    let mut sorted = !chops_pushed;
+    for fi in first_frame..last_frame {
+        if vi.is_active(fi) {
+            continue;
+        }
+        let frame = &meters.frames[fi];
+        let u = super::bar_at_hint(source, &mut bar_hint, frame.start_sec);
+        let (lo, hi) = ((u - 0.5).max(0.), (u + 0.5).min(n));
+        let seconds_per_bar = (crate::smooth::timing::sample_nodes(&source.nodes, hi)
+            - crate::smooth::timing::sample_nodes(&source.nodes, lo))
+            / (hi - lo).max(0.001);
+        let width = minimum_bars.max(0.2 / seconds_per_bar.max(0.01));
+        if u + width > n {
+            continue;
+        }
+        let (start, end) = (
+            crate::smooth::timing::sample_nodes(&source.nodes, u),
+            crate::smooth::timing::sample_nodes(&source.nodes, u + width),
+        );
+        if first_idx > 0 && !(meters.frames[first_idx - 1].end_sec <= start) {
+            first_idx = meters.frames.partition_point(|f| f.end_sec <= start);
+        } else {
+            while first_idx < meters.frames.len() && meters.frames[first_idx].end_sec <= start {
+                first_idx += 1;
+            }
+        }
+        if last_idx < first_idx || (last_idx > 0 && !(meters.frames[last_idx - 1].start_sec < end))
+        {
+            last_idx = meters.frames.partition_point(|f| f.start_sec < end);
+        } else {
+            while last_idx < meters.frames.len() && meters.frames[last_idx].start_sec < end {
+                last_idx += 1;
+            }
+        }
+        if first_idx >= last_idx {
+            continue;
+        }
+        if vi.any_active_in(first_idx, last_idx) {
+            continue;
+        }
+        let covered_ok = if (end - start) > 0.01
+            && vi.contiguous_in(first_idx, last_idx)
+            && meters.frames[first_idx].start_sec <= start
+            && meters.frames[last_idx - 1].end_sec >= end
+        {
+            true
+        } else {
+            let mut covered = 0f32;
+            for f in &meters.frames[first_idx..last_idx] {
+                covered += (f.end_sec.min(end) - f.start_sec.max(start)).max(0.);
+            }
+            covered >= (end - start) * 0.95
+        };
+        if !covered_ok {
+            continue;
+        }
+        if vi.continues_cached(t, (start + end) * 0.5) {
+            continue;
+        }
+        if !vi.all_negligible_in(first_idx, last_idx) {
+            let blocked = vi.has_supported_note(start, end).unwrap_or_else(|| {
+                let note_limit = meters.notes.partition_point(|note| note.start_sec < end);
+                meters.notes[..note_limit].iter().any(|note| {
+                    note.stem == StemKind::Vocals
+                        && note.confidence >= 0.45
+                        && note.end_sec > start
+                        && crate::vocals::note_supported(t, note)
+                })
+            });
+            if blocked {
+                continue;
+            }
+        }
+        if sorted && prev_u.total_cmp(&u).is_gt() {
+            sorted = false;
+        }
+        prev_u = u;
+        windows.push(Fade {
+            start: u,
+            end: u + width,
+        });
+    }
+    if !sorted {
+        windows.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+    windows
+}
+
+fn voice_windows_fallback(
+    source: &mixless_protocol::Polyline,
+    t: &TrackAnalysis,
+    meters: &mixless_protocol::StemAnalysis,
+    n: f32,
+    minimum_bars: f32,
+) -> Vec<Fade> {
     let mut windows = vec![];
     // A corroborated repeating sample can fade as a rhythmic part while the
     // same control would truncate a sentence. Require local evidence across

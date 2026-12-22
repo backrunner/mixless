@@ -1,5 +1,5 @@
 use super::keys::{correction, relative, targets, KeyInterval};
-use mixless_protocol::{tonal_harmonic_summary, tonal_intervals, TrackAnalysis};
+use mixless_protocol::{tonal_intervals, TrackAnalysis};
 
 /// How much tonal overlap a pair's measured evidence permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,16 +419,14 @@ pub(crate) fn local_keys(
         }
     }
     let edges = &edges[..dedup_len];
-    let cache_a = crate::memo::tonal_cache(a);
-    let cache_b = crate::memo::tonal_cache(b);
     let mut pieces = Vec::with_capacity(edges.len().saturating_sub(1));
     for edge in edges.windows(2) {
         let sa = ra.0 + (ra.1 - ra.0) * edge[0];
         let ea = ra.0 + (ra.1 - ra.0) * edge[1];
-        let (ka, ca) = tonal_harmonic_summary(a, cache_a.as_deref(), sa, ea);
+        let (ka, ca) = crate::memo::tonal_summary(a, sa, ea);
         let sb = rb.0 + (rb.1 - rb.0) * edge[0];
         let eb = rb.0 + (rb.1 - rb.0) * edge[1];
-        let (kb, cb) = tonal_harmonic_summary(b, cache_b.as_deref(), sb, eb);
+        let (kb, cb) = crate::memo::tonal_summary(b, sb, eb);
         let certainty = ca.min(cb);
         let interval = ka.zip(kb).and_then(|(a, b)| KeyInterval::new(a, b));
         pieces.push(Piece {

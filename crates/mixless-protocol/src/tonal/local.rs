@@ -8,6 +8,9 @@ pub struct TonalCache {
     // `(weighted_chroma, valid_seconds)` for each frame in `t.tonal_frames`.
     // `valid_seconds == 0.` marks an invalid/silent frame.
     frames: Vec<([f32; 12], f32)>,
+    // Pre-normalized `chroma[i] / sum` so partial boundary frames multiply by
+    // clipped seconds without recomputing `sum` or dividing 12 times.
+    unit: Vec<[f32; 12]>,
     monotonic: bool,
 }
 
@@ -17,28 +20,35 @@ impl TonalCache {
             .tonal_frames
             .windows(2)
             .all(|w| w[0].start_sec <= w[1].start_sec && w[0].end_sec <= w[1].end_sec);
-        let frames = t
-            .tonal_frames
-            .iter()
-            .map(|f| {
-                let seconds = (f.end_sec - f.start_sec).max(0.);
-                let sum = f.chroma.iter().sum::<f32>();
-                if seconds <= 0.
-                    || !sum.is_finite()
-                    || sum <= 1e-8
-                    || f.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
-                {
-                    ([0.; 12], 0.)
-                } else {
-                    let mut weighted = [0.; 12];
-                    for i in 0..12 {
-                        weighted[i] = f.chroma[i] / sum * seconds;
-                    }
-                    (weighted, seconds)
+        let mut frames = Vec::with_capacity(t.tonal_frames.len());
+        let mut unit = Vec::with_capacity(t.tonal_frames.len());
+        for f in &t.tonal_frames {
+            let seconds = (f.end_sec - f.start_sec).max(0.);
+            let sum = f.chroma.iter().sum::<f32>();
+            if seconds <= 0.
+                || !sum.is_finite()
+                || sum <= 1e-8
+                || f.chroma.iter().any(|v| !v.is_finite() || *v < 0.)
+            {
+                frames.push(([0.; 12], 0.));
+                unit.push([0.; 12]);
+            } else {
+                let mut u = [0.; 12];
+                let mut weighted = [0.; 12];
+                for i in 0..12 {
+                    let ui = f.chroma[i] / sum;
+                    u[i] = ui;
+                    weighted[i] = ui * seconds;
                 }
-            })
-            .collect();
-        Self { frames, monotonic }
+                frames.push((weighted, seconds));
+                unit.push(u);
+            }
+        }
+        Self {
+            frames,
+            unit,
+            monotonic,
+        }
     }
 }
 
@@ -85,17 +95,79 @@ pub fn tonal_harmonic_summary(
         let first = t.tonal_frames.partition_point(|f| f.end_sec <= start);
         let pre = cache.filter(|c| c.frames.len() == t.tonal_frames.len());
         if let Some(pre) = pre.filter(|c| c.monotonic) {
+            let add_cached =
+                |chroma: &mut [f32; 12], covered: &mut f32, idx: usize, s: f32, e: f32| {
+                    if pre.frames[idx].1 <= 0. {
+                        return;
+                    }
+                    let seconds = (e.min(end) - s.max(start)).max(0.);
+                    if seconds <= 0. {
+                        return;
+                    }
+                    *covered += seconds;
+                    let u = &pre.unit[idx];
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    {
+                        use std::arch::aarch64::*;
+                        // SAFETY: NEON is enabled on aarch64; `chroma` and `u` have 12 f32s.
+                        // `vmulq_f32` + `vaddq_f32` preserves exact `(c[i] / sum) * seconds`.
+                        unsafe {
+                            let sv = vdupq_n_f32(seconds);
+                            let c0 = vaddq_f32(
+                                vld1q_f32(chroma.as_ptr()),
+                                vmulq_f32(vld1q_f32(u.as_ptr()), sv),
+                            );
+                            let c1 = vaddq_f32(
+                                vld1q_f32(chroma.as_ptr().add(4)),
+                                vmulq_f32(vld1q_f32(u.as_ptr().add(4)), sv),
+                            );
+                            let c2 = vaddq_f32(
+                                vld1q_f32(chroma.as_ptr().add(8)),
+                                vmulq_f32(vld1q_f32(u.as_ptr().add(8)), sv),
+                            );
+                            vst1q_f32(chroma.as_mut_ptr(), c0);
+                            vst1q_f32(chroma.as_mut_ptr().add(4), c1);
+                            vst1q_f32(chroma.as_mut_ptr().add(8), c2);
+                        }
+                    }
+                    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                    for i in 0..12 {
+                        chroma[i] += u[i] * seconds;
+                    }
+                };
             let last = t.tonal_frames.partition_point(|f| f.start_sec < end);
             let mut inner_lo = first;
             while inner_lo < last && t.tonal_frames[inner_lo].start_sec < start {
                 let f = &t.tonal_frames[inner_lo];
-                add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+                add_cached(&mut chroma, &mut covered, inner_lo, f.start_sec, f.end_sec);
                 inner_lo += 1;
             }
             let mut inner_hi = last;
             while inner_hi > inner_lo && t.tonal_frames[inner_hi - 1].end_sec > end {
                 inner_hi -= 1;
             }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                use std::arch::aarch64::*;
+                // SAFETY: NEON is enabled on aarch64; `chroma` and each `w` have 12 initialized f32s.
+                // Invalid frames store `([0.; 12], 0.)`, so branchless lane-wise addition preserves
+                // the exact IEEE-754 left-to-right sum for every chroma bin and `covered`.
+                unsafe {
+                    let mut c0 = vld1q_f32(chroma.as_ptr());
+                    let mut c1 = vld1q_f32(chroma.as_ptr().add(4));
+                    let mut c2 = vld1q_f32(chroma.as_ptr().add(8));
+                    for &(ref w, sec) in &pre.frames[inner_lo..inner_hi] {
+                        covered += sec;
+                        c0 = vaddq_f32(c0, vld1q_f32(w.as_ptr()));
+                        c1 = vaddq_f32(c1, vld1q_f32(w.as_ptr().add(4)));
+                        c2 = vaddq_f32(c2, vld1q_f32(w.as_ptr().add(8)));
+                    }
+                    vst1q_f32(chroma.as_mut_ptr(), c0);
+                    vst1q_f32(chroma.as_mut_ptr().add(4), c1);
+                    vst1q_f32(chroma.as_mut_ptr().add(8), c2);
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
             for &(ref w, sec) in &pre.frames[inner_lo..inner_hi] {
                 if sec > 0. {
                     covered += sec;
@@ -104,8 +176,9 @@ pub fn tonal_harmonic_summary(
                     }
                 }
             }
-            for f in &t.tonal_frames[inner_hi..last] {
-                add(&mut chroma, &mut covered, f.start_sec, f.end_sec, &f.chroma);
+            for idx in inner_hi..last {
+                let f = &t.tonal_frames[idx];
+                add_cached(&mut chroma, &mut covered, idx, f.start_sec, f.end_sec);
             }
         } else {
             for (offset, f) in t.tonal_frames[first..]

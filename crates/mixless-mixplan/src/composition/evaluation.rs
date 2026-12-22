@@ -114,6 +114,9 @@ pub(super) fn choose(
         }
         Some(0.06 * (solo_muted_voice_bars - 0.5).max(0.))
     };
+    let prepared_peaks = super::arrival::PreparedPeaks::new(plan, ctx, reference, n);
+    let has_loops = plan.lanes.loop_a.is_some() || plan.lanes.loop_b.is_some();
+    let can_defer_lanes = !has_loops && n >= 2. && prepared_peaks.all_on_grid32;
     let eligible = |buffers: &super::render::Scratch, shape: &Shape| {
         crate::melody::preserved_for_shape(shape, plan, ctx, n)
             && (cfg!(feature = "trace")
@@ -121,52 +124,87 @@ pub(super) fn choose(
                     super::screening::rejects(&buffers.failures, shape, plan, ctx, n, g, reference)
                 }))
     };
-    let check_feasible =
-        |scratch: &mut MixPlan, buffers: &mut super::render::Scratch, shape: &Shape| -> bool {
-            if !eligible(buffers, shape) {
+    let check_feasible = |scratch: &mut Option<MixPlan>,
+                          buffers: &mut super::render::Scratch,
+                          shape: &Shape|
+     -> bool {
+        if !eligible(buffers, shape) {
+            return false;
+        }
+        if can_defer_lanes {
+            let Some(complete) =
+                super::render::render_projection(plan, frames, shape, &prepared, buffers)
+            else {
                 return false;
+            };
+            if complete {
+                return crate::level::routed::with_projection(
+                    plan,
+                    ctx.outgoing,
+                    ctx.incoming,
+                    Some(sources()),
+                    Some(buffers.projection.clone()),
+                    || {
+                        let overlap = crate::experience::overlap_with_reference(
+                            plan,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            reference,
+                        );
+                        if !manual && overlap < 1. {
+                            return false;
+                        }
+                        prepared_peaks.preserved(plan, ctx, reference)
+                            && crate::foreground::preserved_without_melody(
+                                plan,
+                                ctx,
+                                &buffers.projection,
+                                &mut buffers.failures,
+                            )
+                    },
+                );
             }
-            if super::render::apply_prepared_compact(scratch, frames, shape, &prepared, buffers)
-                .is_none()
-            {
-                return false;
-            }
-            crate::level::routed::with_projection(
-                scratch,
-                ctx.outgoing,
-                ctx.incoming,
-                Some(sources()),
-                Some(buffers.projection.clone()),
-                || {
-                    let overlap = crate::experience::overlap_with_reference(
+        }
+        let scratch = scratch.get_or_insert_with(|| plan.clone());
+        if super::render::apply_prepared_compact(scratch, frames, shape, &prepared, buffers)
+            .is_none()
+        {
+            return false;
+        }
+        crate::level::routed::with_projection(
+            scratch,
+            ctx.outgoing,
+            ctx.incoming,
+            Some(sources()),
+            Some(buffers.projection.clone()),
+            || {
+                let overlap = crate::experience::overlap_with_reference(
+                    scratch,
+                    ctx.outgoing,
+                    ctx.incoming,
+                    reference,
+                );
+                if !manual && overlap < 1. {
+                    return false;
+                }
+                if !prepared_peaks.preserved(scratch, ctx, reference)
+                    || !crate::foreground::preserved_without_melody(
                         scratch,
-                        ctx.outgoing,
-                        ctx.incoming,
-                        reference,
-                    );
-                    if !manual && overlap < 1. {
-                        return false;
-                    }
-                    if !super::arrival::preserved(scratch, ctx, reference)
-                        || !crate::foreground::preserved_without_melody(
-                            scratch,
-                            ctx,
-                            &buffers.projection,
-                            &mut buffers.failures,
-                        )
-                    {
-                        return false;
-                    }
-                    if (scratch.lanes.loop_a.is_some() || scratch.lanes.loop_b.is_some())
-                        && !crate::experience::genuine(scratch, ctx)
-                    {
-                        return false;
-                    }
-                    true
-                },
-            )
-        };
-    let measure = |scratch: &mut MixPlan,
+                        ctx,
+                        &buffers.projection,
+                        &mut buffers.failures,
+                    )
+                {
+                    return false;
+                }
+                if has_loops && !crate::experience::genuine(scratch, ctx) {
+                    return false;
+                }
+                true
+            },
+        )
+    };
+    let measure = |scratch: &mut Option<MixPlan>,
                    buffers: &mut super::render::Scratch,
                    candidate: &Candidate,
                    solo_mute_cost: f32,
@@ -175,6 +213,173 @@ pub(super) fn choose(
         if !eligible(buffers, &candidate.shape) {
             return Eval::Infeasible;
         }
+        if can_defer_lanes {
+            let Some(complete) = super::render::render_projection(
+                plan,
+                frames,
+                &candidate.shape,
+                &prepared,
+                buffers,
+            ) else {
+                return Eval::Infeasible;
+            };
+            if complete {
+                enum StageA {
+                    Done(Eval),
+                    NeedContinuity {
+                        overlap: f32,
+                        cost: f32,
+                        uncertainty: f32,
+                        arrival_debt: f32,
+                        body: f32,
+                    },
+                }
+                let stage_a = crate::level::routed::with_projection(
+                    plan,
+                    ctx.outgoing,
+                    ctx.incoming,
+                    Some(sources()),
+                    Some(buffers.projection.clone()),
+                    || {
+                        let overlap = crate::experience::overlap_with_reference(
+                            plan,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            reference,
+                        );
+                        if !manual && overlap < 1. {
+                            return StageA::Done(Eval::Infeasible);
+                        }
+                        let deduction = duration_reward(n) - duration_reward(overlap);
+                        let short_cost = super::short_blend_deficit(overlap, n, manual);
+                        let cost = candidate.base + deduction.max(0.) + short_cost + solo_mute_cost;
+                        if cost >= cost_cap || cost + arrival_loss >= cutoff {
+                            return StageA::Done(Eval::BudgetSkippedPreCheck);
+                        }
+                        if !prepared_peaks.preserved(plan, ctx, reference)
+                            || !crate::foreground::preserved_without_melody(
+                                plan,
+                                ctx,
+                                &buffers.projection,
+                                &mut buffers.failures,
+                            )
+                        {
+                            return StageA::Done(Eval::Infeasible);
+                        }
+                        let uncertainty = crate::foreground::uncertainty(plan, ctx);
+                        if cost + uncertainty + arrival_loss >= cutoff {
+                            return StageA::Done(Eval::FeasibleOverBudget);
+                        }
+                        let arrival_debt = crate::experience::arrival_debt(plan, ctx.incoming);
+                        if cost + uncertainty + arrival_debt + arrival_loss >= cutoff {
+                            return StageA::Done(Eval::FeasibleOverBudget);
+                        }
+                        if manual {
+                            let merit = cost + uncertainty + arrival_debt;
+                            return StageA::Done(if merit >= cutoff {
+                                Eval::FeasibleOverBudget
+                            } else {
+                                Eval::Better(
+                                    merit,
+                                    cost,
+                                    Metrics {
+                                        uncertainty,
+                                        arrival_debt,
+                                        loss_cost: None,
+                                        overlap,
+                                    },
+                                )
+                            });
+                        }
+                        let body = crate::energy::loss_cost_body(
+                            plan,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            reference,
+                            n,
+                        );
+                        if cost + uncertainty + arrival_debt + (body + arrival_loss) >= cutoff {
+                            return StageA::Done(Eval::FeasibleOverBudget);
+                        }
+                        if body >= 0.18 {
+                            let loss = body + arrival_loss;
+                            let merit = cost + uncertainty + arrival_debt + loss;
+                            return StageA::Done(if merit >= cutoff {
+                                Eval::FeasibleOverBudget
+                            } else {
+                                Eval::Better(
+                                    merit,
+                                    cost,
+                                    Metrics {
+                                        uncertainty,
+                                        arrival_debt,
+                                        loss_cost: Some(loss),
+                                        overlap,
+                                    },
+                                )
+                            });
+                        }
+                        StageA::NeedContinuity {
+                            overlap,
+                            cost,
+                            uncertainty,
+                            arrival_debt,
+                            body,
+                        }
+                    },
+                );
+                match stage_a {
+                    StageA::Done(eval) => return eval,
+                    StageA::NeedContinuity {
+                        overlap,
+                        cost,
+                        uncertainty,
+                        arrival_debt,
+                        body,
+                    } => {
+                        let scratch = scratch.get_or_insert_with(|| plan.clone());
+                        if super::render::apply_prepared_compact(
+                            scratch,
+                            frames,
+                            &candidate.shape,
+                            &prepared,
+                            buffers,
+                        )
+                        .is_none()
+                        {
+                            return Eval::Infeasible;
+                        }
+                        let gap = crate::level::routed::with_projection(
+                            scratch,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            Some(sources()),
+                            Some(buffers.projection.clone()),
+                            || {
+                                crate::experience::continuity(scratch, ctx.outgoing, ctx.incoming)
+                                    .map_or(0., |c| c.gap_cost())
+                            },
+                        );
+                        let loss = body.max(gap) + arrival_loss;
+                        let merit = cost + uncertainty + arrival_debt + loss;
+                        if merit >= cutoff {
+                            return Eval::FeasibleOverBudget;
+                        }
+                        return Eval::Better(
+                            merit,
+                            cost,
+                            Metrics {
+                                uncertainty,
+                                arrival_debt,
+                                loss_cost: Some(loss),
+                                overlap,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let scratch = scratch.get_or_insert_with(|| plan.clone());
         if super::render::apply_prepared_compact(
             scratch,
             frames,
@@ -211,7 +416,7 @@ pub(super) fn choose(
                 if cost >= cost_cap || cost + arrival_loss >= cutoff {
                     return Eval::BudgetSkippedPreCheck;
                 }
-                if !super::arrival::preserved(scratch, ctx, reference)
+                if !prepared_peaks.preserved(scratch, ctx, reference)
                     || !crate::foreground::preserved_without_melody(
                         scratch,
                         ctx,
@@ -221,9 +426,7 @@ pub(super) fn choose(
                 {
                     return Eval::Infeasible;
                 }
-                if (scratch.lanes.loop_a.is_some() || scratch.lanes.loop_b.is_some())
-                    && !crate::experience::genuine(scratch, ctx)
-                {
+                if has_loops && !crate::experience::genuine(scratch, ctx) {
                     return Eval::Infeasible;
                 }
                 let uncertainty = crate::foreground::uncertainty(scratch, ctx);
@@ -267,7 +470,7 @@ pub(super) fn choose(
             },
         )
     };
-    let evaluate_into = |scratch: &mut MixPlan,
+    let evaluate_into = |scratch: &mut Option<MixPlan>,
                          buffers: &mut super::render::Scratch,
                          candidate: &Candidate,
                          solo_mute_cost: f32,
@@ -340,7 +543,7 @@ pub(super) fn choose(
             }
             let end = (first + batch).min(jobs.len());
             let chunk = &jobs[first..end];
-            let run = |scratch: &mut MixPlan,
+            let run = |scratch: &mut Option<MixPlan>,
                        buffers: &mut super::render::Scratch,
                        j: Job,
                        bound: f32| {
@@ -357,12 +560,11 @@ pub(super) fn choose(
                 }
             };
             if cfg!(feature = "trace") || chunk.len() <= 8 || crate::order::parallel::busy() {
-                let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
                 for &j in chunk {
                     if j.lower >= ranked.bound {
                         continue;
                     }
-                    let result = run(scratch, &mut final_buffers, j, ranked.bound);
+                    let result = run(&mut serial_scratch, &mut final_buffers, j, ranked.bound);
                     accept(&mut ranked, j, result);
                 }
             } else {
@@ -370,7 +572,7 @@ pub(super) fn choose(
                 let size = chunk.len().div_ceil(workers).max(6);
                 let groups = crate::order::parallel::map(chunk.len().div_ceil(size), |i| {
                     evidence.run(|| {
-                        let mut scratch = plan.clone();
+                        let mut scratch: Option<MixPlan> = None;
                         let mut buffers = super::render::Scratch::default();
                         chunk[i * size..((i + 1) * size).min(chunk.len())]
                             .iter()
@@ -405,13 +607,14 @@ pub(super) fn choose(
             return Outcome::ExceededBudget;
         }
         if !budget_skipped.is_empty() {
-            let scratch = serial_scratch.get_or_insert_with(|| plan.clone());
             for idx in budget_skipped {
                 let candidate = &candidates[idx];
                 let feasible = match candidate.measured.get() {
                     Some(Measurement::Infeasible) => false,
                     Some(_) => true,
-                    None => check_feasible(scratch, &mut final_buffers, &candidate.shape),
+                    None => {
+                        check_feasible(&mut serial_scratch, &mut final_buffers, &candidate.shape)
+                    }
                 };
                 if feasible {
                     return Outcome::ExceededBudget;

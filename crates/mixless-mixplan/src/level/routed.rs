@@ -202,6 +202,7 @@ pub(crate) struct Projection {
     first: usize,
     n_steps: usize,
     has_neutral_prefix: bool,
+    complete: bool,
     suffix_first: usize,
     suffix_knot: Option<Knot>,
     knot_zero: Option<Knot>,
@@ -213,7 +214,7 @@ pub(crate) struct Projection {
     rows: Vec<Knot>,
 }
 
-const NEUTRAL_PREFIX_KNOT: Knot = Knot {
+pub(crate) const NEUTRAL_PREFIX_KNOT: Knot = Knot {
     route: crate::part_routing::Routing {
         crossfader: -1.,
         gain_db: 0.,
@@ -263,6 +264,7 @@ impl Projection {
         self.first = 0;
         self.n_steps = (n * 32.).round() as usize;
         self.has_neutral_prefix = has_neutral_prefix;
+        self.complete = true;
         self.suffix_first = usize::MAX;
         self.suffix_knot = None;
         self.knot_zero = None;
@@ -271,6 +273,31 @@ impl Projection {
         self.xf_neg1_end = None;
         self.xf_pos1_start = None;
         self.has_xf_edges = false;
+    }
+
+    #[inline]
+    pub fn set_incomplete(&mut self) {
+        self.complete = false;
+    }
+
+    /// True when every `1/32`-bar grid point in `0..=n` (plus `launch`) is
+    /// covered without any displaced-knot hole, so projection-only screening
+    /// gates cannot fall back to reading the 19 control polylines.
+    #[inline]
+    pub fn is_complete(&self, launch: f32) -> bool {
+        if !self.complete || self.knot_zero.is_none() || self.knot_end.is_none() {
+            return false;
+        }
+        if !self.has_neutral_prefix && self.first != 1 && self.n_steps > 1 {
+            return false;
+        }
+        let tail_ok = if self.rows.is_empty() {
+            self.n_steps <= 1 || (self.has_neutral_prefix && self.suffix_first <= self.n_steps)
+        } else {
+            let covered_end = self.first + self.rows.len();
+            covered_end >= self.n_steps || covered_end >= self.suffix_first
+        };
+        tail_ok && self.get_any(launch).is_some()
     }
 
     #[inline]
@@ -329,7 +356,37 @@ impl Projection {
         // substitute a neighbouring control or extrapolate over that hole.
         if i == self.first + self.rows.len() {
             self.rows.push(knot);
+        } else {
+            self.complete = false;
         }
+    }
+
+    #[inline(always)]
+    pub fn get_step32(&self, i: usize) -> Option<(&Knot, bool)> {
+        if i == 0 {
+            return self.knot_zero.as_ref().map(|k| (k, false));
+        }
+        if i == self.n_steps {
+            return self.knot_end.as_ref().map(|k| (k, self.end_is_interior));
+        }
+        if i >= self.n_steps {
+            return None;
+        }
+        if !self.rows.is_empty() {
+            if let Some(k) = self.rows.get(i.wrapping_sub(self.first)) {
+                return Some((k, true));
+            }
+        }
+        if self.has_neutral_prefix
+            && (self.rows.is_empty() || i < self.first)
+            && i < self.suffix_first
+        {
+            return Some((&NEUTRAL_PREFIX_KNOT, true));
+        }
+        if i >= self.suffix_first {
+            return self.suffix_knot.as_ref().map(|k| (k, true));
+        }
+        None
     }
 
     #[inline]
@@ -339,21 +396,7 @@ impl Projection {
         if i as f32 != step || i == 0 || i >= self.n_steps {
             return None;
         }
-        if !self.rows.is_empty() {
-            if let Some(k) = self.rows.get(i.wrapping_sub(self.first)) {
-                return Some(k);
-            }
-        }
-        if self.has_neutral_prefix
-            && (self.rows.is_empty() || i < self.first)
-            && i < self.suffix_first
-        {
-            return Some(&NEUTRAL_PREFIX_KNOT);
-        }
-        if i >= self.suffix_first {
-            return self.suffix_knot.as_ref();
-        }
-        None
+        self.get_step32(i).map(|(k, _)| k)
     }
 
     /// Look up any `1/32`-bar grid point including `u == 0.` and `u == n`,
@@ -366,13 +409,7 @@ impl Projection {
         if i as f32 != step {
             return None;
         }
-        if i == 0 {
-            return self.knot_zero.as_ref().map(|k| (k, false));
-        }
-        if i == self.n_steps {
-            return self.knot_end.as_ref().map(|k| (k, self.end_is_interior));
-        }
-        self.get(u).map(|k| (k, true))
+        self.get_step32(i)
     }
 }
 
@@ -566,6 +603,159 @@ pub(crate) fn source_unmixed_pair_rt(
     })
 }
 
+pub(super) struct Session<'a> {
+    cache: &'a mut Cache,
+}
+
+impl Session<'_> {
+    #[inline]
+    pub(super) fn unmixed_a_at_slot(&self, slot: usize) -> Option<f32> {
+        self.cache.sources.as_ref()?.unmixed_a.get(slot).copied()
+    }
+
+    #[inline]
+    pub(super) fn eval_foreground_slot(
+        &mut self,
+        p: &MixPlan,
+        slot: usize,
+        u: f32,
+        compute_controls: impl FnOnce(&mut [usize; 23], Option<[SourceDeck; 2]>) -> Controls,
+        apply: impl FnOnce(
+            &Controls,
+            Option<[f32; 2]>,
+            Option<&[Option<Arc<super::evidence::TrackPower>>; 2]>,
+        ) -> Foreground,
+    ) -> Foreground {
+        let cache = &mut *self.cache;
+        if slot < cache.grid_len {
+            let entry = &cache.grid[slot];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.foreground {
+                    return v;
+                }
+            }
+            let controls = if entry.gen == cache.gen {
+                entry.controls
+            } else {
+                None
+            };
+            let controls = match controls {
+                Some(c) => c,
+                None => {
+                    let pre = cache
+                        .sources
+                        .as_ref()
+                        .and_then(|s| s.slots.get(slot).copied());
+                    let c = match (
+                        pre,
+                        cache
+                            .projection
+                            .as_ref()
+                            .and_then(|grid| grid.get_step32(slot * 2)),
+                    ) {
+                        (Some(src), Some((row, interior))) => {
+                            super::projected_controls(p, u, row, interior, src)
+                        }
+                        _ => compute_controls(&mut cache.hints, pre),
+                    };
+                    cache.slot(slot).controls = Some(c);
+                    c
+                }
+            };
+            let (pre_raw, powers) = match cache.sources.as_ref() {
+                Some(s) => (s.raw_fg.get(slot).copied(), Some(&s.powers)),
+                None => (None, None),
+            };
+            let value = apply(&controls, pre_raw, powers);
+            cache.slot(slot).foreground = Some(value);
+            value
+        } else {
+            let controls = compute_controls(&mut cache.hints, None);
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            apply(&controls, None, powers)
+        }
+    }
+
+    #[inline]
+    pub(super) fn eval_full_slot(
+        &mut self,
+        p: &MixPlan,
+        slot: usize,
+        u: f32,
+        compute_controls: impl FnOnce(&mut [usize; 23], Option<[SourceDeck; 2]>) -> Controls,
+        apply: impl FnOnce(
+            &Controls,
+            Option<&[Option<Arc<super::evidence::TrackPower>>; 2]>,
+        ) -> [f32; 2],
+    ) -> [f32; 2] {
+        let cache = &mut *self.cache;
+        if slot < cache.grid_len {
+            let entry = &cache.grid[slot];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.full {
+                    return v;
+                }
+            }
+            let controls = if entry.gen == cache.gen {
+                entry.controls
+            } else {
+                None
+            };
+            let controls = match controls {
+                Some(c) => c,
+                None => {
+                    let pre = cache
+                        .sources
+                        .as_ref()
+                        .and_then(|s| s.slots.get(slot).copied());
+                    let c = match (
+                        pre,
+                        cache
+                            .projection
+                            .as_ref()
+                            .and_then(|grid| grid.get_step32(slot * 2)),
+                    ) {
+                        (Some(src), Some((row, interior))) => {
+                            super::projected_controls(p, u, row, interior, src)
+                        }
+                        _ => compute_controls(&mut cache.hints, pre),
+                    };
+                    cache.slot(slot).controls = Some(c);
+                    c
+                }
+            };
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            let value = apply(&controls, powers);
+            cache.slot(slot).full = Some(value);
+            value
+        } else {
+            let controls = compute_controls(&mut cache.hints, None);
+            let powers = cache.sources.as_ref().map(|s| &s.powers);
+            apply(&controls, powers)
+        }
+    }
+}
+
+/// Borrow the active thread-local `Cache` once across a full grid sweep,
+/// avoiding hundreds of per-sample TLS lookups and `RefCell` borrows.
+pub(super) fn with_session<T>(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    f: impl FnOnce(Option<Session<'_>>) -> T,
+) -> T {
+    let id = identity(p, a, b);
+    CURRENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(cache) = borrow.as_mut().filter(|c| c.identity == id) {
+            f(Some(Session { cache }))
+        } else {
+            drop(borrow);
+            f(None)
+        }
+    })
+}
+
 pub(super) fn eval_full(
     p: &MixPlan,
     a: &TrackAnalysis,
@@ -625,7 +815,40 @@ pub(super) fn eval_full(
             let controls = match cache.extra.get(&bits).and_then(|s| s.controls) {
                 Some(c) => c,
                 None => {
-                    let c = compute_controls(&mut cache.hints, None);
+                    let c = match cache.projection.as_ref().and_then(|grid| grid.get_any(u)) {
+                        Some((row, interior)) => {
+                            let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
+                            let d0 = if !p.outgoing_source.nodes.is_empty() && (1. - x) > 0. {
+                                let s = crate::cursor::sample_with_hint(
+                                    &p.outgoing_source,
+                                    &mut cache.hints[1],
+                                    u,
+                                );
+                                let (idx, cnt) =
+                                    super::evidence::nearby_indices(a, s).unwrap_or(([0; 4], 0));
+                                (s, idx, cnt)
+                            } else {
+                                (0., [0; 4], 0)
+                            };
+                            let d1 = if !p.incoming_source.nodes.is_empty()
+                                && u + 0.0001 >= p.incoming_start_bar
+                                && x > 0.
+                            {
+                                let s = crate::cursor::sample_with_hint(
+                                    &p.incoming_source,
+                                    &mut cache.hints[12],
+                                    u,
+                                );
+                                let (idx, cnt) =
+                                    super::evidence::nearby_indices(b, s).unwrap_or(([0; 4], 0));
+                                (s, idx, cnt)
+                            } else {
+                                (0., [0; 4], 0)
+                            };
+                            super::projected_controls(p, u, row, interior, [d0, d1])
+                        }
+                        None => compute_controls(&mut cache.hints, None),
+                    };
                     if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
                         cache.extra.clear();
                     }
@@ -707,7 +930,40 @@ pub(super) fn eval_foreground(
             let controls = match cache.extra.get(&bits).and_then(|s| s.controls) {
                 Some(c) => c,
                 None => {
-                    let c = compute_controls(&mut cache.hints, None);
+                    let c = match cache.projection.as_ref().and_then(|grid| grid.get_any(u)) {
+                        Some((row, interior)) => {
+                            let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
+                            let d0 = if !p.outgoing_source.nodes.is_empty() && (1. - x) > 0. {
+                                let s = crate::cursor::sample_with_hint(
+                                    &p.outgoing_source,
+                                    &mut cache.hints[1],
+                                    u,
+                                );
+                                let (idx, cnt) =
+                                    super::evidence::nearby_indices(a, s).unwrap_or(([0; 4], 0));
+                                (s, idx, cnt)
+                            } else {
+                                (0., [0; 4], 0)
+                            };
+                            let d1 = if !p.incoming_source.nodes.is_empty()
+                                && u + 0.0001 >= p.incoming_start_bar
+                                && x > 0.
+                            {
+                                let s = crate::cursor::sample_with_hint(
+                                    &p.incoming_source,
+                                    &mut cache.hints[12],
+                                    u,
+                                );
+                                let (idx, cnt) =
+                                    super::evidence::nearby_indices(b, s).unwrap_or(([0; 4], 0));
+                                (s, idx, cnt)
+                            } else {
+                                (0., [0; 4], 0)
+                            };
+                            super::projected_controls(p, u, row, interior, [d0, d1])
+                        }
+                        None => compute_controls(&mut cache.hints, None),
+                    };
                     if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
                         cache.extra.clear();
                     }
