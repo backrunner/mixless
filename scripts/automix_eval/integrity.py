@@ -7,6 +7,7 @@ has become silent. Missing evidence is unknown, not a perfect score.
 from bisect import bisect_right
 import math
 from .signal import Plan
+from .power import backing_mid_high
 from .instrument_notes import observe as observe_notes
 
 
@@ -48,11 +49,11 @@ def source_wall(plan, side, source):
     return plan.source_wall(side, source)
 
 
-def sustained_instruments(track):
+def sustained_instruments(track, stem='instruments'):
     """Held-note evidence, not inferred melodic sentence boundaries."""
     notes = sorted((n['start_sec'], n['end_sec'])
                    for n in (track.data.get('stems') or {}).get('notes', [])
-                   if n['stem'] == 'instruments' and n['confidence'] >= .5
+                   if n['stem'] == stem and n['confidence'] >= .5
                    and n['end_sec'] - n['start_sec'] >= pulse(track))
     spans = []
     for start, end in notes:
@@ -119,9 +120,11 @@ def evaluate(data, tracks, previous=None, gap_scale=1):
         found, unknown = phrase_events(plan, track, side, vocal_phrases(track, gap_scale), (0,), previous_plan)
         events.extend(found)
         unknown_phrases += unknown
-        found, unknown = phrase_events(plan, track, side, sustained_instruments(track), (2, 3), previous_plan)
-        melody_events.extend(found)
-        unknown_phrases += unknown
+        groups = [('instruments', (2,)), ('bass', (3,)), ('keys', (4,))] if track.six else [('instruments', (2, 3))]
+        for stem, parts in groups:
+            found, unknown = phrase_events(plan, track, side, sustained_instruments(track, stem), parts, previous_plan)
+            melody_events.extend(found)
+            unknown_phrases += unknown
         found, unknown = observe_notes(plan, track, side, pulse(track), previous_plan)
         note_events.extend(found)
         unknown_notes += unknown
@@ -136,8 +139,8 @@ def evaluate(data, tracks, previous=None, gap_scale=1):
             old = None
             continue
         observed += dt
-        raw = [sum(d['raw']['power'][2][1:]) if d['raw'] else 0 for d in decks]
-        heard = [sum(d['heard'][2][1:]) if d['heard'] else 0 for d in decks]
+        raw = [backing_mid_high(d['raw']['power']) if d['raw'] else 0 for d in decks]
+        heard = [backing_mid_high(d['heard']) if d['heard'] else 0 for d in decks]
         voice = sum(sum(d['heard'][0]) for d in decks if d['heard'])
         available = max((v for v, d in zip(raw, decks) if d['playing']), default=0)
         if 0 <= wall < plan.mix_end:

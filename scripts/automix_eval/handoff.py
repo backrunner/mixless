@@ -1,6 +1,5 @@
 """Descriptive handoff measurements. None is a musical-quality verdict."""
-def power(bands):
-    return sum(map(sum, bands)) if bands is not None else None
+from .power import tonal_parts
 
 
 def active_source(track, threshold):
@@ -8,7 +7,7 @@ def active_source(track, threshold):
     if threshold in cache:
         return cache[threshold]
     active = [(f['start_sec'], min(f['end_sec'], track.duration))
-              for f, bands in zip(track.frames, track.powers) if power(bands) > threshold]
+              for f, level in zip(track.frames, track.totals) if level > threshold]
     missing = 0.
     end = active[-1][1] if active else None
     if end is not None:
@@ -51,7 +50,7 @@ def summarize(plan, rows, threshold):
     for row in rows:
         wall, dt, decks = row['wall'], row['dt'], row['decks']
         for side, d in enumerate(decks):
-            value = power(d['heard'])
+            value = d['level']
             sounding = value is not None and value > threshold and d['playing']
             per_side[side].append((wall - dt / 2, wall + dt / 2, sounding))
             if sounding:
@@ -60,13 +59,13 @@ def summarize(plan, rows, threshold):
                 elif side and first_b is None:
                     first_b = {'wall_seconds': wall, 'source_seconds': d['source']}
             if not side and d['playing'] and d['heard'] and wall < duration:
-                tonal = sum(sum(d['heard'][part]) for part in (0, 2, 3))
+                tonal = sum(sum(d['heard'][part]) for part in tonal_parts(d['heard']))
                 if tonal > threshold:
                     last_tonal = {'wall_seconds': wall, 'source_seconds': d['source']}
         lo, hi = max(0., wall - dt / 2), min(duration, wall + dt / 2)
         if hi <= lo:
             continue
-        values = [power(d['heard']) for d in decks]
+        values = [d['level'] for d in decks]
         state = (False if not all(d['playing'] for d in decks) else
                  None if any(v is None for v in values) else all(v > threshold for v in values))
         bars = plan.inverse.at(hi) - plan.inverse.at(lo)

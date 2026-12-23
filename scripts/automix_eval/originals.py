@@ -30,6 +30,10 @@ def active(row):
     return row is not None and row[0] > -70 and row[1] is not None
 
 
+def _mean_gain(gains):
+    return max(0., sum(map(sum, gains)) / (3 * len(gains)))
+
+
 def deck_gains(plan, profile, step=.05):
     """Broadband dry routing power gains per 400 ms master window."""
     if plan is None or plan.unsupported:
@@ -51,18 +55,15 @@ def deck_gains(plan, profile, step=.05):
                 if not d['playing']:
                     pair.append(0.)
                     continue
-                raw = sum(map(sum, d['raw']['power'])) if d['raw'] else 0.
+                raw = d['raw']['total'] if d['raw'] else 0.
                 if raw > 1e-9 and d['heard'] is not None:
-                    pair.append(max(0., sum(map(sum, d['heard'])) / raw))
+                    pair.append(max(0., d['level'] / raw))
                 else:
-                    pair.append(max(0., sum(map(sum, d['gains'])) / 12.))
+                    pair.append(_mean_gain(d['gains']))
             point_gains.append((pair[0], pair[1]))
         else:
             u = plan.inverse.at(wall)
-            point_gains.append(tuple(
-                max(0., sum(map(sum, plan.control_gains(side, wall, u))) / 12.)
-                for side in (0, 1)
-            ))
+            point_gains.append(tuple(_mean_gain(plan.control_gains(side, wall, u)) for side in (0, 1)))
     n = len(point_gains)
     smoothed = []
     for i in range(n):

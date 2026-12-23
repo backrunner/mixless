@@ -11,7 +11,7 @@ import math
 
 def observe(plan, track, side, pulse, previous=None):
     notes = [n for n in (track.data.get('stems') or {}).get('notes', [])
-             if n['stem'] == 'instruments' and n['confidence'] >= .5
+             if n['stem'] in (('instruments', 'bass', 'keys') if track.six else ('instruments',)) and n['confidence'] >= .5
              and all(math.isfinite(n[k]) for k in ('start_sec', 'end_sec'))
              and n['end_sec'] > n['start_sec']]
     start = plan.data['t_in_b' if side else 't_in_a']
@@ -35,17 +35,19 @@ def observe(plan, track, side, pulse, previous=None):
                 values = []
                 break
             bands = track.powers[at]
-            raw = sum(bands[2]) + sum(bands[3])
+            parts = ({'instruments': (2,), 'bass': (3,), 'keys': (4,)}[note['stem']]
+                     if track.six else (2, 3))
+            raw = sum(sum(bands[p]) for p in parts)
             if raw < .002:
                 values = []
                 break
             _, decks = context.at(wall)
             gains = decks[deck]['gains']
-            # The analysis groups bass with instruments. This is measured
+            # Only the legacy analysis groups bass with instruments. This is
             # tonal-lane audibility, not isolated MIDI-note energy.
-            values.append(sum(p*g for part in (2, 3)
+            values.append(sum(p*g for part in parts
                               for p, g in zip(bands[part], gains[part])) / raw)
-            heard = sum(sum(d['heard'][part]) for d in decks if d['heard'] for part in range(4))
+            heard = sum(sum(d['heard'][part]) for d in decks if d['heard'] for part in range(len(d['heard'])))
             heard_shares.append(raw * values[-1] / max(1e-12, heard))
         if not values:
             unknown += 1
@@ -61,7 +63,7 @@ def observe(plan, track, side, pulse, previous=None):
         speed = max(abs(b-a) / max(1e-6, (hi-lo)*(y-x)/pulse)
                     for a,b,x,y in zip(relative, relative[1:], fractions, fractions[1:]))
         events.append({'side': side, 'source_start': lo, 'source_end': hi,
-                       'midi': note.get('midi'), 'confidence': note['confidence'],
+                       'stem': note['stem'], 'midi': note.get('midi'), 'confidence': note['confidence'],
                        'hidden_attack': hidden_attack,
                        'attenuated_release': attenuated_release,
                        'duration_pulses': (hi-lo)/pulse,

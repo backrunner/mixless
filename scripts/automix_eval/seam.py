@@ -6,7 +6,7 @@ from math import sqrt
 from .originals import active
 from .output import HALF, STEP
 from .realism import LIMITS
-from .signal import stem_powers
+from .power import projected, stem_powers
 
 VERSION = 1
 RADIUS = HALF * STEP  # Half a 400 ms master window.
@@ -50,13 +50,14 @@ def _attack(plan, incoming, first, offset):
     if i < 0 or sec >= frames[i]['end_sec']:
         return None
     powers = stem_powers(frames[i])
-    total = sum(map(sum, powers))
+    matrix = frames[i].get('power')
+    total = projected(matrix, powers)
     if total <= 0:
         return None
 
     def gain(wall):
         controls = plan.control_gains(1, wall, plan.inverse.at(wall))
-        heard = sum(p * g for part, gains in zip(powers, controls) for p, g in zip(part, gains))
+        heard = projected(matrix, powers, controls)
         return sqrt(heard / total)
 
     # Sample automation every 10 ms. The first-heard time is still only

@@ -19,7 +19,7 @@ assumption except the reference shares. None of this is listening acceptance.
 import math
 from .signal import Plan
 
-VERSION = 3
+VERSION = 4
 
 # Kim, Choi, Sacks, Yang, Nam: "A Computational Analysis of Real-World DJ Mixes
 # using Mix-To-Track Subsequence Alignment", ISMIR 2020 (arXiv:2008.10267),
@@ -69,7 +69,7 @@ def heard_states(plan, audible):
                 continue
             # Loops misplace the source; their controls still say what is open.
             if deck['heard'] is not None and not plan.unsupported:
-                on = sum(map(sum, deck['heard'])) > audible
+                on = deck['level'] > audible
             else:
                 on = max(map(max, deck['gains'])) > audible
             if on:
@@ -190,6 +190,12 @@ def checks(pair, level, tempo, pitch, settled, ended):
     else:
         result['vocals'] = None if voice is None or not known or partial else True
     energy = exposure(metrics['peak_deficit_db'], level['energy_db'], LIMITS['energy'])
+    landing = pair.get('drop_landing')
+    if landing and energy is not False:
+        if landing['status'] != 'observed':
+            energy = None
+        elif landing['deficit'] >= float(level['energy_db']):
+            energy = False
     # A cut replaces the outgoing tonal parts at once by definition. Only the
     # strict level holds that against it; the deficit and gap screens still apply.
     abrupt = known and integrity['abrupt_tonal_loss'] > .5 and (level['abrupt_cut'] or not pair['cut'])

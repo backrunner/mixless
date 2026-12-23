@@ -121,7 +121,7 @@ class ReferenceTests(unittest.TestCase):
         h = args[0]['runs'][0]['pairs'][0]['handoff']
         h['heard_runs_wall_seconds'] = [[[-1, 8]], [[0, 9]]]
         new = evaluate_set_naturalness(*args)
-        self.assertEqual(new['version'], 5)
+        self.assertEqual(new['version'], 6)
         self.assertEqual(new['quality']['summary']['source_attribution']['compared'], 1)
         self.assertEqual(new['quality']['transitions'][0]['unadjusted_output'],
                          old['quality']['transitions'][0]['output'])

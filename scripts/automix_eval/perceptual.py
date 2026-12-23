@@ -1,7 +1,7 @@
 """Natural-listening perceptual & Live-DJ craft benchmark built atop automix_eval.
 
 Combines:
-1. Existing observer v9 + realism v3 metrics (preserved intact for non-regression).
+1. Observer v10 and realism v4 metrics.
 2. Rendered-PCM psychoacoustic measurements produced by `perceptual-bench`
    (K-weighted momentary/short-term LUFS continuity, 7-band spectral balance &
    mud/vocal masking, PCM anti-flam coherence & punch retention, control-to-audio
@@ -17,7 +17,7 @@ from collections import Counter
 import math
 from . import quality, seam
 
-VERSION = 5
+VERSION = 6
 
 
 def _clamp01(value):
@@ -278,7 +278,7 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
     realism = run['realism']
     realism_score = realism.get('score')
 
-    # Axis 3: Musical & Harmonic Integrity (anchored directly to existing observer v9 / realism v3)
+    # Keep the legacy axis name while reporting the current observer score.
     levels_default = realism['levels']['default']
     check_dev = levels_default.get('by_check') or {}
     scored = len(plans) - realism.get('unscored_transitions', 0)

@@ -3,7 +3,7 @@ from collections import Counter
 from statistics import mean
 import re
 
-from . import content, originals, output, progression, seam
+from . import content, drop, originals, output, progression, seam
 from .signal import Plan, Track
 
 AXES = ('spectral_naturalness', 'level_continuity', 'output_naturalness',
@@ -13,7 +13,7 @@ CONTENT_AXES = ('content_fit', 'quality_before_content')
 
 def _score_row(pcm, pair, data, tracks, incoming, sources):
     source_aware = incoming is not None
-    plan = Plan(data, sources if source_aware else tracks)
+    plan = Plan(data, sources if source_aware or data.get('six_stem_mix') else tracks)
     original = output.measure(pcm['profile'], pcm['overlap_seconds'])
     audio = original
     if source_aware:
@@ -25,7 +25,8 @@ def _score_row(pcm, pair, data, tracks, incoming, sources):
         audio = output.measure(pcm['profile'], pcm['overlap_seconds'],
                                source_aware=True, timing=timing if complete else None,
                                gains=gains)
-    match = progression.measure(plan, pair, tracks, source_aware=source_aware)
+    landing = drop.measure(plan, pcm['profile']) if source_aware else pair.get('drop_landing')
+    match = progression.measure(plan, pair, tracks, source_aware=source_aware, landing_fit=landing)
     # These checks need separated material. Keep measured exposure and missing
     # time visible even for an otherwise smooth mix or a transition with FX.
     harmony = pair['metrics']['tonal_roughness']
@@ -46,6 +47,7 @@ def _score_row(pcm, pair, data, tracks, incoming, sources):
         'transition_quality': None,
         'output': audio, 'progression': match,
         **({'unadjusted_output': original} if source_aware else {}),
+        **({'drop_landing': landing} if landing is not None else {}),
         'source_controls': pcm['profile']['source'],
         'review': {
             'deviating': checks['deviating'], 'unknown': checks['unknown'],
@@ -159,6 +161,7 @@ def evaluate(pcm, plans, analyses, pairs):
     tracks = {a['track_id']: progression.Arrangement(a) for a in analyses}
     if len(tracks) != len(analyses):
         raise ValueError('Expected one reference analysis per track')
+    lookup = {a['track_id']: a for a in analyses}
     rows = []
     sources = {}
     for i, (t, pair, plan) in enumerate(zip(pcm['transitions'], pairs, plans)):
@@ -167,10 +170,9 @@ def evaluate(pcm, plans, analyses, pairs):
             raise ValueError(f'Unmatched transition at index {i}')
         if source_aware and t['pair'] != [a['track_id'] for a in analyses[i:i + 2]]:
             raise ValueError('Originals require playback-ordered analyses')
-        if source_aware:
+        if source_aware or plan.get('six_stem_mix'):
             # Reuse B when it becomes A without retaining an entire set of stem frames.
-            sources = {a['track_id']: sources.get(a['track_id']) or _source(a)
-                       for a in analyses[i:i + 2]}
+            sources = {tid: sources.get(tid) or _source(lookup[tid]) for tid in t['pair']}
         rows.append(_score_row(t, pair, plan, tracks, analyses[i + 1] if source_aware else None, sources))
     return {'summary': summarize(rows), 'transitions': rows,
             **({'source_blake3': hashes, 'source_hashes_checked': pcm.get('source_hashes_checked', False)}
@@ -194,7 +196,8 @@ def compare(before, after, tolerance, *, pair_tolerance=None):
         raise ValueError('Re-score with matching seam review versions')
     if before.get('source_blake3') != after.get('source_blake3'):
         raise ValueError('Use identical source recordings for comparison')
-    if (before['analyses_sha256'] != after['analyses_sha256']
+    if (before.get('reference_sha256', before['analyses_sha256'])
+            != after.get('reference_sha256', after['analyses_sha256'])
             or [(r['index'], r['pair']) for r in left] != [(r['index'], r['pair']) for r in right]):
         raise ValueError('Use the same reference analysis and ordered pairs for both renders')
     flags = []

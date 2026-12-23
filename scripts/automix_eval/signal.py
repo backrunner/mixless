@@ -2,24 +2,12 @@
 from bisect import bisect_right
 import math
 
+from .power import power, projected, stem_powers
+
 
 def quantile(values, q):
     values = sorted(values)
     return values[min(len(values) - 1, int(q * (len(values) - 1)))] if values else None
-
-
-def power(db):
-    return 0.0 if db <= -90 else 10 ** (db / 10)
-
-
-def stem_powers(frame, reference=1.):
-    """Map three measured sources to four mixer lanes, using instrument lows for bass."""
-    parts = [[0.0] * 3 for _ in range(4)]
-    for stem in range(3):
-        for band in range(3):
-            part = 3 if stem == 2 and band == 0 else stem
-            parts[part][band] = power(frame['band_db'][stem][band]) / reference
-    return parts
 
 
 class Curve:
@@ -61,6 +49,9 @@ class Track:
         self.id = data['track_id']
         self.duration = data['duration_sec']
         self.frames = (data.get('stems') or {}).get('frames', [])
+        self.six = (data.get('stems') or {}).get('version') == 3
+        if any((f.get('power') is not None) != self.six for f in self.frames):
+            raise ValueError('Inconsistent stem layout or missing six-stem power matrix')
         self.starts = [f['start_sec'] for f in self.frames]
         self.beats = data['tempo']['beats']
         self.confidence = data['tempo'].get('pulse_confidence', [])
@@ -70,22 +61,25 @@ class Track:
         self.notes = [n for n in all_notes if n['stem'] == 'vocals' and n['confidence'] >= .5]
         self.note_starts = sorted(n['start_sec'] for n in self.notes)
         self.note_ends = sorted(n['end_sec'] for n in self.notes)
-        self.chroma = [[[0.0] * 12 for _ in range(2)] for _ in self.frames]
+        groups = ('vocals', 'instruments', 'bass', 'keys') if self.six else ('vocals', 'instruments')
+        self.chroma = [[[0.0] * 12 for _ in groups] for _ in self.frames]
         for note in all_notes:
-            if note['stem'] not in ('vocals', 'instruments') or 'midi' not in note:
+            if note['stem'] not in groups or 'midi' not in note:
                 continue
-            group = 0 if note['stem'] == 'vocals' else 1
+            group = groups.index(note['stem'])
             lo = max(0, bisect_right(self.starts, note['start_sec']) - 1)
             hi = bisect_right(self.starts, note['end_sec'])
             for i in range(lo, hi):
                 f = self.frames[i]
                 covered = max(0, min(note['end_sec'], f['end_sec']) - max(note['start_sec'], f['start_sec']))
                 self.chroma[i][group][note['midi'] % 12] += note['confidence'] * covered
-        totals = [sum(power(db) for band in f['band_db'] for db in band) for f in self.frames]
+        lanes = [stem_powers(f) for f in self.frames]
+        totals = [projected(f.get('power'), parts) for f, parts in zip(self.frames, lanes)]
         floor = max(totals, default=0) * .001
         active = [v for v in totals if v > floor]
         self.reference = max(quantile(active, .75) or 0, 1e-12)
-        self.powers = [stem_powers(f, self.reference) for f in self.frames]
+        self.totals = [v / self.reference for v in totals]
+        self.powers = [[[p / self.reference for p in lane] for lane in parts] for parts in lanes]
         self.onsets = [0.0]
         for f in self.frames:
             self.onsets.append(self.onsets[-1] + max(0, f['onset'][2]))
@@ -99,7 +93,7 @@ class Track:
         lo = bisect_right(self.starts, sec - .5)
         hi = min(len(self.frames), bisect_right(self.starts, sec + .5))
         rhythmic_instruments = self.onsets[hi] - self.onsets[lo] > 1e-6
-        return {'power': self.powers[i], 'chroma': self.chroma[i],
+        return {'power': self.powers[i], 'total': self.totals[i], 'matrix': f.get('power'), 'chroma': self.chroma[i],
                 'voice': f['vocal_activity'] >= .35 or held,
                 'drum_onset': f['onset'][1],
                 'rhythmic_instruments': rhythmic_instruments}
@@ -143,7 +137,9 @@ def heard_chroma(deck):
     """Do not let a muted vocal's notes certify the remaining instruments."""
     if not deck['raw'] or not deck['heard']:
         return None
-    weights = (sum(deck['heard'][0]), sum(deck['heard'][2]) + sum(deck['heard'][3]))
+    lanes = deck['heard']
+    weights = ([sum(lanes[i]) for i in (0, 2, 3, 4)] if len(lanes) == 6
+               else (sum(lanes[0]), sum(lanes[2]) + sum(lanes[3])))
     mixed = [0.0] * 12
     known = 0.0
     for notes, weight in zip(deck['raw']['chroma'], weights):
@@ -195,8 +191,21 @@ class Plan:
             self.mix_bar = max(self.mix_bar, self.sources[0].x[-1])
         self.mix_end = self.clock.at(self.mix_bar)
         self.curves = []
+        six = data.get('six_stem_mix')
+        four = data.get('stem_mix')
+        if six and four:
+            raise ValueError('Ambiguous four- and six-stem envelopes')
+        if six and not all(getattr(t, 'six', False) and t.frames for t in (self.a, self.b)):
+            raise ValueError('Six-stem envelopes require v3 reference measurements')
         for side, name in zip(('a', 'b'), ('outgoing', 'incoming')):
             l = data['lanes']
+            detail = getattr(self.a if side == 'a' else self.b, 'six', False)
+            lines = (six or four)[name] if six or four else [None] * 4
+            if len(lines) != (6 if six else 4):
+                raise ValueError('Invalid mixer lane count')
+            if detail and not six:
+                # Counterfactual four-lane control on common v3 evidence.
+                lines = [*lines, lines[2], lines[2]]
             self.curves.append({
                 'gain': Curve(l['gain_' + side]),
                 'rate': Curve(l['rate_' + side], 1),
@@ -204,8 +213,7 @@ class Plan:
                 'eq': [Curve(l['eq_' + side][band]) for band in ('low', 'mid', 'high')],
                 'lp': Curve(l['filter_' + side]['lp_hz'], 20000, True),
                 'hp': Curve(l['filter_' + side]['hp_hz'], 20, True),
-                'stems': [Curve(v, 1) for v in data['stem_mix'][name]]
-                if data.get('stem_mix') else [Curve(None, 1) for _ in range(4)]})
+                'stems': [Curve(v, 1) for v in lines]})
         self.unsupported = [k for k in ('loop_a', 'loop_b', 'scratch_a', 'scratch_b')
                             if data['lanes'].get(k)]
         if data.get('drum_build'):
@@ -281,9 +289,9 @@ class Plan:
     def control_gains(self, side, wall, u):
         """Dry power gains on the plan clock, including muted pre-roll and solo context."""
         if not self.playing(side, wall, u):
-            return [[0.] * 3 for _ in range(4)]
+            return [[0.] * 3 for _ in self.curves[side]['stems']]
         if wall < 0 or wall >= self.duration:
-            return [[1.] * 3 for _ in range(4)]
+            return [[1.] * 3 for _ in self.curves[side]['stems']]
         c = self.curves[side]
         x = max(0, min(1, (self.xfader.at(u) + 1) / 2))
         level = (x if side else 1 - x) * power(c['gain'].at(u))
@@ -316,10 +324,14 @@ class Plan:
             raw = track.at(sec)
             gains = self.control_gains(side, wall, u)
             heard = [[p * g for p, g in zip(r, gs)] for r, gs in zip(raw['power'], gains)] if raw else None
+            level = None
+            if raw:
+                level = (projected(raw['matrix'], raw['power'], gains) / track.reference
+                         if raw['matrix'] else sum(map(sum, heard)))
             rate, pitch = c['rate'].at(u), c['pitch'].at(u)
             if side and self.data.get('incoming_varispeed'):
                 # Key lock off: the speed is also the transposition.
                 pitch += 12 * math.log2(max(.001, rate))
-            result.append({'raw': raw, 'heard': heard, 'gains': gains, 'source': sec,
+            result.append({'raw': raw, 'heard': heard, 'level': level, 'gains': gains, 'source': sec,
                            'pitch': pitch, 'rate': rate, 'playing': playing})
         return u, result

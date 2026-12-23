@@ -2,7 +2,8 @@
 from math import ceil
 from statistics import mean
 
-from .metrics import STEP, total
+from .metrics import STEP
+from .power import tonal_parts
 from .signal import heard_chroma, roughness, shift_chroma
 
 
@@ -24,7 +25,7 @@ def _exchange(plan, handoff):
         hi = min(lo + STEP, end)
         wall = (lo + hi) / 2
         _, decks = plan.at(wall)
-        a, b = [total(d['heard']) if any(x <= wall < y for x, y in intervals) else 0.
+        a, b = [(d['level'] or 0.) if any(x <= wall < y for x, y in intervals) else 0.
                 for d, intervals in zip(decks, runs)]
         if a + b > 0:
             cost += (hi - lo) * (b - a) / (a + b)
@@ -56,17 +57,25 @@ def _flank(plan, side, track, wall, fraction):
         index = track.locate(d['source'])
         if index is None or not d['raw'] or not d['playing']:
             continue
-        level = total(d['heard'])
+        level = (d['level'] or 0.)
         if not level:
             continue
-        share = level / (level + total(decks[1 - side]['heard']))
-        role = [sum(lane) / level for lane in d['heard']]
+        share = level / (level + (decks[1 - side]['level'] or 0.))
+        # Compare the same four musical roles. The correlated master is
+        # used for deck shares, isolated powers for role proportions.
+        isolated = [sum(lane) for lane in d['heard']]
+        total = sum(isolated)
+        if total <= 0:
+            continue
+        role = [p / total for p in isolated]
+        if len(role) == 6:
+            role = [role[0], role[1], role[2] + role[4] + role[5], role[3]]
         shares.append(share)
         roles.append(role)
         activity.append(track.vectors[index][2])
         # Attribute notes only to exposed lanes. Give a drum-only bar no
         # pitch weight, and never substitute the full recording's key.
-        weight = share * (role[0] + role[2] + role[3])
+        weight = share * sum(isolated[i] for i in tonal_parts(isolated)) / total
         eligible += weight
         notes = heard_chroma(d)
         if notes:
