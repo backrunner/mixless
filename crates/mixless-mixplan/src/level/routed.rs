@@ -419,12 +419,13 @@ struct Cache {
     gen: u64,
     grid_len: usize,
     sources: Option<Arc<SourceGrid>>,
+    six_powers: Option<[Option<Arc<super::evidence::TrackPower>>; 2]>,
     // Direct-indexed fast path for exact 1/16-bar multiples (`0..=128` bars).
     // Reused across `with_plan` scopes via generation stamps to avoid
     // allocating and zeroing hundreds of KB per candidate.
     grid: Vec<Sample>,
     extra: HashMap<u32, Sample, BuildHasherDefault<U32Hasher>>,
-    hints: [usize; 23],
+    hints: [usize; 29],
 }
 impl Cache {
     fn new() -> Self {
@@ -434,16 +435,18 @@ impl Cache {
             gen: 0,
             grid_len: 0,
             sources: None,
+            six_powers: None,
             grid: Vec::new(),
             extra: HashMap::default(),
-            hints: [0; 23],
+            hints: [0; 29],
         }
     }
     fn reset(&mut self, id: [usize; 3], grid_len: usize, sources: Option<Arc<SourceGrid>>) {
         self.identity = id;
         self.grid_len = grid_len;
         self.sources = sources;
-        self.hints = [0; 23];
+        self.six_powers = None;
+        self.hints = [0; 29];
         if !self.extra.is_empty() {
             self.extra.clear();
         }
@@ -486,6 +489,7 @@ impl Drop for Scope<'_> {
         if let Some(mut cache) = finished {
             cache.sources = None;
             cache.projection = None;
+            cache.six_powers = None;
             SPARE.with(|s| {
                 let mut spare = s.borrow_mut();
                 if spare
@@ -656,7 +660,7 @@ impl Session<'_> {
                         (Some(src), Some((row, interior))) => {
                             super::projected_controls(p, u, row, interior, src)
                         }
-                        _ => compute_controls(&mut cache.hints, pre),
+                        _ => compute_controls((&mut cache.hints[..23]).try_into().unwrap(), pre),
                     };
                     cache.slot(slot).controls = Some(c);
                     c
@@ -670,7 +674,7 @@ impl Session<'_> {
             cache.slot(slot).foreground = Some(value);
             value
         } else {
-            let controls = compute_controls(&mut cache.hints, None);
+            let controls = compute_controls((&mut cache.hints[..23]).try_into().unwrap(), None);
             let powers = cache.sources.as_ref().map(|s| &s.powers);
             apply(&controls, None, powers)
         }
@@ -718,7 +722,7 @@ impl Session<'_> {
                         (Some(src), Some((row, interior))) => {
                             super::projected_controls(p, u, row, interior, src)
                         }
-                        _ => compute_controls(&mut cache.hints, pre),
+                        _ => compute_controls((&mut cache.hints[..23]).try_into().unwrap(), pre),
                     };
                     cache.slot(slot).controls = Some(c);
                     c
@@ -729,9 +733,101 @@ impl Session<'_> {
             cache.slot(slot).full = Some(value);
             value
         } else {
-            let controls = compute_controls(&mut cache.hints, None);
+            let controls = compute_controls((&mut cache.hints[..23]).try_into().unwrap(), None);
             let powers = cache.sources.as_ref().map(|s| &s.powers);
             apply(&controls, powers)
+        }
+    }
+
+    #[inline]
+    pub(super) fn eval_six_foreground_slot(
+        &mut self,
+        p: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+    ) -> Foreground {
+        let cache = &mut *self.cache;
+        if slot < cache.grid_len {
+            let entry = &cache.grid[slot];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.foreground {
+                    return v;
+                }
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            let dst = cache.slot(slot);
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            fg
+        } else {
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers).1
+        }
+    }
+
+    #[inline]
+    pub(super) fn eval_six_full_slot(
+        &mut self,
+        p: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+    ) -> [f32; 2] {
+        let cache = &mut *self.cache;
+        if slot < cache.grid_len {
+            let entry = &cache.grid[slot];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.full {
+                    return v;
+                }
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            let dst = cache.slot(slot);
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            full
+        } else {
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers).0
         }
     }
 }
@@ -797,7 +893,7 @@ pub(super) fn eval_full(
                         (Some(src), Some((row, interior))) => {
                             super::projected_controls(p, u, row, interior, src)
                         }
-                        _ => compute_controls(&mut cache.hints, pre),
+                        _ => compute_controls((&mut cache.hints[..23]).try_into().unwrap(), pre),
                     };
                     cache.slot(k).controls = Some(c);
                     c
@@ -847,7 +943,9 @@ pub(super) fn eval_full(
                             };
                             super::projected_controls(p, u, row, interior, [d0, d1])
                         }
-                        None => compute_controls(&mut cache.hints, None),
+                        None => {
+                            compute_controls((&mut cache.hints[..23]).try_into().unwrap(), None)
+                        }
                     };
                     if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
                         cache.extra.clear();
@@ -909,7 +1007,7 @@ pub(super) fn eval_foreground(
                         (Some(src), Some((row, interior))) => {
                             super::projected_controls(p, u, row, interior, src)
                         }
-                        _ => compute_controls(&mut cache.hints, pre),
+                        _ => compute_controls((&mut cache.hints[..23]).try_into().unwrap(), pre),
                     };
                     cache.slot(k).controls = Some(c);
                     c
@@ -962,7 +1060,9 @@ pub(super) fn eval_foreground(
                             };
                             super::projected_controls(p, u, row, interior, [d0, d1])
                         }
-                        None => compute_controls(&mut cache.hints, None),
+                        None => {
+                            compute_controls((&mut cache.hints[..23]).try_into().unwrap(), None)
+                        }
                     };
                     if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
                         cache.extra.clear();
@@ -975,6 +1075,135 @@ pub(super) fn eval_foreground(
             let value = apply(&controls, None, powers);
             cache.extra.entry(bits).or_default().foreground = Some(value);
             value
+        }
+    })
+}
+
+pub(super) fn eval_six_full(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -> [f32; 2] {
+    let id = identity(p, a, b);
+    CURRENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(cache) = borrow.as_mut().filter(|c| c.identity == id) else {
+            drop(borrow);
+            let mut hints = [0; 29];
+            let powers = [
+                super::evidence::track_power_arc(a),
+                super::evidence::track_power_arc(b),
+            ];
+            return crate::six::signal::measure_pair_hinted(p, a, b, u, &mut hints, &powers).0;
+        };
+        if let Some(k) = grid_slot(u, cache.grid_len) {
+            let entry = &cache.grid[k];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.full {
+                    return v;
+                }
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            let dst = cache.slot(k);
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            full
+        } else {
+            let bits = u.to_bits();
+            if let Some(v) = cache.extra.get(&bits).and_then(|s| s.full) {
+                return v;
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
+                cache.extra.clear();
+            }
+            let dst = cache.extra.entry(bits).or_default();
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            full
+        }
+    })
+}
+
+pub(super) fn eval_six_foreground(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    u: f32,
+) -> Foreground {
+    let id = identity(p, a, b);
+    CURRENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(cache) = borrow.as_mut().filter(|c| c.identity == id) else {
+            drop(borrow);
+            let mut hints = [0; 29];
+            let powers = [
+                super::evidence::track_power_arc(a),
+                super::evidence::track_power_arc(b),
+            ];
+            return crate::six::signal::measure_pair_hinted(p, a, b, u, &mut hints, &powers).1;
+        };
+        if let Some(k) = grid_slot(u, cache.grid_len) {
+            let entry = &cache.grid[k];
+            if entry.gen == cache.gen {
+                if let Some(v) = entry.foreground {
+                    return v;
+                }
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            let dst = cache.slot(k);
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            fg
+        } else {
+            let bits = u.to_bits();
+            if let Some(v) = cache.extra.get(&bits).and_then(|s| s.foreground) {
+                return v;
+            }
+            let powers = match cache.sources.as_ref() {
+                Some(s) => &s.powers,
+                None => cache.six_powers.get_or_insert_with(|| {
+                    [
+                        super::evidence::track_power_arc(a),
+                        super::evidence::track_power_arc(b),
+                    ]
+                }),
+            };
+            let (full, fg) =
+                crate::six::signal::measure_pair_hinted(p, a, b, u, &mut cache.hints, powers);
+            if cache.extra.len() >= 8192 && !cache.extra.contains_key(&bits) {
+                cache.extra.clear();
+            }
+            let dst = cache.extra.entry(bits).or_default();
+            dst.full = Some(full);
+            dst.foreground = Some(fg);
+            fg
         }
     })
 }

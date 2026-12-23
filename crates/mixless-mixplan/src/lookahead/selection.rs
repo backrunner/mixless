@@ -17,6 +17,7 @@ pub(super) fn choose(
     for p in &mut candidates {
         prepare(p);
     }
+    let _ev = crate::level::evidence::Evidence::new(ctx.outgoing, ctx.incoming).enter();
     let priority = harmonic.then(|| crate::score::entrance_priority(ctx, &candidates));
     let mut best = candidates.remove(0);
     let current = |p: &MixPlan| {
@@ -35,12 +36,17 @@ pub(super) fn choose(
             .as_ref()
             .map_or(Alignment::Unconfirmed, |rank| rank(p))
     };
-    let best_current = current(&best);
-    let mut best_fit = alignment(&best);
-    let best_key = key(&best);
+    let (best_current, best_key, mut best_fit) =
+        crate::experience::with_plan_eval(&best, ctx.outgoing, ctx.incoming, || {
+            (current(&best), key(&best), alignment(&best))
+        });
     let metas: Vec<_> = candidates
         .iter()
-        .map(|p| (current(p), key(p), alignment(p)))
+        .map(|p| {
+            crate::experience::with_plan_eval(p, ctx.outgoing, ctx.incoming, || {
+                (current(p), key(p), alignment(p))
+            })
+        })
         .collect();
     // Equal carried state implies an identical departure forecast. If every
     // alternative already costs at least as much now, none can improve the

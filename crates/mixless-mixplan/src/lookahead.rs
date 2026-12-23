@@ -117,6 +117,7 @@ impl Planner {
                 },
             )
         } else {
+            crate::memo::warm_pair(ctx.outgoing, ctx.incoming, self.options.stem_playback);
             let mut results = crate::order::parallel::map(3, |i| match i {
                 0 => self.plan_choices(ctx, true),
                 1 => vec![if native_needed {

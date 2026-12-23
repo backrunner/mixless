@@ -1,33 +1,41 @@
-use mixless_protocol::{instrument_boundaries, InstrumentBoundaryKind as Kind, TrackAnalysis};
+use mixless_protocol::{
+    with_instrument_boundaries, InstrumentBoundary, InstrumentBoundaryKind as Kind, TrackAnalysis,
+};
+
+#[inline]
+fn boundary_window(b: &InstrumentBoundary) -> Option<(f32, f32)> {
+    match b.kind {
+        // Use the measured gap: the completed group's last note stays audible
+        // through its release; the next group starts after the lane has moved.
+        Kind::Rest => Some((b.release_sec, b.next_attack_sec)),
+        // Each active pitch/time voice corroborates this complete cycle.
+        // Fade through that cycle, not through an arbitrary note gap.
+        Kind::Motif => b
+            .period_sec
+            .map(|period| (b.next_attack_sec - period, b.next_attack_sec)),
+    }
+}
 
 pub(super) fn windows(t: &TrackAnalysis) -> Vec<(f32, f32)> {
-    instrument_boundaries(t)
-        .into_iter()
-        .filter_map(|b| match b.kind {
-            // Use the measured gap: the completed group's last note stays audible
-            // through its release; the next group starts after the lane has moved.
-            Kind::Rest => Some((b.release_sec, b.next_attack_sec)),
-            // Each active pitch/time voice corroborates this complete cycle.
-            // Fade through that cycle, not through an arbitrary note gap.
-            Kind::Motif => b
-                .period_sec
-                .map(|period| (b.next_attack_sec - period, b.next_attack_sec)),
-        })
-        .collect()
+    with_instrument_boundaries(t, |bounds| {
+        bounds.iter().filter_map(boundary_window).collect()
+    })
 }
 
 pub(super) fn supports(t: &TrackAnalysis, start: f32, end: f32) -> bool {
     let grid = crate::grid::Grid(t);
     // The gain probe reports 1–90% crossings rather than the mathematical
     // endpoints of a fade. Match the entire audible move to one fitted window.
-    windows(t).into_iter().any(|(lo, hi)| {
-        let width = hi - lo;
-        let tolerance = width * 0.15;
-        start >= lo - 0.001
-            && start <= lo + tolerance
-            && end >= hi - tolerance
-            && end <= hi + 0.001
-            && (grid.beat(end) - grid.beat(start)).abs() >= grid.meter() * 0.75
+    with_instrument_boundaries(t, |bounds| {
+        bounds.iter().filter_map(boundary_window).any(|(lo, hi)| {
+            let width = hi - lo;
+            let tolerance = width * 0.15;
+            start >= lo - 0.001
+                && start <= lo + tolerance
+                && end >= hi - tolerance
+                && end <= hi + 0.001
+                && (grid.beat(end) - grid.beat(start)).abs() >= grid.meter() * 0.75
+        })
     })
 }
 

@@ -2,6 +2,7 @@
 use super::signal;
 use mixless_protocol::{MixPlan, TrackAnalysis};
 
+#[derive(Clone, Copy)]
 pub(crate) struct Continuity {
     pub overlap_bars: f32,
     pub foreground_gap_bars: f32,
@@ -43,6 +44,10 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
     let mut gap_run = 0.;
     let (mut lead, mut singing, mut backing, mut under_voice) = (0., 0., 0., 0.);
     let mut sampler = signal::Sampler::new(p);
+    let mut out_inst = p
+        .stem_lines(false)
+        .map(|lines| crate::cursor::PolylineCursor::new(&lines[2]));
+    let mut out_backing = crate::six::signal::BackingCursor::new(p, false);
     for i in 0..steps {
         let u = (i as f32 + 0.5) * du;
         let decks = sampler.sample_pair(a, b, u)?;
@@ -77,7 +82,10 @@ pub(crate) fn continuity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> O
                 // Only a deliberate instrument-lane reduction counts here.
                 if (0.001..0.02).contains(&old)
                     && old < new * 0.25
-                    && super::outgoing_backing(p, a, u) <= 0.5
+                    && out_inst.as_mut().map_or(1., |c| {
+                        let s = c.sample(u);
+                        out_backing.sample(a, u, s)
+                    }) <= 0.5
                 {
                     under_voice += du;
                 }

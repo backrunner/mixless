@@ -397,6 +397,7 @@ fn preserved_inner(
         .stem_lines(false)
         .map(|s| &s[StemKind::Instruments.index()]);
     let mut bed_hints = [0usize; 3];
+    let mut backing_out = crate::six::signal::BackingCursor::new(p, false);
     let mut bed_gain = |u: f32, step32: usize| {
         if let Some(v) = projected_step(step32, 0, 2) {
             return v;
@@ -405,7 +406,7 @@ fn preserved_inner(
         let (xf, br) = sb(&l.xfader, &mut bed_hints[0], u);
         let fader = ((1. - xf) * 0.5).clamp(0., 1.);
         let stem = bed_stem_line.map_or(1., |s| ss(s, &mut bed_hints[1], u, br));
-        let stem = crate::six::signal::backing_gain(p, a, false, u, stem);
+        let stem = backing_out.sample(a, u, stem);
         if stem == 0. || fader == 0. {
             return 0.;
         }

@@ -10,6 +10,7 @@ pub(super) struct Side {
     pub sec: f32,
     pub gain: f32,
     pub band_gain: [f32; 3],
+    pub dry_band: [f32; 3],
     pub power: StemPower,
 }
 
@@ -20,12 +21,26 @@ pub(super) struct Row {
 }
 
 pub(super) fn bar(p: &MixPlan, t: f32) -> f32 {
+    let mut hint = 0;
+    bar_with_hint(p, t, &mut hint)
+}
+
+fn bar_with_hint(p: &MixPlan, t: f32, hint: &mut usize) -> f32 {
     let clock = &p.clock.nodes;
-    let i = clock.partition_point(|&(_, sec)| sec < t);
+    let len = clock.len();
+    let mut i = (*hint).min(len);
+    if i > 0 && !(clock[i - 1].1 < t) {
+        i = clock.partition_point(|&(_, sec)| sec < t);
+    } else {
+        while i < len && clock[i].1 < t {
+            i += 1;
+        }
+    }
+    *hint = i;
     if i == 0 {
         return 0.;
     }
-    if i == clock.len() {
+    if i == len {
         return clock[i - 1].0;
     }
     let (a, x) = clock[i - 1];
@@ -35,22 +50,34 @@ pub(super) fn bar(p: &MixPlan, t: f32) -> f32 {
 
 pub(super) fn channel_gains(p: &MixPlan, u: f32) -> [f32; 2] {
     let x = ((1. + p.lanes.xfader.sample(u)) * 0.5).clamp(0., 1.);
+    let ga = p.lanes.gain_a.sample(u);
     [
-        (1. - x).sqrt() * 10f32.powf(p.lanes.gain_a.sample(u) / 20.),
+        (1. - x).sqrt() * if ga == 0. { 1. } else { 10f32.powf(ga / 20.) },
         if u < p.incoming_start_bar {
             0.
         } else {
-            x.sqrt() * 10f32.powf(p.lanes.gain_b.sample(u) / 20.)
+            let gb = p.lanes.gain_b.sample(u);
+            x.sqrt() * if gb == 0. { 1. } else { 10f32.powf(gb / 20.) }
         },
     ]
 }
 
-fn at(s: &StemAnalysis, sec: f32) -> Option<StemPower> {
+fn at_with_hint(s: &StemAnalysis, sec: f32, hint: &mut usize) -> Option<StemPower> {
     let frames = &s.frames;
-    if sec < 0. || sec >= s.duration_sec {
+    if sec < 0. || sec >= s.duration_sec || frames.is_empty() {
         return None;
     }
-    let i = frames.partition_point(|f| 0.5 * (f.start_sec + f.end_sec) < sec);
+    let len = frames.len();
+    let mid = |idx: usize| 0.5 * (frames[idx].start_sec + frames[idx].end_sec);
+    let mut i = (*hint).min(len);
+    if i > 0 && !(mid(i - 1) < sec) {
+        i = frames.partition_point(|f| 0.5 * (f.start_sec + f.end_sec) < sec);
+    } else {
+        while i < len && mid(i) < sec {
+            i += 1;
+        }
+    }
+    *hint = i;
     let left = frames.get(i.saturating_sub(1))?;
     let a = left.power.as_deref()?;
     let Some(right) = frames.get(i).filter(|_| i > 0) else {
@@ -69,6 +96,36 @@ fn at(s: &StemAnalysis, sec: f32) -> Option<StemPower> {
     })
 }
 
+pub(super) fn band_gains_from(db: [f32; 3], lp: f32, hp: f32, gain: f32) -> [f32; 3] {
+    if gain == 0. {
+        return [0.; 3];
+    }
+    let eq0 = if db[0] == 0. {
+        1.
+    } else {
+        10f32.powf(db[0] / 20.)
+    };
+    let eq1 = if db[1] == db[0] {
+        eq0
+    } else if db[1] == 0. {
+        1.
+    } else {
+        10f32.powf(db[1] / 20.)
+    };
+    let eq2 = if db[2] == db[1] {
+        eq1
+    } else if db[2] == db[0] {
+        eq0
+    } else if db[2] == 0. {
+        1.
+    } else {
+        10f32.powf(db[2] / 20.)
+    };
+    let eq_lin = [eq0, eq1, eq2];
+    std::array::from_fn(|b| gain * crate::level::filter_gain_band(lp, hp, b) * eq_lin[b])
+}
+
+#[cfg(test)]
 pub(super) fn band_gains(p: &MixPlan, d: usize, u: f32, gain: f32) -> [f32; 3] {
     if gain == 0. {
         return [0.; 3];
@@ -89,45 +146,116 @@ pub(super) fn band_gains(p: &MixPlan, d: usize, u: f32, gain: f32) -> [f32; 3] {
         filter.hp_hz.sample_log(u)
     };
     let db = [eq.low.sample(u), eq.mid.sample(u), eq.high.sample(u)];
-    std::array::from_fn(|b| {
-        let eq_lin = if db[b] == 0. {
-            1.
-        } else {
-            10f32.powf(db[b] / 20.)
-        };
-        gain * crate::level::filter_gain_band(lp, hp, b) * eq_lin
-    })
+    band_gains_from(db, lp, hp, gain)
 }
 
 pub(super) fn grid(p: &MixPlan, stems: [&StemAnalysis; 2]) -> Vec<Row> {
+    use crate::cursor::{source_seconds_with_cursor, PolylineCursor};
     let duration = p.clock.sample(p.overlap_end_bar());
     if !(0.3..=120.).contains(&duration) {
         return Vec::new();
     }
-    (0..(duration / STEP).floor() as usize)
-        .map(|i| {
-            let time = (i as f32 + 0.5) * STEP;
-            let u = bar(p, time);
-            let gains = channel_gains(p, u);
-            let side = std::array::from_fn(|d| {
-                let sec = p.source_seconds_at(d == 1, u);
-                let gain = gains[d];
-                let band_gain = band_gains(p, d, u, gain);
-                let power = if d == 1 && u < p.incoming_start_bar {
-                    StemPower::default()
+    let count = (duration / STEP).floor() as usize;
+    let l = &p.lanes;
+    let mut clock_hint = 0usize;
+    let mut xf_c = PolylineCursor::new(&l.xfader);
+    let mut gain_c = [
+        PolylineCursor::new(&l.gain_a),
+        PolylineCursor::new(&l.gain_b),
+    ];
+    let mut src_c = [
+        PolylineCursor::new(&p.outgoing_source),
+        PolylineCursor::new(&p.incoming_source),
+    ];
+    let mut eq_c = [
+        [
+            PolylineCursor::new(&l.eq_a.low),
+            PolylineCursor::new(&l.eq_a.mid),
+            PolylineCursor::new(&l.eq_a.high),
+        ],
+        [
+            PolylineCursor::new(&l.eq_b.low),
+            PolylineCursor::new(&l.eq_b.mid),
+            PolylineCursor::new(&l.eq_b.high),
+        ],
+    ];
+    let has_lp = [
+        !l.filter_a.lp_hz.nodes.is_empty(),
+        !l.filter_b.lp_hz.nodes.is_empty(),
+    ];
+    let has_hp = [
+        !l.filter_a.hp_hz.nodes.is_empty(),
+        !l.filter_b.hp_hz.nodes.is_empty(),
+    ];
+    let mut lp_c = [
+        PolylineCursor::new(&l.filter_a.lp_hz),
+        PolylineCursor::new(&l.filter_b.lp_hz),
+    ];
+    let mut hp_c = [
+        PolylineCursor::new(&l.filter_a.hp_hz),
+        PolylineCursor::new(&l.filter_b.hp_hz),
+    ];
+    let mut frame_hints = [0usize; 2];
+
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        let time = (i as f32 + 0.5) * STEP;
+        let u = bar_with_hint(p, time, &mut clock_hint);
+        let x = ((1. + xf_c.sample(u)) * 0.5).clamp(0., 1.);
+        let ga = gain_c[0].sample(u);
+        let gains = [
+            (1. - x).sqrt() * if ga == 0. { 1. } else { 10f32.powf(ga / 20.) },
+            if u < p.incoming_start_bar {
+                0.
+            } else {
+                let gb = gain_c[1].sample(u);
+                x.sqrt() * if gb == 0. { 1. } else { 10f32.powf(gb / 20.) }
+            },
+        ];
+        let side = std::array::from_fn(|d| {
+            let sec = source_seconds_with_cursor(p, d == 1, u, &mut src_c[d]);
+            let gain = gains[d];
+            let band_gain = if gain == 0. {
+                [0.; 3]
+            } else {
+                let lp = if has_lp[d] {
+                    lp_c[d].sample_log(u)
                 } else {
-                    at(stems[d], sec).unwrap_or_default()
+                    20000.
                 };
-                Side {
-                    sec,
-                    gain,
-                    band_gain,
-                    power,
-                }
-            });
-            Row { u, time, side }
-        })
-        .collect()
+                let hp = if has_hp[d] {
+                    hp_c[d].sample_log(u)
+                } else {
+                    20.
+                };
+                let db = [
+                    eq_c[d][0].sample(u),
+                    eq_c[d][1].sample(u),
+                    eq_c[d][2].sample(u),
+                ];
+                band_gains_from(db, lp, hp, gain)
+            };
+            let power = if d == 1 && u < p.incoming_start_bar {
+                StemPower::default()
+            } else {
+                at_with_hint(stems[d], sec, &mut frame_hints[d]).unwrap_or_default()
+            };
+            let dry_band = [
+                power.projected(0, [1.; 6]),
+                power.projected(1, [1.; 6]),
+                power.projected(2, [1.; 6]),
+            ];
+            Side {
+                sec,
+                gain,
+                band_gain,
+                dry_band,
+                power,
+            }
+        });
+        rows.push(Row { u, time, side });
+    }
+    rows
 }
 
 pub(super) fn lines(mix: &SixStemMix, d: usize) -> &Lines {

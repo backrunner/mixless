@@ -3,11 +3,13 @@
 use super::{timing::*, *};
 
 fn detect(grid: &[Row], d: usize, lines: &Lines) -> Vec<(usize, usize)> {
+    use crate::cursor::PolylineCursor;
     let power: Vec<_> = grid
         .iter()
         .map(|r| {
-            let m = &r.side[d].power;
-            let dry: [f32; 3] = std::array::from_fn(|b| m.projected(b, [1.; 6]));
+            let side = &r.side[d];
+            let m = &side.power;
+            let dry = side.dry_band;
             [
                 dry.iter().sum(),
                 dry[2],
@@ -19,14 +21,16 @@ fn detect(grid: &[Row], d: usize, lines: &Lines) -> Vec<(usize, usize)> {
         .collect();
     let mean = power.iter().map(|r| r[0]).sum::<f32>() / power.len().max(1) as f32;
     let mut flags = vec![(false, false); grid.len()];
+    let mut drums_c = PolylineCursor::new(&lines[DRUMS]);
+    let mut sfx_c = PolylineCursor::new(&lines[SFX]);
     for (i, w) in power.windows(WINDOW).enumerate() {
         let j = i + WINDOW / 2;
         let r = &grid[j];
         let sum = |k: usize| w.iter().map(|v| v[k]).sum::<f32>() / WINDOW as f32;
         let high = sum(1);
         let total = sum(0);
-        let on = lines[DRUMS].sample(r.u) >= 0.8
-            && lines[SFX].sample(r.u) <= 0.2
+        let on = drums_c.sample(r.u) >= 0.8
+            && sfx_c.sample(r.u) <= 0.2
             && total >= (mean * 0.01).max(1e-9)
             && high >= total * 0.00316228
             // Require an audible kit somewhere in the spectrum. A sweep

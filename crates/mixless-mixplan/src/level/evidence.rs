@@ -15,6 +15,9 @@ pub(crate) struct TrackPower {
     frames: Vec<Power>,
     bass_frames: Vec<Option<[f32; 3]>>,
     parts: Vec<[[f32; 3]; 4]>,
+    six_powers: Option<Box<[mixless_protocol::StemPower]>>,
+    six_dry_roles: Option<Box<[[f32; 4]]>>,
+    six_dry_bands: Option<Box<[[f32; 3]]>>,
     reference: OnceLock<Option<f32>>,
     vocal: OnceLock<crate::vocals::VocalIndex>,
 }
@@ -85,14 +88,65 @@ impl TrackPower {
             .zip(&bass_frames)
             .map(|(f, bass)| split_parts(f, bass))
             .collect();
+        let (six_powers, six_dry_roles, six_dry_bands) = match t.stems.as_ref().filter(|s| {
+            s.six_lanes() && !s.frames.is_empty() && s.frames.iter().all(|f| f.power.is_some())
+        }) {
+            Some(stems) => {
+                let mut powers = Vec::with_capacity(stems.frames.len());
+                let mut dry_roles = Vec::with_capacity(stems.frames.len());
+                let mut dry_bands = Vec::with_capacity(stems.frames.len());
+                for f in &stems.frames {
+                    let p = f.power.as_deref().unwrap().clone();
+                    let mut dry = [0.0f32; 4];
+                    for band in 0..3 {
+                        for lane in [0usize, 1, 3] {
+                            dry[lane] += p.bands[band][lane];
+                        }
+                        dry[2] += p.backing_power(band, 1., 1.);
+                    }
+                    let bands = [
+                        p.projected(0, [1.; 6]),
+                        p.projected(1, [1.; 6]),
+                        p.projected(2, [1.; 6]),
+                    ];
+                    powers.push(p);
+                    dry_roles.push(dry);
+                    dry_bands.push(bands);
+                }
+                (
+                    Some(powers.into_boxed_slice()),
+                    Some(dry_roles.into_boxed_slice()),
+                    Some(dry_bands.into_boxed_slice()),
+                )
+            }
+            None => (None, None, None),
+        };
         Arc::new(Self {
             index: index::Index::new(t.stems.as_ref().map_or(&[], |s| &s.frames)),
             frames,
             bass_frames,
             parts,
+            six_powers,
+            six_dry_roles,
+            six_dry_bands,
             reference: OnceLock::new(),
             vocal: OnceLock::new(),
         })
+    }
+
+    #[inline]
+    pub(crate) fn six_power(&self, idx: usize) -> Option<&mixless_protocol::StemPower> {
+        self.six_powers.as_deref()?.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn six_dry_roles(&self, idx: usize) -> Option<[f32; 4]> {
+        self.six_dry_roles.as_deref()?.get(idx).copied()
+    }
+
+    #[inline]
+    pub(crate) fn six_dry_bands_slice(&self) -> Option<&[[f32; 3]]> {
+        self.six_dry_bands.as_deref()
     }
 
     #[inline]
@@ -297,13 +351,12 @@ pub(crate) fn track_power_arc(t: &TrackAnalysis) -> Option<Arc<TrackPower>> {
 }
 
 #[inline]
-pub(crate) fn frame_with_power_hint<'a>(
-    t: &'a TrackAnalysis,
+pub(crate) fn resolve_frame_index(
+    frames: &[StemFrame],
     sec: f32,
     values: Option<&TrackPower>,
     hint: &mut usize,
-) -> Option<(&'a StemFrame, Power)> {
-    let frames = &t.stems.as_ref()?.frames;
+) -> Option<usize> {
     let len = frames.len();
     let h = *hint;
     let i = if h < len && (h == 0 || frames[h - 1].end_sec <= sec) && sec < frames[h].end_sec {
@@ -321,7 +374,19 @@ pub(crate) fn frame_with_power_hint<'a>(
         )
     };
     *hint = i;
-    let f = frames.get(i).filter(|f| f.start_sec <= sec)?;
+    (i < len && frames[i].start_sec <= sec).then_some(i)
+}
+
+#[inline]
+pub(crate) fn frame_with_power_hint<'a>(
+    t: &'a TrackAnalysis,
+    sec: f32,
+    values: Option<&TrackPower>,
+    hint: &mut usize,
+) -> Option<(&'a StemFrame, Power)> {
+    let frames = &t.stems.as_ref()?.frames;
+    let i = resolve_frame_index(frames, sec, values, hint)?;
+    let f = &frames[i];
     Some((f, values.map_or_else(|| measure(f), |v| v.frames[i])))
 }
 

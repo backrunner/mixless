@@ -224,6 +224,9 @@ impl ForegroundSession<'_> {
     ) -> Option<([f32; 2], [f32; 2])> {
         a.stems.as_ref()?;
         b.stems.as_ref()?;
+        if plan.six_stem_mix.is_some() {
+            return Some(self.0.eval_six_foreground_slot(plan, a, b, slot, u));
+        }
         Some(self.0.eval_foreground_slot(
             plan,
             slot,
@@ -284,18 +287,18 @@ impl ForegroundSession<'_> {
             .0
             .unmixed_a_at_slot(slot)
             .unwrap_or_else(|| 10f32.powf(unmixed(a, sec_a) / 10.));
-        let heard = self
-            .0
-            .eval_full_slot(
+        let full = if plan.six_stem_mix.is_some() {
+            self.0.eval_six_full_slot(plan, a, b, slot, u)
+        } else {
+            self.0.eval_full_slot(
                 plan,
                 slot,
                 u,
                 |hints, pre_sources| compute_controls(plan, a, b, u, hints, pre_sources),
                 |controls, powers| apply_controls_with_powers(controls, a, b, [1.; 4], powers),
             )
-            .iter()
-            .sum::<f32>()
-            .max(1e-12);
+        };
+        let heard = full.iter().sum::<f32>().max(1e-12);
         (reference, heard)
     }
 }
@@ -306,9 +309,6 @@ pub(crate) fn with_foreground_session<T>(
     b: &TrackAnalysis,
     f: impl FnOnce(Option<&mut ForegroundSession<'_>>) -> T,
 ) -> T {
-    if plan.six_stem_mix.is_some() {
-        return f(None);
-    }
     routed::with_session(plan, a, b, |session| match session {
         Some(s) => {
             let mut fg = ForegroundSession(s);
@@ -322,7 +322,7 @@ pub(crate) fn with_foreground_session<T>(
 /// mastering gain without changing any playback controls.
 pub(crate) fn deck_power(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -> [f32; 2] {
     if plan.six_stem_mix.is_some() {
-        return std::array::from_fn(|d| crate::six::signal::measure(plan, [a, b][d], d, u).total);
+        return routed::eval_six_full(plan, a, b, u);
     }
     routed::eval_full(
         plan,
@@ -345,14 +345,7 @@ pub(crate) fn foreground_power(
     a.stems.as_ref()?;
     b.stems.as_ref()?;
     if plan.six_stem_mix.is_some() {
-        let sides = [
-            crate::six::signal::measure(plan, a, 0, u),
-            crate::six::signal::measure(plan, b, 1, u),
-        ];
-        return Some((
-            sides.each_ref().map(|s| s.dry[0] + s.dry[2]),
-            sides.map(|s| s.heard[0] + s.heard[2]),
-        ));
+        return Some(routed::eval_six_foreground(plan, a, b, u));
     }
     Some(routed::eval_foreground(
         plan,
@@ -851,5 +844,184 @@ mod tests {
         assert_eq!(power, deck_power(&plan, &a, &a, 1.)[0]);
         plan.lanes.filter_a.lp_hz = Polyline::constant(1010.);
         assert!(power < deck_power(&plan, &a, &a, 1.)[0]);
+    }
+
+    #[test]
+    fn six_stem_routed_cache_matches_stateless_measure_bit_for_bit() {
+        use mixless_protocol::{MixPlanSummary, SectionLabel, SixStemMix, StemPower, StrategyId};
+        let make = |id: i64, phase: f32| {
+            let mut t = crate::stem_regressions::with_stems(crate::tests::track(
+                id,
+                126.,
+                "8A",
+                SectionLabel::Drop,
+                16,
+                0.85,
+                0.22,
+            ));
+            let stems = t.stems.as_mut().unwrap();
+            stems.version = 3;
+            for (k, f) in stems.frames.iter_mut().enumerate() {
+                let s = k as f32 * 0.09 + phase;
+                let amps = [
+                    0.22 + 0.10 * s.sin().abs(),
+                    0.30 + 0.11 * (s * 1.3).cos().abs(),
+                    0.18 + 0.08 * (s * 0.7).sin().abs(),
+                    0.26 + 0.09 * (s * 1.1).cos().abs(),
+                    0.16 + 0.07 * (s * 1.7).sin().abs(),
+                    0.09 + 0.04 * (s * 2.1).cos().abs(),
+                ];
+                let bands = std::array::from_fn(|bnd| {
+                    let scale = [0.45, 0.35, 0.20][bnd];
+                    let mut m = [0.0f32; 21];
+                    for i in 0..6 {
+                        m[i] = scale * amps[i] * amps[i];
+                    }
+                    let mut next = 6;
+                    for i in 0..6 {
+                        for j in i + 1..6 {
+                            m[next] = scale * amps[i] * amps[j] * 0.12 * ((i + j) as f32).cos();
+                            next += 1;
+                        }
+                    }
+                    m
+                });
+                f.power = Some(Box::new(StemPower { rms: amps, bands }));
+            }
+            t
+        };
+        let a = make(1, 0.1);
+        let b = make(2, 0.8);
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.82,
+                used_fallback: false,
+                length_bars: 8,
+            }),
+            incoming_start_bar: 1.0,
+            outgoing_source: Polyline {
+                nodes: vec![(0., 2.), (8., 18.)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0., 0.), (8., 16.)],
+            },
+            six_stem_mix: Some(Box::new(SixStemMix {
+                outgoing: std::array::from_fn(|i| Polyline {
+                    nodes: vec![(0., 1.), (4. + i as f32 * 0.25, 0.5), (8., 0.)],
+                }),
+                incoming: std::array::from_fn(|i| Polyline {
+                    nodes: vec![(0., 0.), (2. + i as f32 * 0.25, 0.6), (8., 1.)],
+                }),
+            })),
+            ..Default::default()
+        };
+        plan.lanes.xfader = Polyline {
+            nodes: vec![(0., -1.), (4., 0.), (8., 1.)],
+        };
+        plan.lanes.gain_a = Polyline {
+            nodes: vec![(0., 0.), (8., -3.)],
+        };
+        plan.lanes.gain_b = Polyline {
+            nodes: vec![(0., -2.), (8., 0.)],
+        };
+        plan.lanes.eq_a.low = Polyline {
+            nodes: vec![(0., 0.), (8., -12.)],
+        };
+        plan.lanes.eq_b.low = Polyline {
+            nodes: vec![(0., -12.), (8., 0.)],
+        };
+        plan.lanes.filter_a.lp_hz = Polyline {
+            nodes: vec![(0., 20000.), (8., 2500.)],
+        };
+        plan.lanes.filter_b.hp_hz = Polyline {
+            nodes: vec![(0., 250.), (8., 20.)],
+        };
+
+        let ev = evidence::Evidence::new(&a, &b);
+        let _ev_scope = ev.enter();
+        let grid = routed::SourceGrid::new(&plan, &a, &b);
+        routed::with_plan_sources(&plan, &a, &b, Some(grid), || {
+            with_foreground_session(&plan, &a, &b, |mut session| {
+                let s = session
+                    .as_deref_mut()
+                    .expect("six-stem foreground session active");
+                for slot in 0..=128 {
+                    let u = slot as f32 / 16.;
+                    let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                    let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                    let expected_full = [ref_a.total.to_bits(), ref_b.total.to_bits()];
+                    let expected_fg = (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    );
+                    let fg = s.foreground_at_slot(&plan, &a, &b, slot, u).unwrap();
+                    assert_eq!(
+                        (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                        expected_fg
+                    );
+                    let (_, heard) =
+                        s.peak_at_slot(&plan, &a, &b, slot, u, plan.outgoing_source.sample(u));
+                    assert_eq!(
+                        heard.to_bits(),
+                        (ref_a.total + ref_b.total).max(1e-12).to_bits()
+                    );
+                    let _ = expected_full;
+                }
+            });
+            for slot in 0..=128 {
+                let u = slot as f32 / 16.;
+                let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                assert_eq!(
+                    deck_power(&plan, &a, &b, u).map(f32::to_bits),
+                    [ref_a.total.to_bits(), ref_b.total.to_bits()]
+                );
+                let fg = foreground_power(&plan, &a, &b, u).unwrap();
+                assert_eq!(
+                    (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                    (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    )
+                );
+            }
+            // Non-1/16 off-grid point via `cache.extra`
+            for u in [0.13, 2.71, 5.39, 7.83] {
+                let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                assert_eq!(
+                    deck_power(&plan, &a, &b, u).map(f32::to_bits),
+                    [ref_a.total.to_bits(), ref_b.total.to_bits()]
+                );
+                let fg = foreground_power(&plan, &a, &b, u).unwrap();
+                assert_eq!(
+                    (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                    (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    )
+                );
+            }
+        });
     }
 }

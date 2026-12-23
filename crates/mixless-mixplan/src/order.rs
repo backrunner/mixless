@@ -59,12 +59,15 @@ fn planned_cost(
         )
         .remove(0);
     let _scope = crate::level::evidence::Evidence::new(a, b).enter();
-    let mut cost = audible_cost(&plan, a, b, rough, energy);
-    // Apply the same repair surcharge in the initial matrix. Otherwise
-    // each round can choose a new predecessor for the same damaged line.
-    if crate::experience::vocal_fragment(&plan, b) {
-        cost += 1.;
-    }
+    let cost = crate::experience::with_plan_eval(&plan, a, b, || {
+        let mut c = audible_cost(&plan, a, b, rough, energy);
+        // Apply the same repair surcharge in the initial matrix. Otherwise
+        // each round can choose a new predecessor for the same damaged line.
+        if crate::experience::vocal_fragment(&plan, b) {
+            c += 1.;
+        }
+        c
+    });
     #[cfg(feature = "audit")]
     audit::write(
         &format!("pair-{}-{}", a.track_id.0, b.track_id.0),
@@ -83,13 +86,15 @@ pub(crate) fn audible_cost(
     let rough = 0.15 * rough;
     match &plan.summary {
         Some(_) if plan.failure_reason.is_none() && !same_recording(a, b) => {
-            // Reaching A's last stretch with no real overlap plays it out:
-            // a pair that can only do that is a worse neighbour than its
-            // score alone says.
-            (1. - crate::experience::merit(plan, a, b)).max(0.)
-                + rough
-                + energy
-                + audible_tonal_clash_cost(plan, a, b)
+            crate::experience::with_plan_eval(plan, a, b, || {
+                // Reaching A's last stretch with no real overlap plays it out:
+                // a pair that can only do that is a worse neighbour than its
+                // score alone says.
+                (1. - crate::experience::merit(plan, a, b)).max(0.)
+                    + rough
+                    + energy
+                    + audible_tonal_clash_cost(plan, a, b)
+            })
         }
         _ => 1.5 + rough,
     }

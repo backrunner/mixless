@@ -44,6 +44,7 @@ pub(super) fn prefers_original(
     let (mut native, mut shifted, mut spectral_gain) = (0., 0., 0.);
     let mut last = None;
     let mut sustained = false;
+    let mut chroma_hints = [0usize; 2];
     for s in samples(plan, a, b, 16.) {
         // A few vocal notes cannot authorize changing a layered backing
         // or undo a correction for differently tuned decks.
@@ -61,7 +62,7 @@ pub(super) fn prefers_original(
         if w <= 1e-8 {
             continue;
         }
-        let Some((ca, cb)) = s.chroma(a, b) else {
+        let Some((ca, cb)) = s.chroma_with_hints(a, b, &mut chroma_hints) else {
             continue;
         };
         let (Some(d0), Some(d1)) = (

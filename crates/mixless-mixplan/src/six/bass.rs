@@ -69,27 +69,42 @@ struct Low {
     bass: [f32; 2],
 }
 
-fn predict(rows: &[Low], a: &Polyline, b: &Polyline, delta: f32) -> Vec<(f32, f32)> {
-    let samples: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            let u = row.u - delta;
-            let mut power = row.residual;
-            for (d, gain) in [a.sample(u), b.sample(u)].into_iter().enumerate() {
-                power += gain * (row.cross[d] + gain * row.bass[d]);
+fn predict_into(
+    rows: &[Low],
+    a: &Polyline,
+    b: &Polyline,
+    delta: f32,
+    range: Option<(f32, f32)>,
+    samples: &mut Vec<f32>,
+    out: &mut Vec<(f32, f32)>,
+) {
+    use crate::cursor::PolylineCursor;
+    samples.clear();
+    out.clear();
+    if rows.len() < WINDOW {
+        return;
+    }
+    let mut ca = PolylineCursor::new(a);
+    let mut cb = PolylineCursor::new(b);
+    samples.extend(rows.iter().map(|row| {
+        let u = row.u - delta;
+        let ga = ca.sample(u);
+        let gb = cb.sample(u);
+        let mut power = row.residual;
+        power += ga * (row.cross[0] + ga * row.bass[0]);
+        power += gb * (row.cross[1] + gb * row.bass[1]);
+        power.max(0.)
+    }));
+    for (i, w) in samples.windows(WINDOW).enumerate() {
+        let u = (rows[i].u + rows[i + WINDOW - 1].u) * 0.5;
+        if let Some((lo, hi)) = range {
+            if u < lo || u > hi {
+                continue;
             }
-            power.max(0.)
-        })
-        .collect();
-    samples
-        .windows(WINDOW)
-        .enumerate()
-        .map(|(i, w)| {
-            let u = (rows[i].u + rows[i + WINDOW - 1].u) * 0.5;
-            let power = w.iter().sum::<f32>() / WINDOW as f32;
-            (u, 10. * power.max(1e-12).log10())
-        })
-        .collect()
+        }
+        let power = w.iter().sum::<f32>() / WINDOW as f32;
+        out.push((u, 10. * power.max(1e-12).log10()));
+    }
 }
 
 fn median(db: &[(f32, f32)], center: f32) -> Option<f32> {
@@ -115,12 +130,20 @@ struct Loss {
 // Measure how long the bass is missing as well as how deep the hole is.
 // A single unchanged dip elsewhere can obscure a successful repair if we
 // compare the worst window alone.
-fn measure(db: &[(f32, f32)], a: f32, b: f32, from: f32, to: f32) -> Loss {
+fn measure_into(
+    db: &[(f32, f32)],
+    a: f32,
+    b: f32,
+    from: f32,
+    to: f32,
+    offsets: &mut Vec<f32>,
+    deficits: &mut Vec<f32>,
+) -> Loss {
     let mut gap_frames = 0;
     let mut peak = 0f32;
     let mut missing_db_sec = 0.;
-    let mut offsets = Vec::new();
-    let mut deficits = Vec::new();
+    offsets.clear();
+    deficits.clear();
     for &(u, v) in db.iter().filter(|v| v.0 >= a + 0.375 && v.0 <= b - 0.375) {
         let diff = v - (from + (to - from) * (u - a) / (b - a));
         gap_frames += usize::from(diff < -6.);
@@ -149,6 +172,7 @@ pub(super) fn refine(
     grid: &[Row],
     mix: &mut SixStemMix,
 ) -> bool {
+    use crate::cursor::PolylineCursor;
     let line = &mix.incoming[BASS];
     let exit = &mix.outgoing[BASS];
     let Some((start, onset, end)) = exchange(p, exit, line) else {
@@ -160,6 +184,10 @@ pub(super) fn refine(
     if start < 0.75 || start < p.incoming_start_bar || beats == 0 {
         return false;
     }
+    let mut cursors: [[PolylineCursor<'_>; 6]; 2] = [
+        std::array::from_fn(|i| PolylineCursor::new(&mix.outgoing[i])),
+        std::array::from_fn(|i| PolylineCursor::new(&mix.incoming[i])),
+    ];
     let rows: Vec<_> = grid
         .iter()
         .filter(|r| r.u >= start - 1.5 && r.u <= end + 4.5)
@@ -171,7 +199,7 @@ pub(super) fn refine(
                 bass: [0.; 2],
             };
             for (d, side) in r.side.iter().enumerate() {
-                let mut gains = amplitudes(lines(mix, d), r.u);
+                let mut gains: [f32; 6] = std::array::from_fn(|i| cursors[d][i].sample(r.u));
                 gains[BASS] = 0.;
                 let amp = side.band_gain[0].powi(2);
                 let other = amp * side.power.projected(0, gains);
@@ -187,22 +215,27 @@ pub(super) fn refine(
     // transitions shorter than the maximum three-bar search.
     let a = start - 0.5;
     let b = end + beats as f32 * 0.25 + 0.5;
-    let baseline = predict(&rows, exit, line, 0.);
-    let (Some(from), Some(to)) = (median(&baseline, a), median(&baseline, b)) else {
+    let mut samples = Vec::with_capacity(rows.len());
+    let mut db = Vec::with_capacity(rows.len());
+    let mut offsets = Vec::with_capacity(rows.len());
+    let mut deficits = Vec::with_capacity(rows.len());
+    predict_into(&rows, exit, line, 0., None, &mut samples, &mut db);
+    let (Some(from), Some(to)) = (median(&db, a), median(&db, b)) else {
         return false;
     };
     if from.min(to) < -55. || (from - to).abs() > 15. {
         return false;
     }
-    let original = measure(&baseline, a, b, from, to);
+    let original = measure_into(&db, a, b, from, to, &mut offsets, &mut deficits);
     if original.deviation < 6. || original.gap_frames < WINDOW {
         return false;
     }
     let mut best = (original.missing_db_sec, 0.);
+    let eval_range = Some((a + 0.375, b - 0.375));
     for i in 1..=beats {
         let delta = i as f32 * 0.25;
-        let db = predict(&rows, exit, line, delta);
-        let candidate = measure(&db, a, b, from, to);
+        predict_into(&rows, exit, line, delta, eval_range, &mut samples, &mut db);
+        let candidate = measure_into(&db, a, b, from, to, &mut offsets, &mut deficits);
         // Demand 200 ms fewer missing frames and at least a 1 dB
         // improvement over 400 ms. Prefer the earlier beat on near ties.
         if candidate.missing_db_sec + 0.1 < best.0

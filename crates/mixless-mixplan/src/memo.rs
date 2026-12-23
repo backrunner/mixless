@@ -62,6 +62,7 @@ struct TrackCache {
     power: OnceLock<Arc<crate::level::evidence::TrackPower>>,
     audible_ref: OnceLock<Option<f32>>,
     peaks: OnceLock<mixless_protocol::TrackPeaks>,
+    stems_valid: OnceLock<bool>,
     instruments: OnceLock<mixless_protocol::TrackInstruments>,
     validated: OnceLock<Result<(), &'static str>>,
     bar_floor: OnceLock<f32>,
@@ -102,6 +103,23 @@ thread_local! {
     // Lock-free per-thread direct-mapped cache for `needed_prep_bars`.
     static PREP_BARS_TLS: RefCell<Option<Box<[(u64, usize, [u32; 3], Option<f32>)]>>> =
         const { RefCell::new(None) };
+}
+
+/// Thread-scoped planning session retaining immutable per-track evidence
+/// and sub-plan forecasts across consecutive pair evaluations in one set.
+pub struct PlanSession<'a>(Session<'a>);
+
+/// Active thread-local guard for [`PlanSession`]. Restores any outer session on drop.
+pub struct PlanSessionScope<'a>(#[allow(dead_code)] Scope<'a>);
+
+impl<'a> PlanSession<'a> {
+    pub fn new(tracks: &[&'a TrackAnalysis]) -> Self {
+        Self(Session::new(tracks))
+    }
+
+    pub fn enter(&self) -> PlanSessionScope<'_> {
+        PlanSessionScope(self.0.enter())
+    }
 }
 
 /// The input borrows remain live until all synchronous worker jobs have joined.
@@ -278,17 +296,80 @@ pub(crate) fn track_peaks(t: &TrackAnalysis) -> Option<mixless_protocol::TrackPe
     )
 }
 
+pub(crate) fn stems_valid(t: &TrackAnalysis) -> bool {
+    let Some(s) = t.stems.as_ref() else {
+        return true;
+    };
+    if let Some(hit) = with_track_cache_ref(t, |tc| tc.stems_valid.get().copied()) {
+        return hit;
+    }
+    if let Some(cache) = track_cache(t) {
+        return *cache.stems_valid.get_or_init(|| s.valid(t.duration_sec));
+    }
+    s.valid(t.duration_sec)
+}
+
 pub(crate) fn track_instruments(t: &TrackAnalysis) -> Option<mixless_protocol::TrackInstruments> {
     if let Some(hit) = with_track_cache_ref(t, |tc| tc.instruments.get().cloned()) {
         return Some(hit);
     }
     let cache = track_cache(t)?;
+    let valid = stems_valid(t);
     Some(
         cache
             .instruments
-            .get_or_init(|| mixless_protocol::TrackInstruments::new(t))
+            .get_or_init(|| {
+                if valid {
+                    mixless_protocol::TrackInstruments::new_validated(t)
+                } else {
+                    mixless_protocol::TrackInstruments::empty()
+                }
+            })
             .clone(),
     )
+}
+
+/// Pre-populate per-track evidence before spawning sibling lookahead branches
+/// on the same `(outgoing, incoming)` pair so 3 workers do not race to compute
+/// duplicate `TrackPower` and `TrackInstruments` simultaneously.
+pub(crate) fn warm_pair(a: &TrackAnalysis, b: &TrackAnalysis, stems: bool) {
+    if cfg!(feature = "trace") {
+        return;
+    }
+    let is_warm = |t: &TrackAnalysis| {
+        with_track_cache_ref(t, |tc| {
+            let ok = tc.power.get().is_some()
+                && tc.peaks.get().is_some()
+                && tc.validated.get().is_some()
+                && (!stems || tc.instruments.get().is_some());
+            Some(ok)
+        })
+        .unwrap_or(true)
+    };
+    let (wa, wb) = (is_warm(a), is_warm(b));
+    if wa && wb {
+        return;
+    }
+    let warm_one = |t: &TrackAnalysis| {
+        let _ = validate_track(t, crate::validate_track_analysis);
+        let _ = track_power(t);
+        let _ = audible_reference(t);
+        let _ = track_peaks(t);
+        if stems {
+            let _ = track_instruments(t);
+        }
+    };
+    if !wa && !wb && !std::ptr::eq(a, b) && !crate::order::parallel::saturated() {
+        let pair = [a, b];
+        let _ = crate::order::parallel::map(2, |d| warm_one(pair[d]));
+    } else {
+        if !wa {
+            warm_one(a);
+        }
+        if !wb {
+            warm_one(b);
+        }
+    }
 }
 
 pub(crate) fn validate_track(

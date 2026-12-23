@@ -234,6 +234,56 @@ pub(crate) fn sample_shared(
     sample_with_hint(line, hint, bar)
 }
 
+#[inline]
+pub(crate) fn source_seconds_with_cursor(
+    p: &mixless_protocol::MixPlan,
+    incoming: bool,
+    u: f32,
+    cursor: &mut PolylineCursor<'_>,
+) -> f32 {
+    let (source, op) = if incoming {
+        (&p.incoming_source, &p.lanes.loop_b)
+    } else {
+        (&p.outgoing_source, &p.lanes.loop_a)
+    };
+    let sr = p.source_sample_rates[usize::from(incoming)];
+    if let Some(&(last, _)) = source.nodes.last() {
+        if u <= last
+            && !op
+                .as_ref()
+                .is_some_and(|o| sr > 0 && o.length_src_frames > 0)
+        {
+            return cursor.sample(u);
+        }
+    }
+    p.source_seconds_at(incoming, u)
+}
+
+#[inline]
+pub(crate) fn source_seconds_with_hint(
+    p: &mixless_protocol::MixPlan,
+    incoming: bool,
+    u: f32,
+    hint: &mut usize,
+) -> f32 {
+    let (source, op) = if incoming {
+        (&p.incoming_source, &p.lanes.loop_b)
+    } else {
+        (&p.outgoing_source, &p.lanes.loop_a)
+    };
+    let sr = p.source_sample_rates[usize::from(incoming)];
+    if let Some(&(last, _)) = source.nodes.last() {
+        if u <= last
+            && !op
+                .as_ref()
+                .is_some_and(|o| sr > 0 && o.length_src_frames > 0)
+        {
+            return sample_with_hint(source, hint, u);
+        }
+    }
+    p.source_seconds_at(incoming, u)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

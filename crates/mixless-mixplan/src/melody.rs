@@ -406,13 +406,14 @@ pub(crate) fn preserved(p: &mixless_protocol::MixPlan, ctx: &crate::PlanContext<
         let reference = 10f32.powf(level.sample(if d == 0 { 0. } else { n }) / 20.);
         let ref_denom = reference.max(1e-6);
         let mut hints = [0usize; 3];
+        let mut backing = crate::six::signal::BackingCursor::new(p, d == 1);
         let mut gain = |u: f32| {
             use crate::cursor::{sample_shared as ss, sample_with_bracket as sb};
             let (xf, br) = sb(&p.lanes.xfader, &mut hints[0], u);
             let x = (xf + 1.) * 0.5;
             let fader = (if d == 0 { 1. - x } else { x }).clamp(0., 1.);
             let s = ss(stem, &mut hints[1], u, br);
-            let s = crate::six::signal::backing_gain(p, t, d == 1, u, s);
+            let s = backing.sample(t, u, s);
             if s == 0. || fader == 0. {
                 return 0.;
             }

@@ -33,7 +33,7 @@ mod lookahead;
 mod melody;
 mod melody_release;
 mod memo;
-pub use memo::plan_buffer_bytes;
+pub use memo::{plan_buffer_bytes, PlanSession, PlanSessionScope};
 mod musical;
 mod naturalness;
 pub mod order;
@@ -250,11 +250,14 @@ impl Planner {
         let session = memo::Session::new(&[ctx.outgoing, ctx.incoming]);
         let _scope = session.enter();
         let candidates = self.plan_choices(ctx, true);
+        let _ev = level::evidence::Evidence::new(ctx.outgoing, ctx.incoming).enter();
         let priority = score::entrance_priority(ctx, &candidates);
         candidates
             .into_iter()
             .rev()
-            .max_by_key(priority)
+            .max_by_key(|p| {
+                experience::with_plan_eval(p, ctx.outgoing, ctx.incoming, || priority(p))
+            })
             .expect("planner always returns a plan or a failure")
     }
 
@@ -588,11 +591,7 @@ impl Planner {
 }
 
 fn validate_track_analysis(track: &TrackAnalysis) -> Result<(), &'static str> {
-    if track
-        .stems
-        .as_ref()
-        .is_some_and(|s| !s.valid(track.duration_sec))
-    {
+    if !memo::stems_valid(track) {
         return Err("Invalid or incomplete stem evidence");
     }
     if track.moments.iter().any(|m| {
