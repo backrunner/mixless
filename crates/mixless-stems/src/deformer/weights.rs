@@ -146,6 +146,12 @@ impl<T: Tensor> Reader<'_, T> {
         })
     }
 
+    fn upload_evaluated(&self, values: &[f32], shape: &[i32]) -> Result<T> {
+        let array = T::upload(self.device, values, shape)?;
+        array.eval(true)?;
+        Ok(array)
+    }
+
     fn attention(&mut self, c: i32) -> Result<Attention<T>> {
         Ok(Attention {
             norm: self.norm_layer(&[c])?,
@@ -154,6 +160,34 @@ impl<T: Tensor> Reader<'_, T> {
             q_scale: self.read(&[64])?,
             k_scale: self.read(&[64])?,
         })
+    }
+
+    fn final_freq_attention(&mut self, c: i32) -> Result<(Attention<T>, Layer<T>, Layer<T>)> {
+        let norm = self.norm_layer(&[c])?;
+        let qkv_w = self.read_raw(&[c * 3, c])?;
+        let qkv_b = self.read_raw(&[c * 3])?;
+        let cc = (c as usize) * (c as usize);
+        let c_usz = c as usize;
+        let q = Layer {
+            w: T::prepare_linear(self.upload_evaluated(&qkv_w[..cc], &[c, c])?)?,
+            b: self.upload_evaluated(&qkv_b[..c_usz], &[c])?,
+        };
+        let kv = Layer {
+            w: T::prepare_linear(self.upload_evaluated(&qkv_w[cc..], &[c * 2, c])?)?,
+            b: self.upload_evaluated(&qkv_b[c_usz..], &[c * 2])?,
+        };
+        let placeholder = Layer {
+            w: self.upload_evaluated(&[0.0], &[1])?,
+            b: self.upload_evaluated(&[0.0], &[1])?,
+        };
+        let attn = Attention {
+            norm,
+            qkv: placeholder,
+            out: self.linear_layer(&[c, c])?,
+            q_scale: self.read(&[64])?,
+            k_scale: self.read(&[64])?,
+        };
+        Ok((attn, q, kv))
     }
     fn feed(&mut self, c: i32) -> Result<Feed<T>> {
         Ok(Feed {
@@ -216,15 +250,21 @@ impl<T: Tensor> Network<T> {
         let scale = r.read_heads(&[12, 1, 1, c])?;
         let shift = r.read_heads(&[12, 1, 1, c])?;
         let expand = r.linear_layer(&[12 * c, c])?;
-        let blocks = (0..depth)
-            .map(|_| {
-                Ok(Block {
-                    time: r.attention(c)?,
-                    freq: r.attention(c)?,
-                    feed: r.feed(c)?,
-                })
-            })
-            .collect::<Result<_>>()?;
+        let mut blocks = Vec::with_capacity(depth);
+        let mut split_final = None;
+        for idx in 0..depth {
+            let time = r.attention(c)?;
+            let freq = if idx + 1 == depth {
+                let (attn, q, kv) = r.final_freq_attention(c)?;
+                split_final = Some((q, kv));
+                attn
+            } else {
+                r.attention(c)?
+            };
+            let feed = r.feed(c)?;
+            blocks.push(Block { time, freq, feed });
+        }
+        let (final_q, final_kv) = split_final.ok_or_else(invalid)?;
         let contract = r.linear_layer(&[c, c])?;
         let fusions = [r.fusion(c)?, r.fusion(256)?];
         let shared = r.decoder(c, 256)?;
@@ -239,6 +279,11 @@ impl<T: Tensor> Network<T> {
         if r.index != tensors {
             return Err(invalid());
         }
+        let final_freq = FinalFreq {
+            q: final_q,
+            kv: final_kv,
+            rot_q: Rotary::for_streams(&device, &HEADS, 186)?,
+        };
         Ok(Self {
             time: Rotary::new(&device, 12, 174)?,
             freq: Rotary::new(&device, 12, 186)?,
@@ -249,6 +294,7 @@ impl<T: Tensor> Network<T> {
             shift,
             expand,
             blocks,
+            final_freq,
             contract,
             fusions,
             shared,
@@ -260,16 +306,24 @@ impl<T: Tensor> Network<T> {
 
 impl<T: Tensor> Rotary<T> {
     fn new(device: &T::Device, streams: i32, tokens: i32) -> Result<Self> {
-        let count = streams * tokens;
+        let all: Vec<usize> = (0..streams as usize).collect();
+        Self::for_streams(device, &all, tokens)
+    }
+
+    fn for_streams(device: &T::Device, streams: &[usize], tokens: i32) -> Result<Self> {
+        let count = (streams.len() as i32) * tokens;
         let mut cosine = Vec::with_capacity(count as usize * 32);
         let mut sine = Vec::with_capacity(cosine.capacity());
-        for index in 0..count {
-            for position in [index, index % tokens] {
-                for i in 0..16 {
-                    let phase = position as f32 * 10_000_f32.powf(i as f32 / 16.).recip();
-                    let (sin, cos) = phase.sin_cos();
-                    cosine.push(cos);
-                    sine.push(sin);
+        for &stream in streams {
+            for tok in 0..tokens {
+                let index = stream as i32 * tokens + tok;
+                for position in [index, tok] {
+                    for i in 0..16 {
+                        let phase = position as f32 * 10_000_f32.powf(i as f32 / 16.).recip();
+                        let (sin, cos) = phase.sin_cos();
+                        cosine.push(cos);
+                        sine.push(sin);
+                    }
                 }
             }
         }

@@ -285,4 +285,13 @@ impl Tensor for Array {
     fn attend(&self, p: &Attention<Self>, rot: &Rotary<Self>) -> Result<Self> {
         self.attention(p, rot)
     }
+    fn attend_pruned(
+        &self,
+        kv: &Self,
+        p: &Attention<Self>,
+        rot_q: &Rotary<Self>,
+        rot_kv: &Rotary<Self>,
+    ) -> Result<Self> {
+        self.attention_pruned(kv, p, rot_q, rot_kv)
+    }
 }

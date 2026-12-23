@@ -94,4 +94,86 @@ impl Array {
         }
         Ok(Self::new(vec![batch, tokens, c as i32], data))
     }
+
+    pub(super) fn attention_pruned(
+        &self,
+        kv: &Self,
+        p: &Attention<Self>,
+        rot_q: &Rotary<Self>,
+        rot_kv: &Rotary<Self>,
+    ) -> Result<Self> {
+        let (&[batch, nq_i, c_i], &[b_kv, nk_i, two_c_i]) = (self.shape(), kv.shape()) else {
+            return Err(invalid());
+        };
+        let (nq, nk, c) = (nq_i as usize, nk_i as usize, c_i as usize);
+        if batch != b_kv
+            || c_i % HEAD as i32 != 0
+            || two_c_i != 2 * c_i
+            || p.q_scale.values().len() != HEAD
+            || p.k_scale.values().len() != HEAD
+            || rot_q.cos.values().len() != nq * (HEAD / 2)
+            || rot_q.sin.values().len() != nq * (HEAD / 2)
+            || rot_kv.cos.values().len() != nk * (HEAD / 2)
+            || rot_kv.sin.values().len() != nk * (HEAD / 2)
+        {
+            return Err(invalid());
+        }
+        let mut data = vec![0.; batch as usize * nq * c];
+        let mut q = vec![0.; nq * HEAD];
+        let mut k = vec![0.; nk * HEAD];
+        let mut v = vec![0.; nk * HEAD];
+        let mut scores = vec![0.; TILE * nk];
+        let mut output = vec![0.; TILE * HEAD];
+        for ((q_in, kv_in), target) in self
+            .values()
+            .chunks_exact(nq * c)
+            .zip(kv.values().chunks_exact(nk * 2 * c))
+            .zip(data.chunks_exact_mut(nq * c))
+        {
+            for head in (0..c).step_by(HEAD) {
+                for (i, row) in q_in.chunks_exact(c).enumerate() {
+                    let from = i * HEAD;
+                    rotate(
+                        &row[head..head + HEAD],
+                        &mut q[from..from + HEAD],
+                        p.q_scale.values(),
+                        &rot_q.cos.values()[from / 2..],
+                        &rot_q.sin.values()[from / 2..],
+                    );
+                }
+                for (i, row) in kv_in.chunks_exact(2 * c).enumerate() {
+                    let from = i * HEAD;
+                    rotate(
+                        &row[head..head + HEAD],
+                        &mut k[from..from + HEAD],
+                        p.k_scale.values(),
+                        &rot_kv.cos.values()[from / 2..],
+                        &rot_kv.sin.values()[from / 2..],
+                    );
+                    v[from..from + HEAD].copy_from_slice(&row[c + head..c + head + HEAD]);
+                }
+                for start in (0..nq).step_by(TILE) {
+                    let rows = (nq - start).min(TILE);
+                    let scores = &mut scores[..rows * nk];
+                    let out = &mut output[..rows * HEAD];
+                    kernels::product(
+                        &q[start * HEAD..(start + rows) * HEAD],
+                        &k,
+                        scores,
+                        HEAD,
+                        true,
+                    );
+                    kernels::softmax(scores, nk);
+                    kernels::product(scores, &v, out, nk, false);
+                    for (y, z) in target[start * c..]
+                        .chunks_exact_mut(c)
+                        .zip(out.as_chunks::<HEAD>().0)
+                    {
+                        y[head..head + HEAD].copy_from_slice(z);
+                    }
+                }
+            }
+        }
+        Ok(Self::new(vec![batch, nq_i, c_i], data))
+    }
 }

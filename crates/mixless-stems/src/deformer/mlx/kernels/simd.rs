@@ -395,3 +395,138 @@ pub(super) const ATTN_OUT_TRANSPOSE_SRC: &CStr = c"
     const size_t out_off = size_t(bn) * (size_t(H) * 64) + size_t(h) * 64 + i0;
     *(device vec<T, 2>*)(out + out_off) = *(const device vec<T, 2>*)(x + in_off);
 ";
+
+/// Final-block 6/12 pre-QKV gather-transpose + LayerNorm: emits full 12-source
+/// LayerNorm (`norm_full [LEN, 12*D0, C]`) for K/V while writing un-normalized
+/// residual (`x_kept`) and LayerNorm (`norm_kept`) ONLY for the 6 kept output
+/// sources `HEADS = [0, 1, 2, 3, 8, 10]` (`[LEN, 6*D0, C]`).
+/// Threadgroup = (C/4, 1, 1), Grid = (C/4, 12 * D0, LEN).
+pub(super) const GATHER_TRANSPOSE_LN_HEADS_SRC: &CStr = c"
+    const uint D0 = uint(src_shape[0]);
+    const uint S = uint(src_shape[1]);
+    const uint D2 = uint(src_shape[2]);
+    const uint C = uint(src_shape[3]);
+    const uint START = uint(start_buf[0]);
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sd0 = threadgroup_position_in_grid.y;
+    const uint l = threadgroup_position_in_grid.z;
+    const uint s = sd0 / D0;
+    const uint d0 = sd0 - s * D0;
+    const uint d2 = START + l;
+    const uint c4 = C / 4;
+    const uint nsg = c4 / 32;
+    const int kept_s = (s < 4) ? int(s) : ((s == 8) ? 4 : ((s == 10) ? 5 : -1));
+
+    const size_t src_row = ((size_t(d0) * size_t(S) + size_t(s)) * size_t(D2) + size_t(d2)) * size_t(c4);
+    const size_t full_row = (size_t(l) * size_t(S * D0) + size_t(sd0)) * size_t(c4);
+
+    vec<T, 4> v = reinterpret_cast<const device vec<T, 4>*>(src)[src_row + tid];
+    size_t kept_row = 0;
+    if (kept_s >= 0) {
+        kept_row = (size_t(l) * size_t(6 * D0) + size_t(uint(kept_s) * D0 + d0)) * size_t(c4);
+        reinterpret_cast<device vec<T, 4>*>(x_kept)[kept_row + tid] = v;
+    }
+
+    float f0 = float(v.x), f1 = float(v.y), f2 = float(v.z), f3 = float(v.w);
+    threadgroup float scratch[8];
+    threadgroup float shared_mean;
+    threadgroup float shared_inv;
+
+    float psum = metal::simd_sum(f0 + f1 + f2 + f3);
+    if (lane == 0) scratch[sg] = psum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = (lane < nsg) ? scratch[lane] : 0.0f;
+        tot = metal::simd_sum(tot);
+        if (lane == 0) shared_mean = tot * (1.0f / float(C));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean = shared_mean;
+
+    float d0v = f0 - mean, d1v = f1 - mean, d2v = f2 - mean, d3v = f3 - mean;
+    float pvar = metal::simd_sum(d0v * d0v + d1v * d1v + d2v * d2v + d3v * d3v);
+    if (lane == 0) scratch[sg] = pvar;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float tot = (lane < nsg) ? scratch[lane] : 0.0f;
+        tot = metal::simd_sum(tot);
+        if (lane == 0) shared_inv = metal::rsqrt(tot * (1.0f / float(C)) + 1e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = shared_inv;
+
+    vec<T, 4> w = reinterpret_cast<const device vec<T, 4>*>(weight)[tid];
+    vec<T, 4> b = reinterpret_cast<const device vec<T, 4>*>(bias)[tid];
+    vec<T, 4> norm_v = vec<T, 4>(
+        T(d0v * inv * float(w.x) + float(b.x)),
+        T(d1v * inv * float(w.y) + float(b.y)),
+        T(d2v * inv * float(w.z) + float(b.z)),
+        T(d3v * inv * float(w.w) + float(b.w))
+    );
+    reinterpret_cast<device vec<T, 4>*>(norm_full)[full_row + tid] = norm_v;
+    if (kept_s >= 0) {
+        reinterpret_cast<device vec<T, 4>*>(norm_kept)[kept_row + tid] = norm_v;
+    }
+";
+
+/// Fused Q-only RMSNorm (dim=64) + interleaved RoPE + [B, NQ, H, 64] -> [B, H, NQ, 64].
+/// Threadgroup = (32, H, 1), Grid = (32, H, B * NQ).
+pub(super) const Q_ROPE_SRC: &CStr = c"
+    const uint N = uint(q_in_shape[1]);
+    const uint H = uint(q_in_shape[2]) / 64;
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = thread_position_in_threadgroup.y;
+    const uint bn = threadgroup_position_in_grid.z;
+    const uint b = bn / N;
+    const uint n = bn - b * N;
+    const size_t C = size_t(H) * 64;
+    const size_t base = size_t(bn) * C + size_t(h) * 64;
+    const uint i0 = lane * 2;
+    const size_t out_off = ((size_t(b) * size_t(H) + size_t(h)) * size_t(N) + size_t(n)) * 64 + i0;
+
+    const float c_val = float(cos_tab[size_t(n) * 32 + lane]);
+    const float s_val = float(sin_tab[size_t(n) * 32 + lane]);
+
+    vec<T, 2> qv = *(const device vec<T, 2>*)(q_in + base + i0);
+    float q0 = float(qv.x);
+    float q1 = float(qv.y);
+    float q_ss = metal::simd_sum(q0 * q0 + q1 * q1);
+    float q_inv = metal::rsqrt(q_ss * (1.0f / 64.0f) + 1e-6f);
+    vec<T, 2> qs = *(const device vec<T, 2>*)(q_scale + i0);
+    q0 = q0 * q_inv * float(qs.x);
+    q1 = q1 * q_inv * float(qs.y);
+    *(device vec<T, 2>*)(q_out + out_off) = vec<T, 2>(T(q0 * c_val - q1 * s_val), T(q1 * c_val + q0 * s_val));
+";
+
+/// Fused KV split + K RMSNorm (dim=64) + interleaved RoPE + [B, NK, 2*H*64] -> [B, H, NK, 64].
+/// Threadgroup = (32, H, 1), Grid = (32, H, B * NK).
+pub(super) const KV_ROPE_SPLIT_SRC: &CStr = c"
+    const uint N = uint(kv_in_shape[1]);
+    const uint H = uint(kv_in_shape[2]) / 128;
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = thread_position_in_threadgroup.y;
+    const uint bn = threadgroup_position_in_grid.z;
+    const uint b = bn / N;
+    const uint n = bn - b * N;
+    const size_t C = size_t(H) * 64;
+    const size_t base = size_t(bn) * (2 * C) + size_t(h) * 64;
+    const uint i0 = lane * 2;
+    const size_t out_off = ((size_t(b) * size_t(H) + size_t(h)) * size_t(N) + size_t(n)) * 64 + i0;
+
+    const float c_val = float(cos_tab[size_t(n) * 32 + lane]);
+    const float s_val = float(sin_tab[size_t(n) * 32 + lane]);
+
+    vec<T, 2> kv = *(const device vec<T, 2>*)(kv_in + base + i0);
+    float k0 = float(kv.x);
+    float k1 = float(kv.y);
+    float k_ss = metal::simd_sum(k0 * k0 + k1 * k1);
+    float k_inv = metal::rsqrt(k_ss * (1.0f / 64.0f) + 1e-6f);
+    vec<T, 2> ks = *(const device vec<T, 2>*)(k_scale + i0);
+    k0 = k0 * k_inv * float(ks.x);
+    k1 = k1 * k_inv * float(ks.y);
+    *(device vec<T, 2>*)(k_out + out_off) = vec<T, 2>(T(k0 * c_val - k1 * s_val), T(k1 * c_val + k0 * s_val));
+
+    *(device vec<T, 2>*)(v_out + out_off) = *(const device vec<T, 2>*)(kv_in + base + C + i0);
+";

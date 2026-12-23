@@ -8,6 +8,7 @@ use super::graph::Tensor;
 use crate::{Error, Result};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ffi::{c_char, c_void, CStr},
     ptr,
     rc::Rc,
@@ -124,11 +125,30 @@ pub(in super::super) struct Device {
     stream: Handle,
     kernels: kernels::KernelSet,
     fast_int8: RefCell<Option<kernels::FastInt8>>,
+    start_bufs: RefCell<HashMap<i32, Handle>>,
     use_nax: Cell<bool>,
     previous_cache_limit: Option<usize>,
     dtype: i32,
 }
 impl Device {
+    fn start_buf(&self, start: i32) -> Result<Handle> {
+        if let Some(&h) = self.start_bufs.borrow().get(&start) {
+            return Ok(h);
+        }
+        let val = [start as f32];
+        let dims = [1i32];
+        let id = unsafe { (self.api.array_new_data)(val.as_ptr().cast(), dims.as_ptr(), 1, FLOAT) };
+        if id.0.is_null() {
+            return Err(failed());
+        }
+        if unsafe { (self.api.array_eval)(id) } != 0 {
+            unsafe { (self.api.array_free)(id) };
+            return Err(failed());
+        }
+        self.start_bufs.borrow_mut().insert(start, id);
+        Ok(id)
+    }
+
     pub(in super::super) fn full_precision(&self) -> bool {
         self.dtype == FLOAT
     }
@@ -154,6 +174,7 @@ impl Device {
             stream,
             kernels: kernel_set,
             fast_int8: RefCell::new(None),
+            start_bufs: RefCell::new(HashMap::new()),
             use_nax: Cell::new(false),
             previous_cache_limit: None,
             dtype: match precision {
@@ -207,6 +228,11 @@ impl Drop for Device {
         }
         if let Some(int8) = self.fast_int8.get_mut().take() {
             int8.clear();
+        }
+        for (_, h) in self.start_bufs.get_mut().drain() {
+            if !h.0.is_null() {
+                unsafe { (self.api.array_free)(h) };
+            }
         }
         unsafe {
             (self.api.stream_free)(self.stream);
@@ -291,7 +317,7 @@ impl Array {
         // The returned pointer remains borrowed only during the owned copy.
         unsafe {
             let n = (api.array_size)(result.id);
-            if n == 0 || n > 2049 * 174 * 4 || (api.array_dtype)(result.id) != FLOAT {
+            if n == 0 || n > 6 * 2049 * 174 * 4 || (api.array_dtype)(result.id) != FLOAT {
                 return Err(failed());
             }
             let data = (api.array_data_float32)(result.id);

@@ -124,8 +124,10 @@ pub(super) const NAX_LINEAR_SRC: &CStr = c"
 
 /// Metal 4 NAX FlashAttention (head_dim=64, scale=0.125) supporting both square
 /// and rectangular (NQ != NK) attention with fused [B,H,NQ,64] -> [B,NQ,H*64] store.
-/// 8 KB threadgroup score/probability buffer uses BK=128 for T=half (4 elems/lane)
-/// or BK=64 for T=float (2 elems/lane). Online softmax & output accumulation stay
+/// Uses BQ=64, NUM_SG=4 with 16 KB threadgroup score/probability buffer (BK=128 for
+/// T=half, BK=64 for T=float) and optional 8 KB threadgroup Q preload (CACHE_Q=true
+/// for T=half, cutting global K/V reads by 50% and Q reads by 18x while staying at
+/// 25.3 KB < 32 KB threadgroup memory). Online softmax & output accumulation stay
 /// in FP32 with 2-row ILP and skip-rescale when no row max changes in a K-tile.
 pub(super) const NAX_FLASH_ATTN_SRC: &CStr = c"
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400) && defined(__HAVE_TENSOR__)
@@ -161,6 +163,7 @@ pub(super) const NAX_FLASH_ATTN_SRC: &CStr = c"
     matmul2d<desc_pv, execution_simdgroups<NUM_SG>> op_pv;
 
     threadgroup T smem_buf[BQ * BK];
+    threadgroup T q_smem[CACHE_Q ? (BQ * 64) : 1];
     threadgroup float row_max[BQ];
     threadgroup float row_sum[BQ];
     threadgroup float row_scale[BQ];
@@ -169,6 +172,17 @@ pub(super) const NAX_FLASH_ATTN_SRC: &CStr = c"
     for (uint r = tid; r < uint(BQ); r += uint(NUM_SG * 32)) {
         row_max[r] = -INFINITY;
         row_sum[r] = 0.0f;
+    }
+    if constexpr (CACHE_Q) {
+        const int q_valid = metal::min(BQ, NQ - q0);
+        for (int idx4 = int(tid); idx4 < BQ * 16; idx4 += NUM_SG * 32) {
+            int r = idx4 >> 4;
+            int c4 = (idx4 & 15) << 2;
+            vec<T, 4> val = (r < q_valid)
+                ? *reinterpret_cast<const device vec<T, 4>*>(q + q_off + (size_t(q0 + r) << 6) + size_t(c4))
+                : vec<T, 4>(T(0));
+            *reinterpret_cast<threadgroup vec<T, 4>*>(q_smem + (r << 6) + c4) = val;
+        }
     }
 
     auto tS_smem = tensor<threadgroup T, extents<int32_t, BK, BQ>, tensor_inline>(
@@ -188,7 +202,17 @@ pub(super) const NAX_FLASH_ATTN_SRC: &CStr = c"
     for (int k0 = 0; k0 < NK; k0 += BK) {
         const bool full_k = (k0 + BK <= NK);
         if (tid == 0) tile_changed = 0;
-        if (full_q && full_k) {
+        if constexpr (CACHE_Q) {
+            auto tQ_smem = tensor<threadgroup T, extents<int32_t, 64, BQ>, tensor_inline>(
+                q_smem, extents<int32_t, 64, BQ>());
+            if (full_k) {
+                auto sK = tK.template slice<64, BK>(0, k0);
+                op_qk.run(tQ_smem, sK, tS_smem);
+            } else {
+                auto sK = tK.slice(0, k0);
+                op_qk.run(tQ_smem, sK, tS_smem);
+            }
+        } else if (full_q && full_k) {
             auto sQ = tQ.template slice<64, BQ>(0, q0);
             auto sK = tK.template slice<64, BK>(0, k0);
             op_qk.run(sQ, sK, tS_smem);

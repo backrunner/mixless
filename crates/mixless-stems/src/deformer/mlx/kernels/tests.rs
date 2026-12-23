@@ -445,6 +445,105 @@ fn fused_kernels_match_reference_ops() {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(d < tol, "attend_heads diff {d}");
+
+            // Pre-QKV split attend_pruned + gather_transpose_norm_heads exact equivalence
+            let q4 = qkv
+                .range(2, 0, c_sz)
+                .unwrap()
+                .reshape(&[b_sz, sources, span, c_sz])
+                .unwrap();
+            let q_raw = Array::join(
+                &heads
+                    .iter()
+                    .map(|&s| q4.range(1, s as i32, 1).unwrap())
+                    .collect::<Vec<_>>(),
+                1,
+            )
+            .unwrap()
+            .reshape(&[b_sz, heads.len() as i32 * span, c_sz])
+            .unwrap();
+            let kv_raw = qkv.range(2, c_sz, 2 * c_sz).unwrap();
+            let rot_c4 = rot.cos.reshape(&[sources, span, 32]).unwrap();
+            let rot_s4 = rot.sin.reshape(&[sources, span, 32]).unwrap();
+            let rot_q = Rotary {
+                cos: Array::join(
+                    &heads
+                        .iter()
+                        .map(|&s| rot_c4.range(0, s as i32, 1).unwrap())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+                .unwrap()
+                .reshape(&[heads.len() as i32 * span, 32])
+                .unwrap(),
+                sin: Array::join(
+                    &heads
+                        .iter()
+                        .map(|&s| rot_s4.range(0, s as i32, 1).unwrap())
+                        .collect::<Vec<_>>(),
+                    0,
+                )
+                .unwrap()
+                .reshape(&[heads.len() as i32 * span, 32])
+                .unwrap(),
+            };
+            let split_pruned = q_raw
+                .attend_pruned(&kv_raw, &attn, &rot_q, &rot)
+                .unwrap()
+                .download()
+                .unwrap();
+            let d_split = split_pruned
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d_split < tol, "attend_pruned diff {d_split}");
+
+            let gsrc_v: Vec<f32> = (0..(span * 12 * 5 * c_sz) as usize)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let gsrc = Array::upload(&dev, &gsrc_v, &[span, 12, 5, c_sz]).unwrap();
+            let (xk, nk, nf) = gsrc
+                .gather_transpose_norm_heads(1, b_sz, &attn.norm)
+                .unwrap();
+            let (xf, nf_ref) = gsrc.gather_transpose_norm(1, b_sz, &attn.norm).unwrap();
+            let xf4 = xf.reshape(&[b_sz, 12, span, c_sz]).unwrap();
+            let nf4 = nf_ref.reshape(&[b_sz, 12, span, c_sz]).unwrap();
+            let xk_ref = Array::join(
+                &heads
+                    .iter()
+                    .map(|&s| xf4.range(1, s as i32, 1).unwrap())
+                    .collect::<Vec<_>>(),
+                1,
+            )
+            .unwrap()
+            .reshape(&[b_sz, 6 * span, c_sz])
+            .unwrap();
+            let nk_ref = Array::join(
+                &heads
+                    .iter()
+                    .map(|&s| nf4.range(1, s as i32, 1).unwrap())
+                    .collect::<Vec<_>>(),
+                1,
+            )
+            .unwrap()
+            .reshape(&[b_sz, 6 * span, c_sz])
+            .unwrap();
+            assert_eq!(
+                xk.download().unwrap(),
+                xk_ref.download().unwrap(),
+                "gather_transpose_norm_heads x_kept must be exact"
+            );
+            assert_eq!(
+                nk.download().unwrap(),
+                nk_ref.download().unwrap(),
+                "gather_transpose_norm_heads norm_kept must match"
+            );
+            assert_eq!(
+                nf.download().unwrap(),
+                nf_ref.download().unwrap(),
+                "gather_transpose_norm_heads norm_full must match"
+            );
         }
     }
 

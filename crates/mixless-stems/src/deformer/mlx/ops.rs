@@ -127,7 +127,7 @@ impl Tensor for Array {
     type Device = Rc<Device>;
     // 186 = 62 * 3 = 31 * 6; 174 = 58 * 3 = 29 * 6 (exact divisors, no tail tile).
     const JOINT_TILE: i32 = 3;
-    const FUSION_TILE: i32 = 308;
+    const FUSION_TILE: i32 = 77;
 
     fn joint_tile(&self) -> i32 {
         if self.ctx.use_nax.get() {
@@ -138,17 +138,18 @@ impl Tensor for Array {
     }
 
     fn fusion_tile(&self) -> i32 {
-        // f0 has 2*186 = 372 rows (single tile, zero concat on NAX);
-        // f1 has 2*616 = 1232 rows (4 even tiles of 308 on NAX, 8 of 154 on fallback).
+        // Keep 2 in-flight FFN intermediates [tile * 348, 4 * C] inside Apple GPU SLC cache:
+        // f0 (6 * 186 = 1116 rows): 36 even tiles of 31;
+        // f1 (6 * 616 = 3696 rows): 48 even tiles of 77.
         let c = *self.shape().last().unwrap_or(&0);
         if self.ctx.use_nax.get() {
             if c >= 512 {
-                372
+                31
             } else {
-                308
+                77
             }
         } else {
-            154
+            77
         }
     }
 
@@ -407,10 +408,10 @@ impl Tensor for Array {
             return Ok((x, n));
         }
         let c4 = c / 4;
-        let start_buf = Array::new(&self.ctx, &[start as f32], &[1])?;
-        let mut outs = self.ctx.kernels.gather_transpose_ln.apply(
+        let start_h = self.ctx.start_buf(start)?;
+        let mut outs = self.ctx.kernels.gather_transpose_ln.apply_handles(
             &self.ctx,
-            &[self, &norm.w, &norm.b, &start_buf],
+            &[self.id, norm.w.id, norm.b.id, start_h],
             &[
                 (&[len, s * d0, c], self.ctx.dtype),
                 (&[len, s * d0, c], self.ctx.dtype),
@@ -422,6 +423,63 @@ impl Tensor for Array {
         let norm_out = outs.pop().unwrap();
         let x_out = outs.pop().unwrap();
         Ok((x_out, norm_out))
+    }
+
+    fn gather_transpose_norm_heads(
+        &self,
+        start: i32,
+        len: i32,
+        norm: &Layer<Self>,
+    ) -> Result<(Self, Self, Self)> {
+        if let Some(int8) = self.ctx.fast_int8.borrow().as_ref() {
+            if let Some(out) = int8.try_gather_transpose_norm_heads(self, start, len, norm)? {
+                return Ok(out);
+            }
+        }
+        let &[d0, s, _, c] = self.shape() else {
+            return Err(failed());
+        };
+        if s != 12 || c % 128 != 0 || c / 128 > 8 {
+            let (x_full, n_full) = self.gather_transpose_norm(start, len, norm)?;
+            let x4 = x_full.reshape(&[len, s, d0, c])?;
+            let n4 = n_full.reshape(&[len, s, d0, c])?;
+            let heads = super::super::graph::HEADS;
+            let x_kept = Self::join(
+                &heads
+                    .iter()
+                    .map(|&h| x4.range(1, h as i32, 1))
+                    .collect::<Result<Vec<_>>>()?,
+                1,
+            )?
+            .reshape(&[len, 6 * d0, c])?;
+            let n_kept = Self::join(
+                &heads
+                    .iter()
+                    .map(|&h| n4.range(1, h as i32, 1))
+                    .collect::<Result<Vec<_>>>()?,
+                1,
+            )?
+            .reshape(&[len, 6 * d0, c])?;
+            return Ok((x_kept, n_kept, n_full));
+        }
+        let c4 = c / 4;
+        let start_h = self.ctx.start_buf(start)?;
+        let mut outs = self.ctx.kernels.gather_transpose_ln_heads.apply_handles(
+            &self.ctx,
+            &[self.id, norm.w.id, norm.b.id, start_h],
+            &[
+                (&[len, 6 * d0, c], self.ctx.dtype),
+                (&[len, 6 * d0, c], self.ctx.dtype),
+                (&[len, 12 * d0, c], self.ctx.dtype),
+            ],
+            [c4, 12 * d0, len],
+            [c4, 1, 1],
+            &[TemplateArg::Dtype(c"T", self.ctx.dtype)],
+        )?;
+        let norm_full = outs.pop().unwrap();
+        let norm_kept = outs.pop().unwrap();
+        let x_kept = outs.pop().unwrap();
+        Ok((x_kept, norm_kept, norm_full))
     }
 
     fn fusion_pair_norm(
@@ -447,10 +505,10 @@ impl Tensor for Array {
             return Ok((x, n));
         }
         let c4 = c / 4;
-        let start_buf = Array::new(&self.ctx, &[start as f32], &[1])?;
-        let mut outs = self.ctx.kernels.fusion_pair_ln.apply(
+        let start_h = self.ctx.start_buf(start)?;
+        let mut outs = self.ctx.kernels.fusion_pair_ln.apply_handles(
             &self.ctx,
-            &[self, skip, &norm.w, &norm.b, &start_buf],
+            &[self.id, skip.id, norm.w.id, norm.b.id, start_h],
             &[
                 (&[len, 2 * t, c], self.ctx.dtype),
                 (&[len, 2 * t, c], self.ctx.dtype),
@@ -469,6 +527,13 @@ impl Tensor for Array {
             return self.linear(p);
         }
         op!(self, conv1d, p.w.id, 1, pad, 1, groups)?.add(&p.b)
+    }
+
+    fn conv1_add(&self, p: &Layer<Self>, residual: &Self) -> Result<Self> {
+        if p.w.shape().len() == 2 {
+            return self.linear_add(p, residual);
+        }
+        residual.add(&self.conv1(p, 0, 1)?)
     }
 
     fn conv2(
@@ -518,6 +583,7 @@ impl Tensor for Array {
         self.attend_impl(p, rot, None)
     }
 
+    #[cfg(test)]
     fn attend_heads(
         &self,
         p: &Attention<Self>,
@@ -527,9 +593,111 @@ impl Tensor for Array {
     ) -> Result<Self> {
         self.attend_impl(p, rot, Some((sources, heads)))
     }
+
+    fn attend_pruned(
+        &self,
+        kv: &Self,
+        p: &Attention<Self>,
+        rot_q: &Rotary<Self>,
+        rot_kv: &Rotary<Self>,
+    ) -> Result<Self> {
+        if let Some(int8) = self.ctx.fast_int8.borrow().as_ref() {
+            if let Some(out) = int8.try_attend_pruned(self, kv, p, rot_q, rot_kv)? {
+                return Ok(out);
+            }
+        }
+        let (&[b, nq, c], &[b_kv, nk, two_c]) = (self.shape(), kv.shape()) else {
+            return Err(failed());
+        };
+        if b != b_kv || two_c != 2 * c {
+            return Err(failed());
+        }
+        let h = c / 64;
+        let q = self
+            .ctx
+            .kernels
+            .q_rope
+            .apply(
+                &self.ctx,
+                &[self, &p.q_scale, &rot_q.cos, &rot_q.sin],
+                &[(&[b, h, nq, 64], self.ctx.dtype)],
+                [32, h, b * nq],
+                [32, h, 1],
+                &[TemplateArg::Dtype(c"T", self.ctx.dtype)],
+            )?
+            .pop()
+            .unwrap();
+        let mut kv_outs = self.ctx.kernels.kv_rope_split.apply(
+            &self.ctx,
+            &[kv, &p.k_scale, &rot_kv.cos, &rot_kv.sin],
+            &[
+                (&[b, h, nk, 64], self.ctx.dtype),
+                (&[b, h, nk, 64], self.ctx.dtype),
+            ],
+            [32, h, b * nk],
+            [32, h, 1],
+            &[TemplateArg::Dtype(c"T", self.ctx.dtype)],
+        )?;
+        let v = kv_outs.pop().unwrap();
+        let k = kv_outs.pop().unwrap();
+        Self::flash_attend_qkv(&q, &k, &v, b, h, nq, c)
+    }
 }
 
 impl Array {
+    fn flash_attend_qkv(
+        q: &Self,
+        k: &Self,
+        v: &Self,
+        b: i32,
+        h: i32,
+        nq: i32,
+        c: i32,
+    ) -> Result<Self> {
+        if q.ctx.use_nax.get() {
+            let (num_sg, bq) = (4i32, 64i32);
+            let cache_q = q.ctx.dtype == HALF;
+            let bk = if cache_q { 128i32 } else { 64i32 };
+            let nt = num_sg * 32;
+            let gx = ((nq + bq - 1) / bq) * nt;
+            let mut outs = q.ctx.kernels.nax_flash_attn.apply(
+                &q.ctx,
+                &[q, k, v],
+                &[(&[b, nq, c], q.ctx.dtype)],
+                [gx, h, b],
+                [nt, 1, 1],
+                &[
+                    TemplateArg::Dtype(c"T", q.ctx.dtype),
+                    TemplateArg::Int(c"NUM_SG", num_sg),
+                    TemplateArg::Int(c"BQ", bq),
+                    TemplateArg::Int(c"BK", bk),
+                    TemplateArg::Bool(c"CACHE_Q", cache_q),
+                ],
+            )?;
+            return Ok(outs.pop().unwrap());
+        }
+        let attn = op!(
+            q,
+            fast_scaled_dot_product_attention,
+            k.id,
+            v.id,
+            0.125,
+            c"".as_ptr(),
+            EMPTY,
+            EMPTY,
+            true
+        )?;
+        let mut outs = q.ctx.kernels.attn_out_transpose.apply(
+            &q.ctx,
+            &[&attn],
+            &[(&[b, nq, c], q.ctx.dtype)],
+            [32, h, b * nq],
+            [32, h, 1],
+            &[TemplateArg::Dtype(c"T", q.ctx.dtype)],
+        )?;
+        Ok(outs.pop().unwrap())
+    }
+
     fn attend_impl(
         &self,
         p: &Attention<Self>,
@@ -579,53 +747,7 @@ impl Array {
             (q_full, n)
         };
 
-        // 2. Metal 4 NAX FlashAttention with fused [B, H, NQ, 64] -> [B, NQ, C] output store.
-        // BK=128 fits 32x128 half scores in the same 8 KB threadgroup buffer as 32x64 float.
-        if self.ctx.use_nax.get() {
-            let (num_sg, bq) = (2i32, 32i32);
-            let bk = if self.ctx.dtype == HALF {
-                128i32
-            } else {
-                64i32
-            };
-            let nt = num_sg * 32;
-            let gx = ((nq + bq - 1) / bq) * nt;
-            let mut outs = self.ctx.kernels.nax_flash_attn.apply(
-                &self.ctx,
-                &[&q, &k, &v],
-                &[(&[b, nq, c], self.ctx.dtype)],
-                [gx, h, b],
-                [nt, 1, 1],
-                &[
-                    TemplateArg::Dtype(c"T", self.ctx.dtype),
-                    TemplateArg::Int(c"NUM_SG", num_sg),
-                    TemplateArg::Int(c"BQ", bq),
-                    TemplateArg::Int(c"BK", bk),
-                ],
-            )?;
-            return Ok(outs.pop().unwrap());
-        }
-
-        // Fallback (M1-M4 / macOS 14-15): MLX fused SDPA + coalesced SIMD transpose.
-        let attn = op!(
-            &q,
-            fast_scaled_dot_product_attention,
-            k.id,
-            v.id,
-            0.125,
-            c"".as_ptr(),
-            EMPTY,
-            EMPTY,
-            true
-        )?;
-        let mut outs = self.ctx.kernels.attn_out_transpose.apply(
-            &self.ctx,
-            &[&attn],
-            &[(&[b, nq, c], self.ctx.dtype)],
-            [32, h, b * nq],
-            [32, h, 1],
-            &[TemplateArg::Dtype(c"T", self.ctx.dtype)],
-        )?;
-        Ok(outs.pop().unwrap())
+        // 2. Metal 4 NAX FlashAttention (or Metal 3 SDPA fallback) with fused output store.
+        Self::flash_attend_qkv(&q, &k, &v, b, h, nq, c)
     }
 }
