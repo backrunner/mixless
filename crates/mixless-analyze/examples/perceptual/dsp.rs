@@ -650,8 +650,21 @@ pub(super) fn measure_vocal_masking_db(
                     } else {
                         0.0
                     };
-                    let ip = if i_db > -80.0 {
-                        (ch_amp * i_stem).powi(2) * mid_eq_lin * 10.0f64.powf(i_db / 10.0)
+                    let ip = if let Some(power) = &sf.power {
+                        let mut gains = row.map_or([1.; 6], |r| r.stems[phys_deck]);
+                        // All non-vocal, non-drum midrange can mask a singer.
+                        gains[0] = 0.;
+                        gains[1] = 0.;
+                        ch_amp.powi(2) * mid_eq_lin * f64::from(power.projected(1, gains))
+                    } else if i_db > -80.0 {
+                        let backing = 10.0f64.powf(i_db / 10.0);
+                        let bass = sf.bass_band_db.map_or(0., |bands| {
+                            10.0f64.powf(f64::from(bands[1]) / 10.).min(backing)
+                        });
+                        let b_stem = row.map_or(1., |r| f64::from(r.stems[phys_deck][3]));
+                        ch_amp.powi(2)
+                            * mid_eq_lin
+                            * (i_stem.powi(2) * (backing - bass) + b_stem.powi(2) * bass)
                     } else {
                         0.0
                     };
@@ -927,7 +940,7 @@ mod tests {
             tonal_frames: Vec::new(),
             moments: Vec::new(),
             stems: Some(StemAnalysis {
-                version: 3,
+                version: 2,
                 separator_sha256: String::new(),
                 notes_sha256: String::new(),
                 duration_sec: 16.0,
@@ -952,6 +965,7 @@ mod tests {
                         note_chroma: [0.0; 12],
                         bass_rms: None,
                         bass_band_db: None,
+                        power: None,
                     })
                     .collect(),
                 notes: Vec::new(),
@@ -1016,5 +1030,40 @@ mod tests {
             m_clash > 5.5,
             "Expected >= 5.5 dB masking on equal-power dual vocals, got {m_clash}"
         );
+
+        let mut keyboard = [make_track(1, true), make_track(2, false)];
+        for track in &mut keyboard {
+            let stems = track.stems.as_mut().unwrap();
+            stems.version = 3;
+            for frame in &mut stems.frames {
+                let mut power = mixless_protocol::StemPower::default();
+                power.bands[1][4] = 0.1;
+                frame.power = Some(Box::new(power));
+            }
+        }
+        let masking = |keys: f32| {
+            let controls = [parse_routing(&json!({
+                "frame": 0,
+                "xfader": 0.,
+                "faders": [1., 1.],
+                "playing": [true, true],
+                "stems": [[1., 1., 1., 1., 1., 1.], [1., 1., 0., 1., keys, 1.]],
+            }))];
+            measure_vocal_masking_db(
+                &keyboard,
+                &controls,
+                &plan,
+                [1, 2],
+                0,
+                0.,
+                0.,
+                4.,
+                48000,
+                -14.,
+                |_| Some(-14.),
+            )
+        };
+        assert!(masking(1.) > 3.);
+        assert_eq!(masking(0.), 0.);
     }
 }
