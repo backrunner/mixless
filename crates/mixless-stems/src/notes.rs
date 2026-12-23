@@ -9,6 +9,8 @@ const SAMPLES: usize = 43844;
 const HOP: usize = 256;
 const TRIM: usize = 15;
 const STRIDE: usize = SAMPLES - 2 * TRIM * HOP;
+const WINDOW_FRAMES: usize = 172;
+const SILENCE_PEAK: f32 = 1e-6;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Note {
@@ -42,94 +44,165 @@ impl crate::worker::ModelSession {
             .map(|s| (s[0] + s[1]) * 0.5)
             .collect();
         let mono = crate::resample::convert(&mono, 1, 44100, 22050);
-        let mut frames = Vec::new();
-        let mut times = Vec::new();
-        for start in (0..mono.len() + TRIM * HOP).step_by(STRIDE) {
+        let total_span = (mono.len() + TRIM * HOP).max(1);
+        let duration = mono.len() as f32 / 22050.;
+        let starts: Vec<usize> = (0..mono.len() + TRIM * HOP).step_by(STRIDE).collect();
+        let mut frames = Vec::with_capacity(starts.len() * (WINDOW_FRAMES - 2 * TRIM));
+        let mut times = Vec::with_capacity(starts.len() * (WINDOW_FRAMES - 2 * TRIM));
+
+        // Basic Pitch's CQT normalization reduces min/max across the entire input
+        // tensor including axis 0, so each active window must run at batch=1 to
+        // preserve exact per-window normalization while pipelining CPU frame
+        // unpacking with asynchronous worker inference and skipping silent windows.
+        const OUTPUTS: [&str; 3] = [
+            "StatefulPartitionedCall:0",
+            "StatefulPartitionedCall:1",
+            "StatefulPartitionedCall:2",
+        ];
+        let prepare_window = |start: usize| -> Option<Tensor<f32>> {
+            let begin = start as isize - (TRIM * HOP) as isize;
+            let lo = begin.max(0) as usize;
+            let hi = ((begin + SAMPLES as isize).max(0) as usize).min(mono.len());
+            let is_active = lo < hi
+                && mono[lo..hi]
+                    .iter()
+                    .any(|&v| v.abs() > SILENCE_PEAK || !v.is_finite());
+            if !is_active {
+                return None;
+            }
+            let mut audio = vec![0.0f32; SAMPLES];
+            let dst_off = (lo as isize - begin) as usize;
+            audio[dst_off..dst_off + (hi - lo)].copy_from_slice(&mono[lo..hi]);
+            Tensor::from_array(([1usize, SAMPLES, 1], audio)).ok()
+        };
+
+        let mut pending: Option<(usize, crate::worker::PendingRun)> = None;
+        for &start in &starts {
             check(active)?;
             progress(Progress::Notes {
                 stem,
-                percent: (100 * start / (mono.len() + TRIM * HOP).max(1)).min(100) as u8,
+                percent: (100 * start / total_span).min(100) as u8,
             });
-            let mut audio = vec![0.; SAMPLES];
-            for (i, sample) in audio.iter_mut().enumerate() {
-                let at = start as isize + i as isize - (TRIM * HOP) as isize;
-                if at >= 0 && (at as usize) < mono.len() {
-                    *sample = mono[at as usize];
+            let next_tensor = prepare_window(start);
+
+            if let Some((prev_start, prev_run)) = pending.take() {
+                let out = self.finish_run(prev_run, active)?;
+                // Unpack and drop `out` before submitting the next window so ORT's
+                // internal output tensor buffers are never mutated concurrently.
+                unpack_window(prev_start, duration, &out, &mut times, &mut frames)?;
+                drop(out);
+                if let Some(tensor) = next_tensor {
+                    pending = Some((
+                        start,
+                        self.submit_inputs(
+                            vec![("serving_default_input_2:0".into(), tensor)],
+                            &OUTPUTS,
+                            active,
+                        )?,
+                    ));
+                } else {
+                    emit_silent_window(start, duration, &mut times, &mut frames);
                 }
-            }
-            let out = self.run(
-                "serving_default_input_2:0",
-                Tensor::from_array(([1usize, SAMPLES, 1], audio))?,
-                &[
-                    "StatefulPartitionedCall:0",
-                    "StatefulPartitionedCall:1",
-                    "StatefulPartitionedCall:2",
-                ],
-                active,
-            )?;
-            let (cshape, contour) = out[0].try_extract_tensor::<f32>()?;
-            let (shape, note) = out[1].try_extract_tensor::<f32>()?;
-            let (oshape, onset) = out[2].try_extract_tensor::<f32>()?;
-            if shape.len() != 3
-                || shape[0] != 1
-                || shape[2] != 88
-                || shape != oshape
-                || cshape.len() != 3
-                || cshape[0] != 1
-                || cshape[1] != shape[1]
-                || cshape[2] != 264
-                || shape[1] <= (2 * TRIM) as i64
-            {
-                return Err(Error::Model("Unexpected note model output shape".into()));
-            }
-            if contour
-                .iter()
-                .chain(note)
-                .chain(onset)
-                .any(|v| !v.is_finite())
-            {
-                return Err(Error::Model("Non-finite note evidence".into()));
-            }
-            for f in TRIM..shape[1] as usize - TRIM {
-                let sec = (start + (f - TRIM) * HOP) as f32 / 22050.;
-                if sec >= mono.len() as f32 / 22050. {
-                    break;
-                }
-                if times.last().is_some_and(|t| *t >= sec) {
-                    continue;
-                }
-                times.push(sec);
-                frames.push(std::array::from_fn::<_, 88, _>(|p| {
-                    let raw_note = note[f * 88 + p].clamp(0., 1.);
-                    let base = f * 264 + p * 3;
-                    let c_lo = if base > f * 264 {
-                        contour[base - 1]
-                    } else {
-                        0.
-                    };
-                    let c_hi = if p * 3 + 3 < 264 {
-                        contour[base + 3]
-                    } else {
-                        0.
-                    };
-                    let contour_peak = contour[base]
-                        .max(contour[base + 1])
-                        .max(contour[base + 2])
-                        .max(0.85 * c_lo.max(c_hi))
-                        .clamp(0., 1.);
-                    // Sustain vibrato, vocal slides, and guitar bends when the
-                    // 1/3-semitone contour confirms pitched continuity near `p`.
-                    let fused = if raw_note >= 0.16 && contour_peak >= 0.42 {
-                        raw_note.max((0.55 * raw_note + 0.45 * contour_peak).min(0.49))
-                    } else {
-                        raw_note
-                    };
-                    (fused, onset[f * 88 + p].clamp(0., 1.))
-                }));
+            } else if let Some(tensor) = next_tensor {
+                pending = Some((
+                    start,
+                    self.submit_inputs(
+                        vec![("serving_default_input_2:0".into(), tensor)],
+                        &OUTPUTS,
+                        active,
+                    )?,
+                ));
+            } else {
+                emit_silent_window(start, duration, &mut times, &mut frames);
             }
         }
-        Ok(decode(&times, &frames, mono.len() as f32 / 22050.))
+        if let Some((prev_start, prev_run)) = pending.take() {
+            let out = self.finish_run(prev_run, active)?;
+            unpack_window(prev_start, duration, &out, &mut times, &mut frames)?;
+        }
+        Ok(decode(&times, &frames, duration))
     }
+}
+
+fn emit_silent_window(
+    start: usize,
+    duration: f32,
+    times: &mut Vec<f32>,
+    frames: &mut Vec<[(f32, f32); 88]>,
+) {
+    for f in TRIM..WINDOW_FRAMES - TRIM {
+        let sec = (start + (f - TRIM) * HOP) as f32 / 22050.;
+        if sec >= duration {
+            break;
+        }
+        if times.last().is_some_and(|t| *t >= sec) {
+            continue;
+        }
+        times.push(sec);
+        frames.push([(0.0, 0.0); 88]);
+    }
+}
+
+fn unpack_window(
+    start: usize,
+    duration: f32,
+    out: &[ort::value::DynValue],
+    times: &mut Vec<f32>,
+    frames: &mut Vec<[(f32, f32); 88]>,
+) -> Result<()> {
+    let (cshape, contour) = out[0].try_extract_tensor::<f32>()?;
+    let (shape, note) = out[1].try_extract_tensor::<f32>()?;
+    let (oshape, onset) = out[2].try_extract_tensor::<f32>()?;
+    if shape.len() != 3
+        || shape[0] != 1
+        || shape[2] != 88
+        || shape != oshape
+        || cshape.len() != 3
+        || cshape[0] != 1
+        || cshape[1] != shape[1]
+        || cshape[2] != 264
+        || shape[1] <= (2 * TRIM) as i64
+    {
+        return Err(Error::Model("Unexpected note model output shape".into()));
+    }
+    for f in TRIM..shape[1] as usize - TRIM {
+        let sec = (start + (f - TRIM) * HOP) as f32 / 22050.;
+        if sec >= duration {
+            break;
+        }
+        if times.last().is_some_and(|t| *t >= sec) {
+            continue;
+        }
+        times.push(sec);
+        frames.push(std::array::from_fn::<_, 88, _>(|p| {
+            let raw_note = note[f * 88 + p].clamp(0., 1.);
+            let base = f * 264 + p * 3;
+            let c_lo = if base > f * 264 {
+                contour[base - 1]
+            } else {
+                0.
+            };
+            let c_hi = if p * 3 + 3 < 264 {
+                contour[base + 3]
+            } else {
+                0.
+            };
+            let contour_peak = contour[base]
+                .max(contour[base + 1])
+                .max(contour[base + 2])
+                .max(0.85 * c_lo.max(c_hi))
+                .clamp(0., 1.);
+            // Sustain vibrato, vocal slides, and guitar bends when the
+            // 1/3-semitone contour confirms pitched continuity near `p`.
+            let fused = if raw_note >= 0.16 && contour_peak >= 0.42 {
+                raw_note.max((0.55 * raw_note + 0.45 * contour_peak).min(0.49))
+            } else {
+                raw_note
+            };
+            (fused, onset[f * 88 + p].clamp(0., 1.))
+        }));
+    }
+    Ok(())
 }
 
 fn decode(times: &[f32], frames: &[[(f32, f32); 88]], duration: f32) -> Vec<Note> {

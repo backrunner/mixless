@@ -66,21 +66,57 @@ fn pack_five_slice(waves: &[Vec<f32>], from: usize, to: usize) -> Vec<f32> {
 
 /// Measure 5-lane RMS disagreement between the previous coarse window's tail
 /// and the current coarse window's head over their shared `ov_frames` overlap.
+/// Weights each frame by `sin^2(pi * (f + 0.5) / ov_frames)` (`4 * w * (1 - w)`
+/// of the raised-cosine Tukey crossfade) without allocating a temporary copy,
+/// focusing on the audible crossfade interior rather than faded-out STFT edges.
 fn seam_disagreement(prev_tail: &[f32], curr_waves: &[Vec<f32>], mix_ov: &[f32]) -> (f64, f64) {
     let ov_samples = mix_ov.len();
-    if ov_samples == 0 || prev_tail.len() != 5 * ov_samples {
+    if ov_samples == 0 || prev_tail.len() != 5 * ov_samples || curr_waves.len() < 6 {
         return (0.0, 0.0);
     }
     let ov_frames = ov_samples / 2;
-    let curr_head = pack_five_slice(curr_waves, 0, ov_frames);
+    let inv_ov = std::f64::consts::PI / ov_frames as f64;
     let mut diff_sq = 0.0f64;
-    for (&a, &b) in prev_tail.iter().zip(&curr_head) {
-        let d = f64::from(a) - f64::from(b);
-        diff_sq += d * d;
+    let mut mix_sq = 0.0f64;
+    let mut weight_sum = 0.0f64;
+
+    let p_voc = &prev_tail[0..ov_samples];
+    let p_drm = &prev_tail[ov_samples..2 * ov_samples];
+    let p_bas = &prev_tail[2 * ov_samples..3 * ov_samples];
+    let p_key = &prev_tail[3 * ov_samples..4 * ov_samples];
+    let p_sfx = &prev_tail[4 * ov_samples..5 * ov_samples];
+
+    let c_drm = &curr_waves[0][..ov_samples];
+    let c_bas = &curr_waves[1][..ov_samples];
+    let c_voc = &curr_waves[2][..ov_samples];
+    let c_pno = &curr_waves[3][..ov_samples];
+    let c_key = &curr_waves[4][..ov_samples];
+    let c_sfx = &curr_waves[5][..ov_samples];
+
+    for f in 0..ov_frames {
+        let s = ((f as f64 + 0.5) * inv_ov).sin();
+        let w = s * s;
+        weight_sum += w;
+        let i0 = 2 * f;
+        let i1 = i0 + 1;
+        let mut frame_diff = 0.0f64;
+        for ch in [i0, i1] {
+            let dv = f64::from(p_voc[ch]) - f64::from(c_voc[ch]);
+            let dd = f64::from(p_drm[ch]) - f64::from(c_drm[ch]);
+            let db = f64::from(p_bas[ch]) - f64::from(c_bas[ch]);
+            let dk = f64::from(p_key[ch]) - f64::from(c_pno[ch] + c_key[ch]);
+            let ds = f64::from(p_sfx[ch]) - f64::from(c_sfx[ch]);
+            frame_diff += dv * dv + dd * dd + db * db + dk * dk + ds * ds;
+            let mx = f64::from(mix_ov[ch]);
+            mix_sq += w * mx * mx;
+        }
+        diff_sq += w * frame_diff;
     }
-    let dis_rms = (diff_sq / prev_tail.len() as f64).sqrt();
-    let mix_sq: f64 = mix_ov.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    let mix_rms = (mix_sq / ov_samples as f64).sqrt();
+    if weight_sum <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let dis_rms = (diff_sq / (10.0 * weight_sum)).sqrt();
+    let mix_rms = (mix_sq / (2.0 * weight_sum)).sqrt();
     (dis_rms, dis_rms / (mix_rms + 1e-6))
 }
 
@@ -331,6 +367,31 @@ mod tests {
         let (rms1, rel1) = seam_disagreement(&tail, &b, &mix);
         assert!(rms1 > BRIDGE_ABS_THRESHOLD);
         assert!(needs_bridge(rms1, rel1));
+
+        // Counterexample: boundary-only reflect-padding spike at outer Tukey
+        // taper edges (faded to ~0 in output) must not trigger a false bridge,
+        // whereas the same spike energy in the audible crossfade center must.
+        let mut edge_only = a.clone();
+        for f in 0..4 {
+            edge_only[0][2 * f] = 0.25;
+            edge_only[0][2 * (ov_frames - 1 - f)] = 0.25;
+        }
+        let (edge_rms, edge_rel) = seam_disagreement(&tail, &edge_only, &mix);
+        assert!(
+            !needs_bridge(edge_rms, edge_rel),
+            "edge_rms={edge_rms}, edge_rel={edge_rel}"
+        );
+
+        let mut center_spike = a.clone();
+        let mid = ov_frames / 2;
+        for f in (mid - 4)..(mid + 4) {
+            center_spike[0][2 * f] = 0.25;
+        }
+        let (ctr_rms, ctr_rel) = seam_disagreement(&tail, &center_spike, &mix);
+        assert!(
+            needs_bridge(ctr_rms, ctr_rel),
+            "ctr_rms={ctr_rms}, ctr_rel={ctr_rel}"
+        );
     }
     #[test]
     fn both_mixer_groupings_reconstruct_the_same_signal() {

@@ -351,12 +351,19 @@ impl SessionState {
                     .remove(*name)
                     .ok_or_else(|| Error::Model(format!("Missing model output: {name}")))?;
                 let (shape, data) = value.try_extract_tensor::<f32>()?;
+                let batch = inputs
+                    .first()
+                    .and_then(|(_, t)| t.shape().first().copied())
+                    .unwrap_or(1);
+                let note_shape;
                 let expected: &[i64] = if self.name.starts_with("separator") {
                     &[1, 4, 2, 1025, 801]
                 } else if *name == "StatefulPartitionedCall:0" {
-                    &[1, 172, 264]
+                    note_shape = [batch, 172, 264];
+                    &note_shape
                 } else {
-                    &[1, 172, 88]
+                    note_shape = [batch, 172, 88];
+                    &note_shape
                 };
                 if &shape[..] != expected {
                     return Err(Error::Model(format!(
