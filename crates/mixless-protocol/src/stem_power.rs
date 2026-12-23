@@ -12,22 +12,38 @@ pub struct StemPower {
 }
 
 impl StemPower {
+    #[inline]
     pub fn projected(&self, band: usize, gains: [f32; 6]) -> f32 {
         let m = &self.bands[band];
+        let [g0, g1, g2, g3, g4, g5] = gains;
         let mut power = 0.;
-        let mut next = 6;
-        for (i, &g) in gains.iter().enumerate() {
-            power += g * g * m[i];
-            for &other in &gains[i + 1..] {
-                power += 2. * g * other * m[next];
-                next += 1;
-            }
-        }
+        power += g0 * g0 * m[0];
+        power += 2. * g0 * g1 * m[6];
+        power += 2. * g0 * g2 * m[7];
+        power += 2. * g0 * g3 * m[8];
+        power += 2. * g0 * g4 * m[9];
+        power += 2. * g0 * g5 * m[10];
+        power += g1 * g1 * m[1];
+        power += 2. * g1 * g2 * m[11];
+        power += 2. * g1 * g3 * m[12];
+        power += 2. * g1 * g4 * m[13];
+        power += 2. * g1 * g5 * m[14];
+        power += g2 * g2 * m[2];
+        power += 2. * g2 * g3 * m[15];
+        power += 2. * g2 * g4 * m[16];
+        power += 2. * g2 * g5 * m[17];
+        power += g3 * g3 * m[3];
+        power += 2. * g3 * g4 * m[18];
+        power += 2. * g3 * g5 * m[19];
+        power += g4 * g4 * m[4];
+        power += 2. * g4 * g5 * m[20];
+        power += g5 * g5 * m[5];
         power.max(0.)
     }
 
     /// The keyboard and residual parts alone. This projection is used
     /// frequently in the candidate search, before auditioning a finalist.
+    #[inline]
     pub fn backing_power(&self, band: usize, other: f32, keys: f32) -> f32 {
         let m = &self.bands[band];
         // Entry 16 holds the signed product for the pair (2, 4).
@@ -36,19 +52,18 @@ impl StemPower {
 
     /// Signed share of a lane in the original signal, including its
     /// covariance with the other five. The six shares sum to dry power.
+    #[inline]
     pub fn contribution(&self, band: usize, lane: usize) -> f32 {
         let m = &self.bands[band];
-        let mut value = m[lane];
-        let mut next = 6;
-        for i in 0..6 {
-            for j in i + 1..6 {
-                if i == lane || j == lane {
-                    value += m[next];
-                }
-                next += 1;
-            }
+        match lane {
+            0 => m[0] + m[6] + m[7] + m[8] + m[9] + m[10],
+            1 => m[1] + m[6] + m[11] + m[12] + m[13] + m[14],
+            2 => m[2] + m[7] + m[11] + m[15] + m[16] + m[17],
+            3 => m[3] + m[8] + m[12] + m[15] + m[18] + m[19],
+            4 => m[4] + m[9] + m[13] + m[16] + m[18] + m[20],
+            5 => m[5] + m[10] + m[14] + m[17] + m[19] + m[20],
+            _ => m[lane],
         }
-        value
     }
 
     pub(crate) fn valid(&self) -> bool {

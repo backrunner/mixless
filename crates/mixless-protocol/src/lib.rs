@@ -8,8 +8,8 @@ mod fx;
 mod ids;
 mod instrument_phrase;
 pub use instrument_phrase::{
-    instrument_boundaries, instrument_voices, InstrumentBoundary, InstrumentBoundaryKind,
-    InstrumentEvidence, InstrumentScope, InstrumentVoice, TrackInstruments,
+    instrument_boundaries, instrument_voices, with_instrument_boundaries, InstrumentBoundary,
+    InstrumentBoundaryKind, InstrumentEvidence, InstrumentScope, InstrumentVoice, TrackInstruments,
 };
 pub mod inference_runtime;
 mod master;

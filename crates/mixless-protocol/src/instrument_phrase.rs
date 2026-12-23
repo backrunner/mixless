@@ -6,7 +6,9 @@ use serde::Serialize;
 
 mod pattern;
 mod scope;
-pub use scope::{InstrumentEvidence, InstrumentScope, TrackInstruments};
+pub use scope::{
+    with_instrument_boundaries, InstrumentEvidence, InstrumentScope, TrackInstruments,
+};
 mod voices;
 pub use voices::{instrument_voices, InstrumentVoice};
 
@@ -38,9 +40,23 @@ pub fn instrument_boundaries(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
     scope::cached(t).unwrap_or_else(|| detect(t))
 }
 
-pub(super) fn pulse(t: &TrackAnalysis, sec: f32) -> Option<f32> {
+pub(super) fn pulse_with_hint(t: &TrackAnalysis, sec: f32, hint: &mut usize) -> Option<f32> {
     let beats = &t.tempo.beats;
-    let i = beats.partition_point(|b| *b <= sec).saturating_sub(1);
+    let len = beats.len();
+    let i = if len == 0 {
+        0
+    } else {
+        let mut h = (*hint).min(len);
+        if h > 0 && !(beats[h - 1] <= sec) {
+            h = beats.partition_point(|b| *b <= sec);
+        } else {
+            while h < len && beats[h] <= sec {
+                h += 1;
+            }
+        }
+        *hint = h;
+        h.saturating_sub(1)
+    };
     let mut bpm = beats
         .get(i + 1)
         .map_or(t.tempo.global_bpm, |b| 60. / (b - beats[i]));
@@ -56,16 +72,42 @@ pub(super) fn pulse(t: &TrackAnalysis, sec: f32) -> Option<f32> {
     Some(60. / bpm)
 }
 
-fn notes(t: &TrackAnalysis) -> Vec<StemNote> {
+pub(super) fn pulse(t: &TrackAnalysis, sec: f32) -> Option<f32> {
+    let mut hint = 0;
+    pulse_with_hint(t, sec, &mut hint)
+}
+
+#[inline]
+fn frame_at_with_hint<'a>(
+    frames: &'a [crate::StemFrame],
+    sec: f32,
+    hint: &mut usize,
+) -> Option<&'a crate::StemFrame> {
+    let len = frames.len();
+    let h = *hint;
+    let idx = if h < len && (h == 0 || frames[h - 1].end_sec <= sec) && sec < frames[h].end_sec {
+        h
+    } else if h + 1 < len && frames[h].end_sec <= sec && sec < frames[h + 1].end_sec {
+        h + 1
+    } else {
+        frames.partition_point(|f| f.end_sec <= sec)
+    };
+    *hint = idx;
+    frames.get(idx).filter(|f| f.start_sec <= sec)
+}
+
+pub(super) fn notes(t: &TrackAnalysis) -> Vec<StemNote> {
     let Some(s) = &t.stems else { return vec![] };
     let mut result: Vec<StemNote> = vec![];
     let mut last = [None; 128];
+    let mut beat_hint = 0usize;
+    let mut frame_hint = 0usize;
     for note in s
         .notes
         .iter()
         .filter(|n| matches!(n.stem, StemKind::Instruments | StemKind::Keys) && n.confidence >= 0.5)
     {
-        let Some(pulse) = pulse(t, note.start_sec) else {
+        let Some(pulse) = pulse_with_hint(t, note.start_sec, &mut beat_hint) else {
             return vec![];
         };
         let i = note.midi as usize;
@@ -75,7 +117,7 @@ fn notes(t: &TrackAnalysis) -> Vec<StemNote> {
             let prev: &mut StemNote = &mut result[index];
             if note.start_sec >= prev.start_sec
                 && note.start_sec - prev.end_sec <= pulse * 0.1
-                && s.frame_at(note.start_sec)
+                && frame_at_with_hint(&s.frames, note.start_sec, &mut frame_hint)
                     .is_some_and(|f| f.onset[2] < 0.25)
             {
                 prev.end_sec = prev.end_sec.max(note.end_sec);
@@ -109,10 +151,17 @@ fn power(t: &TrackAnalysis, start: f32, end: f32) -> Option<f32> {
     (covered >= end - 0.001).then_some(sum / (end - start))
 }
 
-fn detect(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
+pub(super) fn detect(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
     let Some(s) = &t.stems else { return vec![] };
     // Public callers may inspect old/incomplete analyses outside the planner.
     if !s.valid(t.duration_sec) {
+        return vec![];
+    }
+    detect_validated(t)
+}
+
+pub(super) fn detect_validated(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
+    if t.stems.is_none() {
         return vec![];
     }
     let notes = notes(t);
@@ -121,8 +170,9 @@ fn detect(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
     }
     let mut result = vec![];
     let (mut start, mut end, mut count) = (notes[0].start_sec, notes[0].end_sec, 1);
+    let mut beat_hint = 0usize;
     for n in &notes[1..] {
-        let Some(pulse) = pulse(t, n.start_sec) else {
+        let Some(pulse) = pulse_with_hint(t, n.start_sec, &mut beat_hint) else {
             continue;
         };
         if n.start_sec - end >= pulse * 0.5 {
@@ -155,8 +205,11 @@ fn detect(t: &TrackAnalysis) -> Vec<InstrumentBoundary> {
     // A dense bass pattern must not outvote a sparse evolving upper line in
     // one global similarity score. Follow each pitch/time trajectory and ask
     // every active voice to corroborate the proposed cycle independently.
-    let voices = instrument_voices(t);
-    let candidates = voices.iter().flat_map(|v| pattern::boundaries(t, &v.notes));
+    let voices = voices::voices_from_notes(t, &notes);
+    let good_beats = pattern::good_beat_prefix(t);
+    let candidates = voices
+        .iter()
+        .flat_map(|v| pattern::boundaries_with_beats(t, &v.notes, &good_beats));
     for candidate in candidates {
         let period = candidate.period_sec.unwrap();
         let at = candidate.next_attack_sec;
