@@ -1,11 +1,84 @@
-# AutoMix evaluation, observer version 9
+# AutoMix evaluation, observer version 10
 
 The dry observer reads exported `TrackAnalysis` and `MixPlan` JSON independently
 of the planner's candidate scores. Use one reference analysis for every variant.
 Python 3.10+ and its standard library suffice for scoring. The rendered benchmark
 also needs the Rust examples and local audio. Keep all personal data outside Git.
 
-## Rendered transition scores, version 5
+## Comparing four and six stems
+
+Use the same unweighted analyses and path list in playback order. Supply an
+isolated model and cache directory. Install the requested DeFormer checkpoint
+and note model first. Replace `m` with `s` for a separate S run. Record the
+inference backend and precision with the results. Keep the output private.
+
+```sh
+cargo build --locked --release -p mixless-mixplan --features audit --example automix-audit
+cargo build --locked --release -p mixless-analyze --example deep-audit --example render-set --example perceptual-bench
+target/release/examples/deep-audit raw.json paths.json MODELS CACHE four.json four
+target/release/examples/deep-audit raw.json paths.json MODELS CACHE six.json m
+python3 scripts/compare-stem-layouts.py --four four.json --six six.json --paths paths.json --models MODELS --cache CACHE --output target/matched
+```
+
+The default keeps both queues fixed. `--best` freezes the four-stem Best
+permutation for both runs. Each planner carries entry time, pitch, rate and
+recent strategies across the queue and looks ahead one track. The JSON
+harness passes empty cue lists. Use the desktop audit to test user cues.
+Omit all three of `--paths`, `--models` and `--cache` for a dry run.
+
+Each plan uses its own native evidence. Both dry observations use the **same**
+v3 recording measurements, so the observer sees the same notes, pitch evidence,
+energy reference and clocks. The four-stem Other envelope also controls Keys
+and SFX in this projection. Six-stem controls stay independent. A shared
+reference can inherit separation errors. It cannot establish separator fidelity.
+The two 48 kHz renders use their actual, separate caches. Scoring checks the
+native analysis and plan hashes, the common reference, original file hashes
+and ordered pairs. The four-stem scoring command uses `--reference six.json`
+in addition to its native `--analyses four.json`.
+
+Read `comparison.json` for routing counts, fallbacks, per-transition values
+and paired differences (six minus four). The denominator is the intersection
+of measured occurrences **for each axis**. Keep coverage and unscored cases
+alongside the means. `transition_quality` includes provisional content scores.
+`complete_quality` restricts it to fully observed content on both sides.
+Include boundary cuts in the queue result and report
+the subset with independent controls separately. Repeated cold pairs and
+continuous queues answer different questions. Never pool them as independent
+examples. Internal candidate scores have layout-specific costs and are
+unsuitable for comparing releases.
+
+## Drop Cut
+
+The planner compares the last two local bars before the cut with the first
+two landing bars. It measures level against each song's active reference and
+checks low and high energy shares independently. A stronger natural continuation
+can raise the expected level or spectral support by at most 3 dB. Rhythm uses
+the actual lead-in. Averaging the two landing bars in dB exposes a brief hit
+followed by a hole. The deficit is the larger of the level loss and twice
+the smaller of the activity loss and the larger spectral-share loss, floored
+at zero. A darker sound alone or a half-time groove alone is insufficient.
+The penalty rises from zero at 3 to 0.20 near 6. At 6 the planner skips that
+candidate. Incomplete measurements leave the previous decision unchanged.
+
+The observer locates the cut at B's launch for a boundary cut and at the
+crossfader centre for a catalogue fade with pre-roll.
+`drop_landing` independently compares up to two bars
+(maximum four seconds) per side on the playback clock. The rendered check
+uses median K-weighted master level and low/high shares in 400 ms windows
+wholly to one side of the cut. The dry check uses routed reference power.
+Both use aligned source onset density for rhythmic support. A decrease in
+activity and spectral support can flag a weak landing even at constant
+loudness. The observer uses the same deficit rule without a prediction of
+A's continuation. This is an engineering indicator, not a loudness unit.
+It participates in the existing energy check at 3 / 6 / 9 and the progression
+movement loss ramps from 3 to 9, taking the worse loss once. Missing context
+or unsupported exchanges stay unknown. Review flagged audio for intentional
+breaks. Pass `--drop-cut` to the paired CLI to probe eligible candidates
+separately from normal AutoMix selection. Read each layout's `drop_cuts`
+for dry and rendered measurements. The full queue still includes fallbacks.
+Only compare drop landings when both layouts actually selected a Drop Cut.
+
+## Rendered transition scores, version 6
 
 Run on a fixed queue first. Retain the audio, audit, routing, analysis and plan
 from **one** render. Use a new output path for each set. The independent dry
@@ -26,7 +99,7 @@ audit without hashes can be remeasured with independently verified originals.
 Its report marks `source_hashes_checked` false. File duration, sample rate, track
 order and routing clocks are checked separately. Rerun the observer to include
 per-deck audible intervals. Omitting `--sources` preserves the v3 measurement
-and scoring path. PCM v4 with aligned originals now produces score v5.
+and scoring path. PCM v4 with aligned originals now produces score v6.
 Re-score both sides from frozen inputs before comparing different plans.
 
 Each numeric quality axis in `quality.transitions` and `quality.summary` uses 0–100.
@@ -287,14 +360,17 @@ claims. The reported examples motivate mechanisms, not track-specific exceptions
 
 Sampling uses 50 ms wall time, not a fixed fraction of the planner's bars. Source
 clocks, rate, pitch, equal-power crossfader, level, three EQ bands, logarithmic
-filter interpolation and four stem lanes are combined. The analysis exposes only
-three stem groups; instrument low-band power is the bass proxy, matching the
-meter contract (lane order vocals, drums, instruments, bass). Each source is
+filter interpolation and per-stem envelopes are combined. V2 uses measured
+bass power capped at the combined backing power in each band. The remainder
+belongs to Other. Older frames without the measurement assign the backing
+low band to bass. V3 uses the signed three-band power matrices to combine
+Vocals, Drums, Other, Bass, Keys and SFX, including within-deck cancellation.
+Isolated lane powers determine the musical role proportions. Each source is
 normalized to its 75th percentile active band power. This is a controlled
 equal-active-level comparison, not a reconstruction of hardware trim or LUFS.
 
-The power observer is an incoherent three-band approximation at 70/600/5000 Hz.
-It does not model phase cancellation, limiter, separator leakage, resonance or
+The power observer uses representative frequencies of 70/600/5000 Hz.
+It does not model cross-deck cancellation, limiter, separator leakage, resonance or
 wet FX tails. Loop/scratch/insert processing is excluded and reported explicitly;
 FX sends are also unavailable because a dry estimate cannot establish heard continuity. Grid phase is conditional on
 the reference grid and its confidence, not independent PCM beat accuracy.
@@ -303,10 +379,10 @@ foreground diagnostics. The latter include instruments with measured onsets in
 the surrounding second and can flag pads with weak attacks; inspect those cases
 before attributing a timing fault to the planner. Sub-millisecond agreement with
 the same grid used for planning is numerical consistency, not PCM precision.
-Chroma is reconstructed separately from vocal and instrument notes, then weighted
-by their heard powers. Muted vocal notes cannot supply evidence for instruments.
+Chroma uses separate heard vocal and instrumental notes. V3 also separates
+Bass and Keys. Muted parts and SFX cannot supply pitch evidence.
 At least 80% of heard tonal power must have note evidence; otherwise harmony is
-unknown. Instrument/bass note separation and octave ambiguity remain unresolved.
+unknown. V2 instrument notes combine bass and Other. Octaves remain ambiguous.
 The grid-confidence floor is 0.15. Active voice uses activity >= 0.35 or a held
 note of confidence >= 0.5; an exposed vocal phrase needs 0.2% reference power at
 some point. These are observer assumptions, not tuning changes to the planner.
@@ -442,7 +518,7 @@ threshold sensitivity without selecting the threshold that flatters a variant.
 
 ## DJ practice comparison
 
-Each run also reports `realism` (version 3), computed from the measurements above
+Each run also reports `realism` (version 4), computed from the measurements above
 and the plan's own rate and pitch lanes. It never reads planner scores.
 
 ### Checks
@@ -457,7 +533,7 @@ and the plan's own rate and pitch lanes. It never reads planner scores.
 | `beat_sync` | More than 1 s of rhythmic overlap is over 20 / 30 / 50 ms off the grid |
 | `harmony` | More than 2 s of tonal overlap has roughness over 0.25 / 0.4 / 0.55 |
 | `vocals` | Over 0.5 s of exposed voice is attenuated by 3 / 6 / 9 dB, or a vocal phrase loses more than 0 / 0 / 25% of its energy; strict also rejects a note crossing the audible entry or exit |
-| `energy` | Over 1 s of 3 / 6 / 9 dB peak deficit, a foreground gap over 0.5 / 1 / 2 s, or abrupt tonal loss inside an overlap; strict also counts the instant replacement at a cut |
+| `energy` | Drop Cut deficit of 3 / 6 / 9, over 1 s of 3 / 6 / 9 dB peak deficit, a foreground gap over 0.5 / 1 / 2 s, or abrupt tonal loss inside an overlap; strict also counts the instant replacement at a cut |
 
 A playlist can hold any tracks in any order, so the planner is not charged for
 what the queue demands:

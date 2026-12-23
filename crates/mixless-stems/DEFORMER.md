@@ -36,9 +36,51 @@ choice for new jobs can change without invalidating completed songs.
   [callback measurements](#callback-cost) cover different parts of the
   live path. None of them establishes a general listening preference.
 
+## Matched AutoMix scores
+
+Follow the [paired evaluation](../../scripts/automix_eval/README.md#comparing-four-and-six-stems)
+to compare the same queue on native layouts with a common observer. The Drop Cut
+change advances the four-stem order version to 50 and the six-stem order version
+to 2. Rebuild both orders and re-score both runs before comparing. The historical
+replays below used earlier versions.
+
+### Matched replay with observer 10
+
+Five recordings yielded 20 ordered pairs, each planned from rest and rendered
+through its own 48 kHz mixer. The six-stem run used DeFormer-M in fast mode
+on MLX. Both runs used the same v3 measurements. Realism v4 and rendered quality v6
+use different checks. Scores below use only occurrences measured on both sides.
+
+| Measurement | Four | Six | Paired |
+| --- | ---: | ---: | ---: |
+| Plan realism | 68.98 | 67.76 | 17/20 |
+| Master naturalness | 85.85 | 87.59 | 20/20 |
+| Level continuity | 87.84 | 91.29 | 20/20 |
+| Progression match | 73.53 | 73.86 | 15/20 |
+| Transition quality including partial content | 74.75 | 80.87 | 12/20 |
+| Transition quality with complete content | 79.69 | 83.07 | 7/20 |
+
+Six plans had distinct Keys or SFX controls. Re-rendering those same six
+plans with Keys and SFX following Other isolated the extra controls. The
+independent version averaged 0.24 points higher on master naturalness and
+0.36 lower on the four available transition quality scores. Changing the
+separation can also change the selected material, timing and strategy.
+
+With carried deck state, master naturalness was 91.61 versus 90.09 on the
+original relative order and 78.16 versus 91.68 on the frozen four-stem Best
+order. Each order had four handoffs. These recordings repeat across runs.
+The results depend on the order and coverage and do not establish a general
+advantage for either mixer.
+
+A separate four-stem regression replay kept all 100 default plans unchanged,
+including one Drop Cut. In 543 targeted attempts the planner selected 61 Drop
+Cuts before the change and 57 after. Four weak landings from the same build
+were removed. One further landing kept its review flag. This probe measures
+candidate selection under a requested strategy, not prevalence in AutoMix.
+
 ## Test setup
 
-The four-stem controls, v2 separation and order version 49 remain the reference.
+The original four-stem controls, v2 separation and order version 49 were the reference.
 Use an isolated copy of the library and cache. Compare the original and candidate
 builds with the same analysis, cues, playlist order, device sample rate and
 compensation. Check all transitions, including fallbacks, and hash interleaved
