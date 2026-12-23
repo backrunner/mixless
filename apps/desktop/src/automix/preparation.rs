@@ -442,6 +442,13 @@ pub(super) fn plan_sequence(
     // An existing anchor is already in the committed history. Advance a
     // private copy for each future pair so playback finds the same cache key
     // after publishing its predecessor. Never commit speculative history.
+    let session_tracks: Vec<&mixless_protocol::TrackAnalysis> = prepared
+        .iter()
+        .flatten()
+        .map(|t| t.analysis.as_ref())
+        .collect();
+    let plan_session = mixless_mixplan::PlanSession::new(&session_tracks);
+    let _plan_scope = plan_session.enter();
     let mut recent = core.mix_preparation.recent_strategies();
     for step in 0..count {
         if !active() {

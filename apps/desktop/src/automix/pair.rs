@@ -165,6 +165,16 @@ pub(super) fn scheduled_pair_with_following(
     if let Some(pair) = core.mix_preparation.scheduled(&key, earliest) {
         return Ok(pair);
     }
+    let session_tracks: Vec<&mixless_protocol::TrackAnalysis> = [
+        Some(a.analysis.as_ref()),
+        Some(b.analysis.as_ref()),
+        following_analysis,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let plan_session = mixless_mixplan::PlanSession::new(&session_tracks);
+    let _plan_scope = plan_session.enter();
     let cached = core.mix_preparation.plans.lock().expect("plans").get(&key);
     let base = cached.unwrap_or_else(|| {
         let plan = choose_plan(
@@ -258,6 +268,16 @@ fn choose_plan(
     let outgoing = mixless_mixplan::cue_policy::cue_choices(&future, true);
     let incoming = mixless_mixplan::cue_policy::cue_choices(cb, false);
     let exit_cues = cb;
+    let session_tracks: Vec<&mixless_protocol::TrackAnalysis> = [
+        Some(a.analysis.as_ref()),
+        Some(b.analysis.as_ref()),
+        following,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let plan_session = mixless_mixplan::PlanSession::new(&session_tracks);
+    let _plan_scope = plan_session.enter();
     for ca in &outgoing {
         for cb in &incoming {
             let ctx = mixless_mixplan::PlanContext {
