@@ -223,6 +223,22 @@ fn drop_cut_requires_a_measured_build_and_compatible_beat_timing() {
     assert_eq!(p.summary.as_ref().unwrap().strategy, StrategyId::DropCut);
     close(p.incoming_offset_end.rate, 128. / 126.);
     assert!(p.lanes.fx_send_a.nodes.iter().all(|(_, send)| *send == 0.));
+    // Same section labels, tempo, level and kick. A thin landing only
+    // loses eligibility when the outgoing part actually drives into it.
+    let mut soft = b.clone();
+    for bar in &mut soft.bars {
+        bar.high_db -= 12.;
+        bar.onset_density = 12.;
+    }
+    let mut push = a.clone();
+    for bar in &mut push.bars {
+        bar.onset_density = 48.;
+    }
+    assert!(plan(&push, &soft).failure_reason.is_some());
+    for bar in &mut push.bars {
+        bar.onset_density = 12.;
+    }
+    assert!(plan(&push, &soft).failure_reason.is_none());
     b.tempo.segments[0].confidence = 0.3;
     assert!(plan(&a, &b).failure_reason.is_some());
     b = track(2, 105., "3B", S::Drop, 32, 0.9, 0.2);

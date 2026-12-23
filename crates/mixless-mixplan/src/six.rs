@@ -13,7 +13,7 @@ use crate::PlanContext;
 use mixless_protocol::{MixPlan, Polyline, SixStemMix, StemAnalysis, StemKind, StemPower};
 
 /// Independent from the frozen version used by four-stem orders.
-pub const ORDER_VERSION: u32 = 1;
+pub const ORDER_VERSION: u32 = 2;
 
 const VOICE: usize = StemKind::Vocals.index();
 const DRUMS: usize = StemKind::Drums.index();

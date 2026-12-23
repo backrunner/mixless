@@ -4,6 +4,7 @@
 use mixless_protocol::TrackAnalysis;
 
 mod arrangement;
+pub(crate) mod drop;
 pub(crate) use arrangement::{
     arrival_loss_cost, arrival_loss_cost_at, loss_cost, loss_cost_body, loss_cost_bounded,
 };
