@@ -99,75 +99,84 @@ impl HidConnection {
                 };
                 let mut buffer = [0; 4096];
                 while !stopped.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(1)) {
-                        Ok(HidRequest::Write(packet, context)) => {
-                            if stopped.load(Ordering::Acquire) || !context.active() {
-                                continue;
-                            }
-                            let result = match packet.report {
-                                Some(ReportKind::Feature) => device
-                                    .send_feature_report(&packet.data)
-                                    .map_err(|e| e.to_string()),
-                                Some(ReportKind::Output) => device
-                                    .write(&packet.data)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|n| {
-                                        if n == packet.data.len() {
-                                            Ok(())
-                                        } else {
-                                            Err("Incomplete HID output report".into())
-                                        }
-                                    }),
-                                None => Err("Missing HID report kind".into()),
-                            };
-                            outcome(HidResult::Write {
-                                context,
-                                endpoint: packet.endpoint,
-                                result,
-                            });
-                        }
-                        Ok(HidRequest::Feature {
-                            report,
-                            length,
-                            reply,
-                            lease,
-                        }) => {
-                            if stopped.load(Ordering::Acquire)
-                                || lease.is_some_and(|stop| stop.load(Ordering::Acquire))
-                            {
-                                continue;
-                            }
-                            let mut data = vec![0; length];
-                            data[0] = report;
-                            let result = device
-                                .get_feature_report(&mut data)
-                                .map_err(|e| e.to_string())
-                                .map(|n| {
-                                    data.truncate(n);
-                                    data
-                                });
-                            match reply {
-                                FeatureReply::Manual(reply) => {
-                                    let _ = reply.send(result);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(HidRequest::Write(packet, context)) => {
+                                if stopped.load(Ordering::Acquire) || !context.active() {
+                                    continue;
                                 }
-                                FeatureReply::Adapter {
-                                    id,
-                                    generation,
-                                    endpoint,
-                                } => outcome(HidResult::Feature {
-                                    id,
-                                    generation,
-                                    endpoint,
+                                let result = match packet.report {
+                                    Some(ReportKind::Feature) => device
+                                        .send_feature_report(&packet.data)
+                                        .map_err(|e| e.to_string()),
+                                    Some(ReportKind::Output) => device
+                                        .write(&packet.data)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|n| {
+                                            if n == packet.data.len() {
+                                                Ok(())
+                                            } else {
+                                                Err("Incomplete HID output report".into())
+                                            }
+                                        }),
+                                    None => Err("Missing HID report kind".into()),
+                                };
+                                outcome(HidResult::Write {
+                                    context,
+                                    endpoint: packet.endpoint,
                                     result,
-                                }),
+                                });
+                            }
+                            Ok(HidRequest::Feature {
+                                report,
+                                length,
+                                reply,
+                                lease,
+                            }) => {
+                                if stopped.load(Ordering::Acquire)
+                                    || lease.is_some_and(|stop| stop.load(Ordering::Acquire))
+                                {
+                                    continue;
+                                }
+                                let mut data = vec![0; length];
+                                data[0] = report;
+                                let result = device
+                                    .get_feature_report(&mut data)
+                                    .map_err(|e| e.to_string())
+                                    .map(|n| {
+                                        data.truncate(n);
+                                        data
+                                    });
+                                match reply {
+                                    FeatureReply::Manual(reply) => {
+                                        let _ = reply.send(result);
+                                    }
+                                    FeatureReply::Adapter {
+                                        id,
+                                        generation,
+                                        endpoint,
+                                    } => outcome(HidResult::Feature {
+                                        id,
+                                        generation,
+                                        endpoint,
+                                        result,
+                                    }),
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                stopped.store(true, Ordering::Release);
+                                return;
                             }
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => (),
                     }
-                    for _ in 0..64 {
+                    // Block on the HID input condition variable (<= 1 ms) rather than
+                    // sleeping on the outgoing channel timer, waking immediately (< 50 us)
+                    // when a 1000 Hz USB jog or fader report arrives.
+                    for poll in 0..64 {
                         let length = if numbered { 4096 } else { 4095 };
-                        match device.read(&mut buffer[..length]) {
+                        let timeout_ms = if poll == 0 { 1 } else { 0 };
+                        match device.read_timeout(&mut buffer[..length], timeout_ms) {
                             Ok(0) => break,
                             Ok(n) => {
                                 let mut data = Vec::with_capacity(n + 1);
