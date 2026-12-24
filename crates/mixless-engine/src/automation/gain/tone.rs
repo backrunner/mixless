@@ -44,6 +44,7 @@ pub(super) fn refine(
     guard: &Guard<'_>,
     dt: f32,
     slew: f32,
+    rt_pool: &mut Option<AudioRt>,
 ) -> Option<DensePlan> {
     if !guard.valid() || !base.iter().zip(reference).any(|(b, r)| needs_tone(b, r)) {
         return None;
@@ -83,7 +84,7 @@ pub(super) fn refine(
             continue;
         }
         let began = std::time::Instant::now();
-        let reading = render::render(&probe, slots, shared, false, guard)?;
+        let reading = render::render(&probe, slots, shared, false, guard, rt_pool)?;
         cost = began.elapsed().as_secs_f32();
         if reading.readings.len() != base.len() {
             return None;
@@ -163,7 +164,7 @@ pub(super) fn refine(
                 });
             }
         }
-        let result = render::render(&candidate, slots, shared, false, guard)?;
+        let result = render::render(&candidate, slots, shared, false, guard, rt_pool)?;
         let rendered = result.readings;
         if rendered.len() != base.len() || !guard.valid() {
             return None;

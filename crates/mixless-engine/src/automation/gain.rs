@@ -185,10 +185,12 @@ pub(super) fn compile(
         revision,
         began: std::time::Instant::now(),
     };
-    let Some(base) = render::render(dense, slots, shared, false, &guard) else {
+    let mut rt_pool = Some(AudioRt::new_with_mode(dense.sample_rate as f32, true));
+    let Some(base) = render::render(dense, slots, shared, false, &guard, &mut rt_pool) else {
         return;
     };
-    let Some(mut reference) = render::render(dense, slots, shared, true, &guard) else {
+    let Some(mut reference) = render::render(dense, slots, shared, true, &guard, &mut rt_pool)
+    else {
         return;
     };
     let dt = ((HOP * dense.sample_rate as f32) as usize / STEP).max(1) as f32 * STEP as f32
@@ -266,7 +268,9 @@ pub(super) fn compile(
                         (from.decks[d].compensation as f32 * fraction).round() as i32;
                 }
             }
-            let Some(result) = render::render(&candidate, slots, shared, false, &guard) else {
+            let Some(result) =
+                render::render(&candidate, slots, shared, false, &guard, &mut rt_pool)
+            else {
                 break;
             };
             if result.readings.len() == base.len()
@@ -294,6 +298,7 @@ pub(super) fn compile(
         &guard,
         dt,
         slew,
+        &mut rt_pool,
     ) {
         best = candidate;
         changed = true;

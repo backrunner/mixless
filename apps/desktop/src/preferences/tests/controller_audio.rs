@@ -2,6 +2,7 @@ use super::*;
 
 fn previous_audio() -> AudioConfig {
     AudioConfig {
+        backend: Default::default(),
         master_device: Some("Studio output".into()),
         master_uid: Some("studio-uid".into()),
         cue_device: Some("Headphone output".into()),

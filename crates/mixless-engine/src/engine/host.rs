@@ -87,10 +87,11 @@ fn spawn_output_thread(
                         return Err(error);
                     }
                     next.commit();
-                    *shared.output_formats.lock().expect("output formats") =
-                        [Some(next.master_output.clone()), next.cue_output.clone()];
-                    *shared.device_name.lock().expect("device name") = next.device_name.clone();
-                    *shared.cue_device.lock().expect("cue device") = next.cue_name.clone();
+                    *shared.io_meta.lock().expect("io metadata") = Arc::new(IoMeta {
+                        device_name: next.device_name.clone(),
+                        cue_device: next.cue_name.clone(),
+                        output_formats: [Some(next.master_output.clone()), next.cue_output.clone()],
+                    });
                     current = Some(next);
                     Ok(())
                 })();
@@ -122,14 +123,37 @@ impl Engine {
         config: EngineConfig,
         audio: device::AudioConfig,
     ) -> Result<Self, EngineError> {
+        Self::new_with_audio_and_rt(config, audio, None)
+    }
+
+    pub(crate) fn new_offline_with_rt(
+        config: EngineConfig,
+        rt: AudioRt,
+    ) -> Result<Self, EngineError> {
+        debug_assert!(config.offline);
+        Self::new_with_audio_and_rt(config, device::AudioConfig::default(), Some(rt))
+    }
+
+    pub(crate) fn into_rt(self) -> AudioRt {
+        self.rt.into_inner().expect("audio rt")
+    }
+
+    fn new_with_audio_and_rt(
+        config: EngineConfig,
+        audio: device::AudioConfig,
+        reused_rt: Option<AudioRt>,
+    ) -> Result<Self, EngineError> {
         let sr = config.sample_rate;
         let shared = Arc::new(Shared {
             offline: config.offline,
             presentation: presentation::PresentationClock::default(),
             audio_failed: AtomicBool::new(true),
             cue_failed: AtomicBool::new(false),
-            cue_device: Mutex::new(None),
-            output_formats: Mutex::new([None, None]),
+            io_meta: Mutex::new(Arc::new(IoMeta {
+                device_name: "Offline".into(),
+                cue_device: None,
+                output_formats: [None, None],
+            })),
             sync_follower: AtomicU32::new(0),
             sync_factor: AtomicU32::new(1.0_f32.to_bits()),
             sync_align: AtomicBool::new(false),
@@ -150,7 +174,6 @@ impl Engine {
             quantize: AtomicBool::new(true),
             fx_auto_fade: AtomicBool::new(true),
             xrun: AtomicU64::new(0),
-            device_name: Mutex::new("Offline".into()),
             last_block: Mutex::new([0.0; 2]),
             automation: automation::AutomationShared::default(),
             sends: std::array::from_fn(|index| {
@@ -185,6 +208,13 @@ impl Engine {
         drop(shared.last_block.lock().expect("meter initialization"));
         shared.automation.initialize_callback_lock();
         let actual_sr = shared.sample_rate.load(Ordering::Relaxed) as f32;
+        let rt = match reused_rt {
+            Some(mut existing) => {
+                existing.reset_to_fresh(actual_sr);
+                existing
+            }
+            None => AudioRt::new_with_mode(actual_sr, config.offline),
+        };
         let audio_apply = Arc::new(Mutex::new(()));
         let engine = Self {
             audio_tx: if config.offline {
@@ -195,7 +225,7 @@ impl Engine {
             audio_config: Mutex::new(device::AudioConfig::default()),
             audio_apply,
             shared,
-            rt: Mutex::new(AudioRt::new(actual_sr)),
+            rt: Mutex::new(rt),
             retired_buffers: Mutex::new(Vec::new()),
             retired_stems: Mutex::new(Vec::new()),
         };
@@ -332,11 +362,8 @@ impl Engine {
         if let Ok(mut w) = slot.waveform.lock() {
             *w = Some(wave);
         }
-        if let Ok(mut t) = slot.title.lock() {
-            *t = Some(title);
-        }
-        if let Ok(mut a) = slot.artist.lock() {
-            *a = Some(artist);
+        if let Ok(mut labels) = slot.labels.lock() {
+            *labels = (Some(title), Some(artist));
         }
         // Publish identity after the waveform and labels; otherwise the UI can
         // cache the previous waveform under this track's ID for the whole load.
@@ -386,11 +413,8 @@ impl Engine {
         if let Ok(mut w) = slot.waveform.lock() {
             *w = None;
         }
-        if let Ok(mut t) = slot.title.lock() {
-            *t = None;
-        }
-        if let Ok(mut a) = slot.artist.lock() {
-            *a = None;
+        if let Ok(mut labels) = slot.labels.lock() {
+            *labels = (None, None);
         }
         for c in &slot.cues {
             c.store(0, Ordering::Relaxed);

@@ -127,12 +127,17 @@ impl MasterChain {
     pub fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
         // A non-finite upstream sample must not poison persistent filter state.
         let input = input.map(|v| if v.is_finite() { v } else { 0. });
-        let mut equalized = input;
-        for band in &mut self.eq {
-            equalized = band.process(equalized, self.sr, self.counter == 0);
-        }
-        self.counter = (self.counter + 1) % 32;
-        let signal = blend(input, equalized, self.eq_mix.next());
+        let eq_wet = self.eq_mix.next();
+        let signal = if eq_wet > 0. || self.settings.eq_enabled {
+            let mut equalized = input;
+            for band in &mut self.eq {
+                equalized = band.process(equalized, self.sr, self.counter == 0);
+            }
+            self.counter = (self.counter + 1) % 32;
+            blend(input, equalized, eq_wet)
+        } else {
+            input
+        };
 
         let c = self.settings.compressor;
         let wet = self.compressor_mix.next();

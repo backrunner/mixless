@@ -18,9 +18,44 @@ pub enum DeviceError {
     Cpal(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBackend {
+    #[default]
+    Auto,
+    CoreAudio,
+    Asio,
+    Wasapi,
+    PipeWire,
+    Jack,
+    Alsa,
+}
+
+impl AudioBackend {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    fn matches_host_name(self, name: &str) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::CoreAudio => name.eq_ignore_ascii_case("coreaudio"),
+            Self::Asio => name.eq_ignore_ascii_case("asio"),
+            Self::Wasapi => name.eq_ignore_ascii_case("wasapi"),
+            Self::PipeWire => name.eq_ignore_ascii_case("pipewire"),
+            Self::Jack => name.eq_ignore_ascii_case("jack"),
+            Self::Alsa => name.eq_ignore_ascii_case("alsa"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
+    /// Preferred host driver (e.g. ASIO before WASAPI on Windows, CoreAudio on macOS).
+    /// Omitted when `Auto` so saved preferences stay downgrade-compatible.
+    #[serde(default, skip_serializing_if = "AudioBackend::is_auto")]
+    pub backend: AudioBackend,
     pub master_device: Option<String>,
     pub master_uid: Option<String>,
     pub cue_device: Option<String>,
@@ -32,15 +67,16 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// None preserves the physical output depth. Independent of the float DSP stream.
     pub bit_depth: Option<u16>,
-    /// None requests a device-supported low-latency buffer on macOS (256 frames
-    /// where supported), or the device default on other platforms. An explicit
-    /// size applies to both master and headphone streams and must be supported.
+    /// None requests a device-supported low-latency buffer (128 frames on macOS
+    /// and Windows ASIO/WASAPI where supported), or the device default on other
+    /// platforms. An explicit size applies to both master and headphone streams.
     pub buffer_frames: Option<u32>,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            backend: AudioBackend::Auto,
             master_device: None,
             master_uid: None,
             cue_device: None,
@@ -76,18 +112,68 @@ pub fn validate_channel_pairs(
 
 impl AudioConfig {
     pub const SAMPLE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+    pub const AUTOMATIC_LOW_LATENCY_FRAMES: u32 = 128;
 
     pub fn supports_sample_rate(rate: u32) -> bool {
         (8_000..=192_000).contains(&rate)
     }
 
     pub fn automatic_buffer_label() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "Automatic (256 frames)"
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            "Automatic (128 frames)"
         } else {
             "Device default"
         }
     }
+}
+
+fn host_priority(name: &str) -> u8 {
+    // Prefer low-latency hardware drivers first: ASIO > CoreAudio > WASAPI > PipeWire/JACK > ALSA.
+    if name.eq_ignore_ascii_case("asio") {
+        0
+    } else if name.eq_ignore_ascii_case("coreaudio") {
+        1
+    } else if name.eq_ignore_ascii_case("wasapi") {
+        2
+    } else if name.eq_ignore_ascii_case("pipewire") {
+        3
+    } else if name.eq_ignore_ascii_case("jack") {
+        4
+    } else if name.eq_ignore_ascii_case("alsa") {
+        5
+    } else {
+        6
+    }
+}
+
+fn ordered_host_ids(preference: AudioBackend) -> Vec<cpal::HostId> {
+    let mut ids = cpal::available_hosts();
+    ids.sort_by_key(|id| {
+        let name = id.name();
+        let preferred = !preference.is_auto() && preference.matches_host_name(name);
+        (!preferred, host_priority(name))
+    });
+    ids
+}
+
+fn ordered_hosts(preference: AudioBackend) -> Vec<(cpal::HostId, cpal::Host)> {
+    let mut hosts = Vec::new();
+    for id in ordered_host_ids(preference) {
+        if let Ok(host) = cpal::host_from_id(id) {
+            hosts.push((id, host));
+        }
+    }
+    if hosts.is_empty() {
+        let host = cpal::default_host();
+        hosts.push((host.id(), host));
+    }
+    hosts
+}
+
+fn parse_qualified_device(name: &str) -> Option<(&str, &str)> {
+    let base = name.strip_suffix(')')?;
+    let (device, host) = base.rsplit_once(" (")?;
+    (host_priority(host) < 6).then_some((device, host))
 }
 
 #[derive(Clone, Debug)]
@@ -118,16 +204,31 @@ impl AudioOutputFormat {
 }
 
 pub fn output_devices() -> Result<Vec<AudioDevice>, DeviceError> {
-    cpal::default_host()
-        .output_devices()
-        .map_err(audio_error)?
-        .map(|device| {
-            let name = device.description().map_err(audio_error)?.name().to_owned();
-            let configs: Vec<_> = device
-                .supported_output_configs()
-                .map_err(audio_error)?
-                .collect();
-            let sample_rates = AudioConfig::SAMPLE_RATES
+    let hosts = ordered_hosts(AudioBackend::Auto);
+    let qualify_host = hosts.len() > 1;
+    let mut all_devices = Vec::new();
+    let mut last_err = None;
+    for (host_id, host) in hosts {
+        let iter = match host.output_devices() {
+            Ok(iter) => iter,
+            Err(e) => {
+                last_err = Some(audio_error(e));
+                continue;
+            }
+        };
+        for device in iter {
+            let raw_name = match device.description() {
+                Ok(desc) => desc.name().to_owned(),
+                Err(e) => {
+                    last_err = Some(audio_error(e));
+                    continue;
+                }
+            };
+            let configs: Vec<_> = match device.supported_output_configs() {
+                Ok(c) => c.collect(),
+                Err(_) => continue,
+            };
+            let sample_rates: Vec<u32> = AudioConfig::SAMPLE_RATES
                 .into_iter()
                 .filter(|rate| {
                     configs.iter().any(|c| {
@@ -137,12 +238,12 @@ pub fn output_devices() -> Result<Vec<AudioDevice>, DeviceError> {
                     })
                 })
                 .collect();
-            let current_sample_rate = device
-                .default_output_config()
-                .map_err(audio_error)?
-                .sample_rate();
+            let current_sample_rate = match device.default_output_config() {
+                Ok(cfg) => cfg.sample_rate(),
+                Err(_) => continue,
+            };
             #[cfg(target_os = "macos")]
-            let hardware = macos::HardwareOutput::query(Some(&name));
+            let hardware = macos::HardwareOutput::query(Some(&raw_name));
             #[cfg(target_os = "macos")]
             let current_sample_rate = hardware
                 .as_ref()
@@ -170,19 +271,30 @@ pub fn output_devices() -> Result<Vec<AudioDevice>, DeviceError> {
                 })
                 .collect();
             #[cfg(target_os = "macos")]
-            let uid = macos::uid(&name).ok();
+            let uid = macos::uid(&raw_name).ok();
             #[cfg(not(target_os = "macos"))]
             let uid = None;
-            Ok(AudioDevice {
+            let name = if qualify_host {
+                format!("{raw_name} ({})", host_id.name())
+            } else {
+                raw_name
+            };
+            all_devices.push(AudioDevice {
                 uid,
                 output_channels: configs.iter().map(|c| c.channels()).max().unwrap_or(0),
                 name,
                 sample_rates,
                 current_sample_rate,
                 output_formats,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    if all_devices.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(all_devices)
 }
 
 fn audio_error(error: impl std::fmt::Display) -> DeviceError {
@@ -193,15 +305,45 @@ fn supported_format(format: cpal::SampleFormat) -> bool {
     matches!(format, cpal::SampleFormat::F32 | cpal::SampleFormat::I16)
 }
 
-fn find_device(name: Option<&str>) -> Result<cpal::Device, DeviceError> {
-    let host = cpal::default_host();
+fn find_device(name: Option<&str>, backend: AudioBackend) -> Result<cpal::Device, DeviceError> {
+    let hosts = ordered_hosts(backend);
     match name {
-        None => host.default_output_device().ok_or(DeviceError::NoDevice),
-        Some(name) => host
-            .output_devices()
-            .map_err(audio_error)?
-            .find(|d| d.description().ok().is_some_and(|d| d.name() == name))
-            .ok_or_else(|| audio_error(format!("device unavailable: {name}"))),
+        None => {
+            // Try highest-priority low-latency host first (e.g. ASIO on Windows),
+            // falling back seamlessly to WASAPI/CoreAudio if no ASIO device is active.
+            for (_, host) in hosts {
+                if let Some(device) = host.default_output_device() {
+                    return Ok(device);
+                }
+            }
+            Err(DeviceError::NoDevice)
+        }
+        Some(name) => {
+            let qualified = parse_qualified_device(name);
+            for (host_id, host) in &hosts {
+                if let Some((raw_target, target_host)) = qualified {
+                    if !host_id.name().eq_ignore_ascii_case(target_host) {
+                        continue;
+                    }
+                    if let Ok(mut devices) = host.output_devices() {
+                        if let Some(found) = devices.find(|d| {
+                            d.description()
+                                .ok()
+                                .is_some_and(|desc| desc.name() == raw_target)
+                        }) {
+                            return Ok(found);
+                        }
+                    }
+                } else if let Ok(mut devices) = host.output_devices() {
+                    if let Some(found) = devices
+                        .find(|d| d.description().ok().is_some_and(|desc| desc.name() == name))
+                    {
+                        return Ok(found);
+                    }
+                }
+            }
+            Err(audio_error(format!("device unavailable: {name}")))
+        }
     }
 }
 
@@ -270,12 +412,14 @@ fn select_buffer_size(
         }
         return Ok(cpal::BufferSize::Fixed(frames));
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
         if let cpal::SupportedBufferSize::Range { min, max } = supported {
             if *max == 0 || min > max {
                 return Err(audio_error("device reported an invalid buffer size range"));
             }
-            return Ok(cpal::BufferSize::Fixed(256_u32.clamp((*min).max(1), *max)));
+            return Ok(cpal::BufferSize::Fixed(
+                AudioConfig::AUTOMATIC_LOW_LATENCY_FRAMES.clamp((*min).max(1), *max),
+            ));
         }
         // CPAL's CoreAudio backend cannot set a fixed size for an unknown range.
         // Keep output available; the snapshot reports the actual callback size.
@@ -315,7 +459,7 @@ impl OutputStreams {
             }
         }
         let settings = &resolved;
-        let master_device = find_device(settings.master_device.as_deref())?;
+        let master_device = find_device(settings.master_device.as_deref(), settings.backend)?;
         let device_name = master_device
             .description()
             .map_err(audio_error)?
@@ -390,7 +534,7 @@ impl OutputStreams {
             cue_output = Some(master_output.clone());
             None
         } else if let Some(name) = &settings.cue_device {
-            let device = find_device(Some(name))?;
+            let device = find_device(Some(name), settings.backend)?;
             #[cfg(target_os = "macos")]
             let cue_hardware = macos::HardwareChange::prepare(Some(name), None, None)?;
             #[cfg(target_os = "macos")]
@@ -429,9 +573,14 @@ impl OutputStreams {
                         data.fill(0.);
                         return;
                     }
-                    // Independent device clocks can drift. Bound accumulated latency.
-                    if consumer.slots() > 4096 {
-                        while consumer.slots() > 1024 {
+                    // Independent device clocks can drift. Bound accumulated latency
+                    // proportional to the active callback block (~5.3 ms target / 16 ms
+                    // ceiling at 128 frames @ 48 kHz) so PFL ear-beatmatching stays tight.
+                    let callback_frames = (data.len() / channels.max(1)).max(128);
+                    let target_slots = (callback_frames * 2).max(256);
+                    let max_slots = (callback_frames * 4).max(768);
+                    if consumer.slots() > max_slots {
+                        while consumer.slots() > target_slots {
                             let _ = consumer.pop();
                         }
                     }
@@ -709,10 +858,10 @@ mod tests {
 
     #[test]
     fn automatic_buffer_respects_device_limits_and_platform_policy() {
-        for (min, max, expected) in [(32, 2048, 256), (512, 4096, 512), (32, 128, 128)] {
+        for (min, max, expected) in [(32, 2048, 128), (256, 4096, 256), (32, 64, 64)] {
             assert_eq!(
                 select_buffer_size(None, &cpal::SupportedBufferSize::Range { min, max }).unwrap(),
-                if cfg!(target_os = "macos") {
+                if cfg!(any(target_os = "macos", target_os = "windows")) {
                     cpal::BufferSize::Fixed(expected)
                 } else {
                     cpal::BufferSize::Default
@@ -723,7 +872,7 @@ mod tests {
             select_buffer_size(None, &cpal::SupportedBufferSize::Unknown).unwrap(),
             cpal::BufferSize::Default
         );
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
             for (min, max) in [(512, 128), (0, 0)] {
                 assert!(
                     select_buffer_size(None, &cpal::SupportedBufferSize::Range { min, max })
@@ -731,6 +880,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn low_latency_host_priority_prefers_asio_then_coreaudio_and_wasapi() {
+        assert!(host_priority("ASIO") < host_priority("WASAPI"));
+        assert!(host_priority("CoreAudio") < host_priority("JACK"));
+        assert_eq!(
+            parse_qualified_device("USB DJ Interface (ASIO)"),
+            Some(("USB DJ Interface", "ASIO"))
+        );
+        assert_eq!(
+            parse_qualified_device("Speakers (Realtek Audio) (WASAPI)"),
+            Some(("Speakers (Realtek Audio)", "WASAPI"))
+        );
+        assert_eq!(parse_qualified_device("Headphones (External)"), None);
+        assert!(AudioConfig::default().backend.is_auto());
     }
 
     #[test]

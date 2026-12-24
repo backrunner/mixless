@@ -14,8 +14,10 @@ pub use source::StemBuffer;
 mod stretch;
 mod waveform;
 
-pub use decode::{decode_file, AudioBuffer};
-pub use device::{output_devices, AudioConfig, AudioDevice, AudioOutputFormat, DeviceError};
+pub use decode::{decode_file, decode_file_with_loudness, AudioBuffer};
+pub use device::{
+    output_devices, AudioBackend, AudioConfig, AudioDevice, AudioOutputFormat, DeviceError,
+};
 pub use engine::{
     Engine, EngineConfig, EngineError, EnginePerformanceLane, EnginePerformanceMove, PreparedMix,
     RecordingStatus,

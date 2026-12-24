@@ -33,6 +33,15 @@ impl Effect {
         if mix == 0.0 && !self.kind.has_tail() {
             return if send { [0.0; 2] } else { input };
         }
+        if mix == 0.0 && feed == 0.0 && !self.tail_active {
+            return if send { [0.0; 2] } else { input };
+        }
+        if self.kind.has_tail() && (mix > 0.0 || feed > 0.0) {
+            if mix > 0.0 || input[0].abs().max(input[1].abs()) * feed > 1e-9 {
+                self.tail_active = true;
+                self.silent_tail_frames = 0;
+            }
+        }
         if self.params.rate_hz == 0.0 && self.kind.is_modulated() {
             if let Some(beat) = beat {
                 self.phase = (beat / self.params.beats as f64).rem_euclid(1.0) as f32;
@@ -387,6 +396,21 @@ impl Effect {
             }
         };
         self.phase = (self.phase + self.phase_step).fract();
+        if self.kind.has_tail() && mix == 0.0 && feed == 0.0 && self.tail_active {
+            if wet[0].abs().max(wet[1].abs()) < 1e-7 {
+                self.silent_tail_frames = self.silent_tail_frames.saturating_add(1);
+                // After >12.5s of sub -140 dBFS output (exceeding the 12s max delay line),
+                // mark the tail silent so bypassed Echo/Reverb slots stop burning FDN/tap CPU.
+                if self.silent_tail_frames > (self.sample_rate * 12.5) as usize {
+                    self.tail_active = false;
+                    self.silent_tail_frames = 0;
+                    self.delay.reset();
+                    self.reverb.reset();
+                }
+            } else {
+                self.silent_tail_frames = 0;
+            }
+        }
         std::array::from_fn(|ch| {
             if send {
                 wet[ch] * mix

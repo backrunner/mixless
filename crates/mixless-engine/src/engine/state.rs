@@ -35,8 +35,7 @@ impl DeckSlot {
             stem_stretch_active: AtomicBool::new(false),
             beat_grid: Mutex::new(None),
             buffer: Mutex::new(None),
-            title: Mutex::new(None),
-            artist: Mutex::new(None),
+            labels: Mutex::new((None, None)),
             track_id: AtomicU64::new(0),
             load_revision: AtomicU64::new(0),
             playing: AtomicBool::new(false),
@@ -137,9 +136,9 @@ impl Shared {
 
     pub(super) fn snapshot(&self) -> EngineSnapshot {
         let plan_id = self.automation.plan_id.load(Ordering::Acquire);
-        let [master_output, cue_output] =
-            self.output_formats.lock().expect("output formats").clone();
-        let cue_device = self.cue_device.lock().expect("cue device").clone();
+        let io = self.io_meta.lock().expect("io metadata").clone();
+        let [master_output, cue_output] = io.output_formats.clone();
+        let cue_device = io.cue_device.clone();
         let pfl_available = cue_device.is_some()
             && !self.audio_failed.load(Ordering::Relaxed)
             && !self.cue_failed.load(Ordering::Relaxed);
@@ -174,11 +173,7 @@ impl Shared {
             automix_plan_id: plan_id,
             automix_modified: self.automation.cancelled.load(Ordering::Acquire) != 0,
             xrun_count: self.xrun.load(Ordering::Relaxed),
-            device_name: self
-                .device_name
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_else(|_| "System Default".into()),
+            device_name: io.device_name.clone(),
             ..EngineSnapshot::default()
         };
         for i in 0..2 {
@@ -211,6 +206,12 @@ impl Shared {
             } else {
                 0
             };
+            let (title, artist) = s
+                .labels
+                .lock()
+                .ok()
+                .map(|l| l.clone())
+                .unwrap_or((None, None));
             snap.decks[i] = DeckSnapshot {
                 stems_ready: s.stems_ready(),
                 bass_ready: s
@@ -224,8 +225,8 @@ impl Shared {
                 } else {
                     Some(TrackId(id as i64))
                 },
-                title: s.title.lock().ok().and_then(|t| t.clone()),
-                artist: s.artist.lock().ok().and_then(|t| t.clone()),
+                title,
+                artist,
                 playing: frames > 0 && s.playing.load(Ordering::Relaxed),
                 frame: if frames == 0 {
                     0

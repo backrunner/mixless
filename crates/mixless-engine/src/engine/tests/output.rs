@@ -327,7 +327,7 @@ fn macos_low_latency_buffer_smoke() {
             snapshot.block_frames as f64 * 1000. / snapshot.sample_rate as f64
         );
     };
-    wait_for_buffer(256_u32.clamp(min.max(1), max));
+    wait_for_buffer(128_u32.clamp(min.max(1), max));
     for frames in [64, 128, 256, 512, 1024, 2048]
         .into_iter()
         .filter(|n| (min..=max).contains(n))
@@ -351,12 +351,12 @@ fn macos_low_latency_buffer_smoke() {
     wait_for_buffer(
         previous
             .buffer_frames
-            .unwrap_or(256_u32.clamp(min.max(1), max)),
+            .unwrap_or(128_u32.clamp(min.max(1), max)),
     );
     engine
         .configure_audio(device::AudioConfig::default())
         .unwrap();
-    wait_for_buffer(256_u32.clamp(min.max(1), max));
+    wait_for_buffer(128_u32.clamp(min.max(1), max));
 }
 
 #[test]

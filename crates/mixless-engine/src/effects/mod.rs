@@ -21,7 +21,7 @@ use pitch::PitchShift;
 use spectral::Spectral;
 use vocoder::Vocoder;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct EffectParams {
     pub kind: EffectKind,
     pub mix: f32,
@@ -105,9 +105,16 @@ pub(crate) struct Effect {
     dc_input: [f32; 2],
     dc_output: [f32; 2],
     freeze: SmoothValue,
+    configured: bool,
+    pub(super) tail_active: bool,
+    pub(super) silent_tail_frames: usize,
 }
 impl Effect {
+    #[cfg(test)]
     pub fn new(sr: f32) -> Self {
+        Self::new_with_mode(sr, false)
+    }
+    pub fn new_with_mode(sr: f32, offline: bool) -> Self {
         Self {
             sample_rate: sr,
             params: EffectParams::default(),
@@ -124,7 +131,7 @@ impl Effect {
             delay_progress: 1.0,
             reverb: Reverb::new(sr),
             capture: Capture::new(sr),
-            pitch: PitchShift::new(sr),
+            pitch: PitchShift::new_with_mode(sr, offline),
             spectral: Spectral::new(),
             vocoder: Vocoder::new(sr),
             combs: std::array::from_fn(|_| DelayLine::new((sr * 0.1) as usize)),
@@ -155,6 +162,9 @@ impl Effect {
             dc_input: [0.0; 2],
             dc_output: [0.0; 2],
             freeze: SmoothValue::new(0.0, sr, 0.03),
+            configured: false,
+            tail_active: false,
+            silent_tail_frames: 0,
         }
     }
     pub fn configure(&mut self, mut p: EffectParams) {
@@ -164,6 +174,10 @@ impl Effect {
         p.bpm = p.bpm.clamp(20.0, 400.0);
         p.beats = p.beats.clamp(0.0625, p.kind.max_beats());
         let enabled = !p.bypass && p.kind == self.kind && p.mix > 0.0;
+        if self.configured && p == self.params && enabled == self.armed {
+            return;
+        }
+        self.configured = true;
         if enabled && !self.armed {
             self.age = 0;
             self.capture.reset();
@@ -252,5 +266,31 @@ impl Effect {
         self.dub_low = std::array::from_fn(|_| StateFilter::new());
         self.dub_high = std::array::from_fn(|_| StateFilter::new());
         self.freeze = SmoothValue::new(0.0, self.sample_rate, 0.03);
+        self.configured = false;
+        self.tail_active = false;
+        self.silent_tail_frames = 0;
+    }
+
+    /// Full reset to fresh constructor state without reallocating 12-second delay/capture buffers.
+    pub fn reset_to_fresh(&mut self) {
+        let sr = self.sample_rate;
+        self.reset();
+        self.params = EffectParams::default();
+        self.kind = EffectKind::Echo;
+        self.mix = WetFade::new(sr);
+        self.feed = SmoothValue::new(0.0, sr, 0.005);
+        self.feedback = SmoothValue::new(0.35, sr, 0.01);
+        self.depth = SmoothValue::new(0.5, sr, 0.01);
+        self.drive = SmoothValue::new(0.5, sr, 0.01);
+        self.delay_old = sr * 0.25;
+        self.delay_new = sr * 0.25;
+        self.delay_blend = SmoothValue::new(1.0, sr, 0.01);
+        self.delay_progress = 1.0;
+        self.phase_step = 0.0;
+        self.carrier_step = 110.0 / sr;
+        self.gate = std::array::from_fn(|_| SmoothValue::new(1.0, sr, 0.002));
+        self.phaser_coeff = 0.0;
+        self.crush_levels = 1024.0;
+        self.crush_hold = 8;
     }
 }

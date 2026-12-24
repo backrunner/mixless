@@ -11,13 +11,21 @@ pub struct StemBuffer {
     pub(crate) frames: u64,
     pub(crate) sample_rate: u32,
 }
+#[inline]
+fn all_finite(samples: &[f32]) -> bool {
+    samples
+        .iter()
+        .all(|&v| (v.to_bits() & 0x7f80_0000) != 0x7f80_0000)
+}
+
 impl StemBuffer {
     pub fn new(sample_rate: u32, vocals: Vec<f32>, drums: Vec<f32>) -> Result<Self, &'static str> {
         if sample_rate == 0
             || vocals.is_empty()
             || vocals.len() % 2 != 0
             || vocals.len() != drums.len()
-            || vocals.iter().chain(&drums).any(|v| !v.is_finite())
+            || !all_finite(&vocals)
+            || !all_finite(&drums)
         {
             return Err("Invalid aligned stem PCM");
         }
@@ -36,7 +44,7 @@ impl StemBuffer {
         bass: Vec<f32>,
     ) -> Result<Self, &'static str> {
         let mut result = Self::new(sample_rate, vocals, drums)?;
-        if bass.len() != result.vocals.len() || bass.iter().any(|v| !v.is_finite()) {
+        if bass.len() != result.vocals.len() || !all_finite(&bass) {
             return Err("Invalid aligned bass PCM");
         }
         result.bass = Some(bass);
@@ -66,11 +74,11 @@ pub(crate) trait SampleSource {
         }
         let i = frame.floor() as usize;
         let t = (frame - i as f64) as f32;
-        let last = self.frames() as usize - 1;
         if t == 0. {
             let s = self.sample(i);
             return (s[0], s[1]);
         }
+        let last = self.frames() as usize - 1;
         let a = self.sample(i.saturating_sub(1));
         let b = self.sample(i);
         let c = self.sample((i + 1).min(last));
@@ -82,6 +90,18 @@ pub(crate) trait SampleSource {
             ((cubic * t + quadratic) * t + slope) * t + b[ch]
         };
         (interpolate(0), interpolate(1))
+    }
+    /// Batch interior Catmull-Rom cubic interpolation for non-looping `|step| <= 1.0` spans.
+    fn fill_cubic(&self, dst: &mut [f32], mut cursor: f64, step: f64) -> f64 {
+        let count = dst.len() / 2;
+        for out in dst.chunks_exact_mut(2) {
+            let (l, r) = self.stereo_at(cursor);
+            out[0] = l;
+            out[1] = r;
+            cursor += step;
+        }
+        let _ = count;
+        cursor
     }
 }
 impl SampleSource for AudioBuffer {
@@ -100,6 +120,49 @@ impl SampleSource for AudioBuffer {
     fn stereo_at(&self, frame: f64) -> (f32, f32) {
         AudioBuffer::stereo_at(self, frame)
     }
+    fn fill_cubic(&self, dst: &mut [f32], mut cursor: f64, step: f64) -> f64 {
+        let count = dst.len() / 2;
+        if count == 0 {
+            return cursor;
+        }
+        let end_cursor = cursor + (count.saturating_sub(1) as f64) * step;
+        let lo = cursor.min(end_cursor);
+        let hi = cursor.max(end_cursor);
+        if self.frames >= 4 && lo >= 1.0 && hi + 2.0 < self.frames as f64 {
+            let s = &self.samples;
+            for out in dst.chunks_exact_mut(2) {
+                let i0 = cursor as usize;
+                let t = (cursor - i0 as f64) as f32;
+                if t == 0.0 {
+                    let ip0 = i0 * 2;
+                    out[0] = s[ip0];
+                    out[1] = s[ip0 + 1];
+                } else {
+                    let base = (i0 - 1) * 2;
+                    let win = &s[base..base + 8];
+                    for ch in 0..2 {
+                        let before = win[ch];
+                        let current = win[2 + ch];
+                        let after = win[4 + ch];
+                        let following = win[6 + ch];
+                        let slope = (after - before) * 0.5;
+                        let quadratic = before - current * 2.5 + after * 2.0 - following * 0.5;
+                        let cubic = (following - before) * 0.5 + (current - after) * 1.5;
+                        out[ch] = ((cubic * t + quadratic) * t + slope) * t + current;
+                    }
+                }
+                cursor += step;
+            }
+            return cursor;
+        }
+        for out in dst.chunks_exact_mut(2) {
+            let (l, r) = AudioBuffer::stereo_at(self, cursor);
+            out[0] = l;
+            out[1] = r;
+            cursor += step;
+        }
+        cursor
+    }
 }
 impl<T: SampleSource> SampleSource for std::sync::Arc<T> {
     fn frames(&self) -> u64 {
@@ -113,6 +176,9 @@ impl<T: SampleSource> SampleSource for std::sync::Arc<T> {
     }
     fn stereo_at(&self, f: f64) -> (f32, f32) {
         (**self).stereo_at(f)
+    }
+    fn fill_cubic(&self, dst: &mut [f32], cursor: f64, step: f64) -> f64 {
+        (**self).fill_cubic(dst, cursor, step)
     }
 }
 
@@ -170,8 +236,128 @@ impl SampleSource for StemSource<'_> {
         }
         s
     }
+    #[inline]
     fn contiguous(&self) -> Option<&[f32]> {
-        (self.coefficients == [1., 0., 0., 0.]).then_some(&self.original.samples)
+        if self.coefficients == [1., 0., 0., 0.] {
+            return Some(&self.original.samples);
+        }
+        let stems = self.stems?;
+        if self.coefficients == [0., 1., 0., 0.] {
+            return Some(&stems.vocals);
+        }
+        if self.coefficients == [0., 0., 1., 0.] {
+            return Some(&stems.drums);
+        }
+        if self.coefficients == [0., 0., 0., 1.] {
+            return stems.bass.as_deref();
+        }
+        None
+    }
+    #[inline]
+    fn stereo_at(&self, frame: f64) -> (f32, f32) {
+        if self.coefficients == [1., 0., 0., 0.] {
+            return self.original.stereo_at(frame);
+        }
+        if !frame.is_finite()
+            || self.original.frames == 0
+            || frame < 0.
+            || frame > self.original.frames.saturating_sub(1) as f64
+        {
+            return (0., 0.);
+        }
+        let i = frame.floor() as usize;
+        let t = (frame - i as f64) as f32;
+        if t == 0. {
+            let s = self.sample(i);
+            return (s[0], s[1]);
+        }
+        let last = self.original.frames as usize - 1;
+        let a = self.sample(i.saturating_sub(1));
+        let b = self.sample(i);
+        let c = self.sample((i + 1).min(last));
+        let d = self.sample((i + 2).min(last));
+        let interpolate = |ch: usize| {
+            let slope = (c[ch] - a[ch]) * 0.5;
+            let quadratic = a[ch] - b[ch] * 2.5 + c[ch] * 2. - d[ch] * 0.5;
+            let cubic = (d[ch] - a[ch]) * 0.5 + (b[ch] - c[ch]) * 1.5;
+            ((cubic * t + quadratic) * t + slope) * t + b[ch]
+        };
+        (interpolate(0), interpolate(1))
+    }
+    fn fill_cubic(&self, dst: &mut [f32], mut cursor: f64, step: f64) -> f64 {
+        if let Some(s) = self.contiguous() {
+            let count = dst.len() / 2;
+            if count == 0 {
+                return cursor;
+            }
+            let end_cursor = cursor + (count.saturating_sub(1) as f64) * step;
+            let lo = cursor.min(end_cursor);
+            let hi = cursor.max(end_cursor);
+            if self.original.frames >= 4 && lo >= 1.0 && hi + 2.0 < self.original.frames as f64 {
+                for out in dst.chunks_exact_mut(2) {
+                    let i0 = cursor as usize;
+                    let t = (cursor - i0 as f64) as f32;
+                    if t == 0.0 {
+                        let ip0 = i0 * 2;
+                        out[0] = s[ip0];
+                        out[1] = s[ip0 + 1];
+                    } else {
+                        let base = (i0 - 1) * 2;
+                        let win = &s[base..base + 8];
+                        for ch in 0..2 {
+                            let before = win[ch];
+                            let current = win[2 + ch];
+                            let after = win[4 + ch];
+                            let following = win[6 + ch];
+                            let slope = (after - before) * 0.5;
+                            let quadratic = before - current * 2.5 + after * 2.0 - following * 0.5;
+                            let cubic = (following - before) * 0.5 + (current - after) * 1.5;
+                            out[ch] = ((cubic * t + quadratic) * t + slope) * t + current;
+                        }
+                    }
+                    cursor += step;
+                }
+                return cursor;
+            }
+        }
+        let count = dst.len() / 2;
+        if count == 0 {
+            return cursor;
+        }
+        let end_cursor = cursor + (count.saturating_sub(1) as f64) * step;
+        let lo = cursor.min(end_cursor);
+        let hi = cursor.max(end_cursor);
+        if self.original.frames >= 4 && lo >= 1.0 && hi + 2.0 < self.original.frames as f64 {
+            for out in dst.chunks_exact_mut(2) {
+                let i = cursor as usize;
+                let t = (cursor - i as f64) as f32;
+                if t == 0. {
+                    let s = self.sample(i);
+                    out[0] = s[0];
+                    out[1] = s[1];
+                } else {
+                    let a = self.sample(i - 1);
+                    let b = self.sample(i);
+                    let c = self.sample(i + 1);
+                    let d = self.sample(i + 2);
+                    for ch in 0..2 {
+                        let slope = (c[ch] - a[ch]) * 0.5;
+                        let quadratic = a[ch] - b[ch] * 2.5 + c[ch] * 2. - d[ch] * 0.5;
+                        let cubic = (d[ch] - a[ch]) * 0.5 + (b[ch] - c[ch]) * 1.5;
+                        out[ch] = ((cubic * t + quadratic) * t + slope) * t + b[ch];
+                    }
+                }
+                cursor += step;
+            }
+            return cursor;
+        }
+        for out in dst.chunks_exact_mut(2) {
+            let (l, r) = self.stereo_at(cursor);
+            out[0] = l;
+            out[1] = r;
+            cursor += step;
+        }
+        cursor
     }
 }
 

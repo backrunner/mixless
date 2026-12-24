@@ -21,14 +21,32 @@ pub(super) fn render(
     shared: &Shared,
     reference: bool,
     guard: &Guard<'_>,
+    rt_pool: &mut Option<AudioRt>,
 ) -> Option<Preview> {
     let sr = dense.sample_rate;
-    let engine = Engine::new(EngineConfig {
+    let config = EngineConfig {
         sample_rate: sr,
         block_frames: STEP as u32,
         offline: true,
-    })
-    .ok()?;
+    };
+    let engine = match rt_pool.take() {
+        Some(rt) => Engine::new_offline_with_rt(config, rt).ok()?,
+        None => Engine::new(config).ok()?,
+    };
+    let result = render_with_engine(&engine, dense, slots, shared, reference, guard);
+    *rt_pool = Some(engine.into_rt());
+    result
+}
+
+fn render_with_engine(
+    engine: &Engine,
+    dense: &DensePlan,
+    slots: [&DeckSlot; 2],
+    shared: &Shared,
+    reference: bool,
+    guard: &Guard<'_>,
+) -> Option<Preview> {
+    let sr = dense.sample_rate;
     let dest = &engine.shared;
     dest.fx_auto_fade.store(
         shared.fx_auto_fade.load(Ordering::Relaxed),

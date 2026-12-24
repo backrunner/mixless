@@ -1,17 +1,15 @@
 #[cfg(test)]
 use crate::decode::AudioBuffer;
 use crate::source::SampleSource;
+use std::sync::OnceLock;
 
 const TAPS: usize = 48;
 const PHASES: usize = 128;
 const RATE_STEPS: usize = 21;
 
-pub(crate) struct Resampler {
-    kernels: Vec<f32>,
-}
-
-impl Resampler {
-    pub fn new() -> Self {
+fn static_kernels() -> &'static [f32] {
+    static KERNELS: OnceLock<Box<[f32]>> = OnceLock::new();
+    KERNELS.get_or_init(|| {
         let mut kernels = Vec::with_capacity(RATE_STEPS * (PHASES + 1) * TAPS);
         for rate_index in 0..RATE_STEPS {
             let rate = 2.0f64.powf(rate_index as f64 / 4.0);
@@ -40,7 +38,19 @@ impl Resampler {
                 }
             }
         }
-        Self { kernels }
+        kernels.into_boxed_slice()
+    })
+}
+
+pub(crate) struct Resampler {
+    kernels: &'static [f32],
+}
+
+impl Resampler {
+    pub fn new() -> Self {
+        Self {
+            kernels: static_kernels(),
+        }
     }
 
     pub fn stereo_at(&self, buffer: &impl SampleSource, frame: f64, speed: f64) -> (f32, f32) {
@@ -66,20 +76,41 @@ impl Resampler {
         let next_first = (next_rate * (PHASES + 1) + phase_index) * TAPS;
         let next_second = next_first + TAPS;
         let center = frame.floor() as i64;
-        let mut left = 0.0;
-        let mut right = 0.0;
-        for tap in 0..TAPS {
-            let index = (center + tap as i64 - (TAPS / 2 - 1) as i64)
-                .clamp(0, buffer.frames() as i64 - 1) as usize;
-            let lower = self.kernels[first + tap]
-                + fraction * (self.kernels[second + tap] - self.kernels[first + tap]);
-            let upper = self.kernels[next_first + tap]
-                + fraction * (self.kernels[next_second + tap] - self.kernels[next_first + tap]);
-            let weight = lower + rate_fraction * (upper - lower);
-            let sample = buffer.sample(index);
-            left += sample[0] * weight;
-            right += sample[1] * weight;
-        }
+        let start_frame = center - (TAPS / 2 - 1) as i64;
+        let end_frame = start_frame + TAPS as i64;
+
+        let (left, right) = if let Some(contiguous) = buffer
+            .contiguous()
+            .filter(|_| start_frame >= 0 && end_frame <= buffer.frames() as i64)
+        {
+            let src = &contiguous[start_frame as usize * 2..end_frame as usize * 2];
+            convolve48_contiguous(
+                src,
+                &self.kernels[first..first + TAPS],
+                &self.kernels[second..second + TAPS],
+                &self.kernels[next_first..next_first + TAPS],
+                &self.kernels[next_second..next_second + TAPS],
+                fraction,
+                rate_fraction,
+            )
+        } else {
+            let mut left = 0.0;
+            let mut right = 0.0;
+            let max_idx = buffer.frames() as i64 - 1;
+            for tap in 0..TAPS {
+                let index = (start_frame + tap as i64).clamp(0, max_idx) as usize;
+                let lower = self.kernels[first + tap]
+                    + fraction * (self.kernels[second + tap] - self.kernels[first + tap]);
+                let upper = self.kernels[next_first + tap]
+                    + fraction * (self.kernels[next_second + tap] - self.kernels[next_first + tap]);
+                let weight = lower + rate_fraction * (upper - lower);
+                let sample = buffer.sample(index);
+                left += sample[0] * weight;
+                right += sample[1] * weight;
+            }
+            (left, right)
+        };
+
         let blend = ((speed.abs() - 1.0) * 20.0).min(1.0) as f32;
         if blend < 1.0 {
             let (dry_left, dry_right) = buffer.stereo_at(frame);
@@ -90,6 +121,89 @@ impl Resampler {
         } else {
             (left, right)
         }
+    }
+}
+
+#[inline]
+fn convolve48_contiguous(
+    src: &[f32],
+    k00: &[f32],
+    k01: &[f32],
+    k10: &[f32],
+    k11: &[f32],
+    fraction: f32,
+    rate_fraction: f32,
+) -> (f32, f32) {
+    debug_assert_eq!(src.len(), TAPS * 2);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is always available on aarch64 and slices have TAPS (48) / TAPS*2 elements.
+        unsafe {
+            let sp = src.as_ptr();
+            let p00 = k00.as_ptr();
+            let p01 = k01.as_ptr();
+            let p10 = k10.as_ptr();
+            let p11 = k11.as_ptr();
+            let vf = vdupq_n_f32(fraction);
+            let vr = vdupq_n_f32(rate_fraction);
+            let mut acc_l0 = vdupq_n_f32(0.0);
+            let mut acc_r0 = vdupq_n_f32(0.0);
+            let mut acc_l1 = vdupq_n_f32(0.0);
+            let mut acc_r1 = vdupq_n_f32(0.0);
+            let mut tap = 0usize;
+            while tap < TAPS {
+                let lo0 = vfmaq_f32(
+                    vld1q_f32(p00.add(tap)),
+                    vsubq_f32(vld1q_f32(p01.add(tap)), vld1q_f32(p00.add(tap))),
+                    vf,
+                );
+                let hi0 = vfmaq_f32(
+                    vld1q_f32(p10.add(tap)),
+                    vsubq_f32(vld1q_f32(p11.add(tap)), vld1q_f32(p10.add(tap))),
+                    vf,
+                );
+                let w0 = vfmaq_f32(lo0, vsubq_f32(hi0, lo0), vr);
+                let s0 = vld2q_f32(sp.add(tap * 2));
+                acc_l0 = vfmaq_f32(acc_l0, s0.0, w0);
+                acc_r0 = vfmaq_f32(acc_r0, s0.1, w0);
+
+                let t2 = tap + 4;
+                let lo1 = vfmaq_f32(
+                    vld1q_f32(p00.add(t2)),
+                    vsubq_f32(vld1q_f32(p01.add(t2)), vld1q_f32(p00.add(t2))),
+                    vf,
+                );
+                let hi1 = vfmaq_f32(
+                    vld1q_f32(p10.add(t2)),
+                    vsubq_f32(vld1q_f32(p11.add(t2)), vld1q_f32(p10.add(t2))),
+                    vf,
+                );
+                let w1 = vfmaq_f32(lo1, vsubq_f32(hi1, lo1), vr);
+                let s1 = vld2q_f32(sp.add(t2 * 2));
+                acc_l1 = vfmaq_f32(acc_l1, s1.0, w1);
+                acc_r1 = vfmaq_f32(acc_r1, s1.1, w1);
+
+                tap += 8;
+            }
+            (
+                vaddvq_f32(vaddq_f32(acc_l0, acc_l1)),
+                vaddvq_f32(vaddq_f32(acc_r0, acc_r1)),
+            )
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for tap in 0..TAPS {
+            let lower = k00[tap] + fraction * (k01[tap] - k00[tap]);
+            let upper = k10[tap] + fraction * (k11[tap] - k10[tap]);
+            let weight = lower + rate_fraction * (upper - lower);
+            left += src[tap * 2] * weight;
+            right += src[tap * 2 + 1] * weight;
+        }
+        (left, right)
     }
 }
 

@@ -3,7 +3,7 @@
 use super::*;
 
 impl DeckRt {
-    pub(super) fn new(sr: f32) -> Self {
+    pub(super) fn new_with_mode(sr: f32, offline: bool) -> Self {
         Self {
             last_output: [0.; 2],
             last_monitor: [0.; 2],
@@ -49,10 +49,10 @@ impl DeckRt {
             playing: false,
             loop_range: None,
             slip: false,
-            inserts: std::array::from_fn(|_| Effect::new(sr)),
+            inserts: std::array::from_fn(|_| Effect::new_with_mode(sr, offline)),
             fx_clock: None,
             resampler: Resampler::new(),
-            music: MusicStretch::new(sr),
+            music: MusicStretch::new_with_mode(sr, offline),
             music_params: StretchParams {
                 rate: 1.0,
                 semitones: 0.0,
@@ -65,6 +65,69 @@ impl DeckRt {
             transition_tail: vec![[0.0; 2]; (sr * 0.006).round().max(2.0) as usize],
             tail_index: (sr * 0.006).round().max(2.0) as usize,
         }
+    }
+
+    pub(super) fn reset_to_fresh(&mut self, sr: f32) {
+        self.last_output = [0.; 2];
+        self.last_monitor = [0.; 2];
+        self.eject_tail = EjectTail::default();
+        self.presentation_step = 0.;
+        self.cue_sample = [0.0; 2];
+        self.trim = SmoothValue::new(1.0, sr, 0.003);
+        self.limiter_gain = SmoothValue::new(1.0, sr, 0.003);
+        self.automix_gain = SmoothValue::new(1.0, sr, 0.15);
+        self.automix_eq = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.15));
+        self.limiter = MasterLimiter::new(sr);
+        self.isolator_l = Isolator::new(sr);
+        self.isolator_r = Isolator::new(sr);
+        self.filter_l = ChannelFilter::new(sr);
+        self.filter_r = ChannelFilter::new(sr);
+        self.seek = SeekXf::new();
+        self.old_ph = 0.0;
+        self.last_l = 0.0;
+        self.last_r = 0.0;
+        self.position = 0.0;
+        self.buffer_id = 0;
+        self.source_revision = 0;
+        self.source = None;
+        self.stems = None;
+        self.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025));
+        self.stem_values = [1.; 4];
+        self.stem_stretch_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020));
+        self.stem_stretch_values = [1.; 4];
+        self.touching = false;
+        self.monitor_scrub = false;
+        self.scratch_speed = 0.0;
+        self.slip_position = 0.0;
+        self.amplitude = SmoothValue::new(0.0, sr, 0.001);
+        self.fader = SmoothValue::new(1.0, sr, 0.003);
+        self.post_gain = SmoothValue::new(1.0, sr, 0.003);
+        self.balance_l = SmoothValue::new(1.0, sr, 0.003);
+        self.balance_r = SmoothValue::new(1.0, sr, 0.003);
+        self.eq = std::array::from_fn(|_| SmoothValue::new(1.0, sr, 0.005));
+        self.step = SmoothValue::new(1.0, sr, 0.002);
+        self.step_target = 1.0;
+        self.brake_elapsed = None;
+        self.paused_seek = false;
+        self.playing = false;
+        self.loop_range = None;
+        self.slip = false;
+        for effect in &mut self.inserts {
+            effect.reset_to_fresh();
+        }
+        self.fx_clock = None;
+        self.music.reset_to_fresh();
+        self.music_params = StretchParams {
+            rate: 1.0,
+            semitones: 0.0,
+            source_step: 1.0,
+            loop_range: None,
+        };
+        self.music_mode = false;
+        self.music_blend = SmoothValue::new(0.0, sr, 0.006);
+        self.last_music_blend = 0.0;
+        self.transition_tail.fill([0.0; 2]);
+        self.tail_index = self.transition_tail.len();
     }
 
     pub(super) fn capture_music_tail(&mut self, buffer: &AudioBuffer) {
@@ -122,20 +185,43 @@ impl DeckRt {
 
 impl AudioRt {
     pub(crate) fn new(sample_rate: f32) -> Self {
+        Self::new_with_mode(sample_rate, false)
+    }
+
+    pub(crate) fn new_with_mode(sample_rate: f32, offline: bool) -> Self {
         Self {
             cue_output: None,
             cue_limiter: MasterLimiter::new(sample_rate),
-            decks: std::array::from_fn(|_| DeckRt::new(sample_rate)),
+            decks: std::array::from_fn(|_| DeckRt::new_with_mode(sample_rate, offline)),
             master: SmoothValue::new(0.8, sample_rate, 0.005),
             master_gain: SmoothValue::new(1.0, sample_rate, 0.005),
             cross: std::array::from_fn(|_| {
                 SmoothValue::new(std::f32::consts::FRAC_1_SQRT_2, sample_rate, 0.0005)
             }),
-            sends: std::array::from_fn(|_| Effect::new(sample_rate)),
+            sends: std::array::from_fn(|_| Effect::new_with_mode(sample_rate, offline)),
             send_levels: std::array::from_fn(|_| SmoothValue::new(0.0, sample_rate, 0.005)),
             master_chain: crate::master::MasterChain::new(sample_rate),
             automation: automation::AutomationRt::default(),
         }
+    }
+
+    pub(crate) fn reset_to_fresh(&mut self, sample_rate: f32) {
+        self.cue_output = None;
+        self.cue_limiter = MasterLimiter::new(sample_rate);
+        for deck in &mut self.decks {
+            deck.reset_to_fresh(sample_rate);
+        }
+        self.master = SmoothValue::new(0.8, sample_rate, 0.005);
+        self.master_gain = SmoothValue::new(1.0, sample_rate, 0.005);
+        self.cross = std::array::from_fn(|_| {
+            SmoothValue::new(std::f32::consts::FRAC_1_SQRT_2, sample_rate, 0.0005)
+        });
+        for send in &mut self.sends {
+            send.reset_to_fresh();
+        }
+        self.send_levels = std::array::from_fn(|_| SmoothValue::new(0.0, sample_rate, 0.005));
+        self.master_chain = crate::master::MasterChain::new(sample_rate);
+        self.automation = automation::AutomationRt::default();
     }
 }
 

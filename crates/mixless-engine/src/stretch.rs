@@ -5,7 +5,7 @@ use crate::decode::AudioBuffer;
 use crate::resample::Resampler;
 use crate::source::SampleSource;
 
-const OUTPUT_FRAMES: usize = 128;
+const OUTPUT_FRAMES: usize = 64;
 const MAX_RATE: f64 = 4.0;
 
 extern "C" {
@@ -57,9 +57,15 @@ pub(crate) struct MusicStretch {
 unsafe impl Send for MusicStretch {}
 
 impl MusicStretch {
+    #[cfg(test)]
     pub fn new(sample_rate: f32) -> Self {
+        Self::new_with_mode(sample_rate, false)
+    }
+
+    pub fn new_with_mode(sample_rate: f32, offline: bool) -> Self {
         // 64 ms analysis / 8 ms hop balances pitch resolution and control latency.
-        // Split computation spreads spectral work over successive process calls.
+        // Signalsmith zero-pads into a power-of-2 Accelerate RealFFT (4096 @ 44.1/48 kHz)
+        // and splits spectral work across successive 64-frame process chunks.
         let block = ((sample_rate * 0.064 / 64.0).round() as usize).max(8) * 64;
         let interval = block / 8;
         let handle = NonNull::new(unsafe { mixless_stretch_create(block as i32, interval as i32) })
@@ -84,17 +90,34 @@ impl MusicStretch {
             history_index: 0,
             primed: false,
         };
-        unsafe {
-            mixless_stretch_process(
-                handle.as_ptr(),
-                stretcher.input.as_ptr(),
-                capacity as i32,
-                stretcher.discard.as_mut_ptr(),
-                output_latency as i32,
-            );
-            mixless_stretch_reset(handle.as_ptr());
+        if !offline {
+            unsafe {
+                mixless_stretch_process(
+                    handle.as_ptr(),
+                    stretcher.input.as_ptr(),
+                    capacity as i32,
+                    stretcher.discard.as_mut_ptr(),
+                    output_latency as i32,
+                );
+                mixless_stretch_reset(handle.as_ptr());
+            }
         }
         stretcher
+    }
+
+    pub fn reset_to_fresh(&mut self) {
+        unsafe {
+            mixless_stretch_pitch(self.handle.as_ptr(), 0.0);
+            mixless_stretch_reset(self.handle.as_ptr());
+        }
+        self.output.fill(0.0);
+        self.output_index = OUTPUT_FRAMES;
+        self.input_cursor = 0.0;
+        self.remainder = 0.0;
+        self.output_steps = [1.0; OUTPUT_FRAMES];
+        self.advance_history.fill(1.0);
+        self.history_index = 0;
+        self.primed = false;
     }
 
     pub fn invalidate(&mut self) {
@@ -142,6 +165,14 @@ impl MusicStretch {
                 }
             }
             self.input_cursor += frames as f64;
+            return;
+        }
+        if params.loop_range.is_none() && params.source_step.abs() <= 1.0 && frames > 0 {
+            self.input_cursor = buffer.fill_cubic(
+                &mut self.input[..frames * 2],
+                self.input_cursor,
+                params.source_step,
+            );
             return;
         }
         for frame in 0..frames {
@@ -519,7 +550,11 @@ pub(crate) struct InsertPitch {
 }
 unsafe impl Send for InsertPitch {}
 impl InsertPitch {
+    #[allow(dead_code)]
     pub fn new(sr: f32) -> Self {
+        Self::new_with_mode(sr, false)
+    }
+    pub fn new_with_mode(sr: f32, offline: bool) -> Self {
         let block = ((sr * 0.032 / 64.0).round() as usize).max(8) * 64;
         let handle =
             NonNull::new(unsafe { mixless_stretch_create(block as i32, (block / 4) as i32) })
@@ -530,11 +565,13 @@ impl InsertPitch {
             output: [0.0; OUTPUT_FRAMES * 2],
             index: 0,
         };
-        // Exercise every internal phase before starting the device callback.
-        for _ in 0..block * 3 {
-            pitch.process([0.0; 2]);
+        if !offline {
+            // Exercise every internal phase before starting the device callback.
+            for _ in 0..block * 3 {
+                pitch.process([0.0; 2]);
+            }
+            pitch.reset();
         }
-        pitch.reset();
         pitch
     }
     pub fn configure(&mut self, semitones: f32) {

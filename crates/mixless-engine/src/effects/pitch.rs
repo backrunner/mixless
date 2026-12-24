@@ -10,9 +10,13 @@ pub(super) struct PitchShift {
     span: f32,
 }
 impl PitchShift {
+    #[cfg(test)]
     pub(super) fn new(sr: f32) -> Self {
+        Self::new_with_mode(sr, false)
+    }
+    pub(super) fn new_with_mode(sr: f32, offline: bool) -> Self {
         Self {
-            spectral: crate::stretch::InsertPitch::new(sr),
+            spectral: crate::stretch::InsertPitch::new_with_mode(sr, offline),
             line: DelayLine::new((sr * 0.16) as usize),
             phase: 0.0,
             ratio: 1.0,

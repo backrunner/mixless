@@ -68,7 +68,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             sample_rate: 48_000,
-            block_frames: 256,
+            block_frames: 128,
             offline: false,
         }
     }
@@ -194,8 +194,7 @@ struct DeckSlot {
     stem_stretch_active: AtomicBool,
     beat_grid: Mutex<Option<sync::BeatGrid>>,
     buffer: Mutex<Option<Arc<AudioBuffer>>>,
-    title: Mutex<Option<String>>,
-    artist: Mutex<Option<String>>,
+    labels: Mutex<(Option<String>, Option<String>)>,
     track_id: AtomicU64,
     load_revision: AtomicU64,
     playing: AtomicBool,
@@ -253,13 +252,18 @@ struct DeckSlot {
     waveform: Mutex<Option<Arc<mixless_protocol::Waveform>>>,
 }
 
+pub(crate) struct IoMeta {
+    pub device_name: String,
+    pub cue_device: Option<String>,
+    pub output_formats: [Option<mixless_protocol::AudioOutputSnapshot>; 2],
+}
+
 pub struct Shared {
     offline: bool,
     presentation: presentation::PresentationClock,
     pub(crate) audio_failed: AtomicBool,
     pub(crate) cue_failed: AtomicBool,
-    cue_device: Mutex<Option<String>>,
-    output_formats: Mutex<[Option<mixless_protocol::AudioOutputSnapshot>; 2]>,
+    io_meta: Mutex<Arc<IoMeta>>,
     sync_follower: AtomicU32, // 0 = off, 1 = A follows B, 2 = B follows A
     sync_factor: AtomicU32,   // f32 bits: half / same / double tempo
     sync_align: AtomicBool,
@@ -280,7 +284,6 @@ pub struct Shared {
     quantize: AtomicBool,
     fx_auto_fade: AtomicBool,
     xrun: AtomicU64,
-    device_name: Mutex<String>,
     last_block: Mutex<[f32; 2]>,
     sends: [AtomicFx; 2],
     automation: automation::AutomationShared,
