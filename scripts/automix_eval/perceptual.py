@@ -1,7 +1,8 @@
 """Natural-listening perceptual & Live-DJ craft benchmark built atop automix_eval.
 
 Combines:
-1. Existing observer v9 + realism v3 metrics (preserved intact for non-regression).
+1. Existing observer v9 + realism v4 metrics. The fault score keeps its realism v3
+   meaning and anchors musical integrity; the mixing score is a separate axis.
 2. Rendered-PCM psychoacoustic measurements produced by `perceptual-bench`
    (K-weighted momentary/short-term LUFS continuity, 7-band spectral balance &
    mud/vocal masking, PCM anti-flam coherence & punch retention, control-to-audio
@@ -17,7 +18,7 @@ from collections import Counter
 import math
 from . import quality, seam
 
-VERSION = 5
+VERSION = 6
 
 
 def _clamp01(value):
@@ -278,11 +279,12 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
     realism = run['realism']
     realism_score = realism.get('score')
 
-    # Axis 3: Musical & Harmonic Integrity (anchored directly to existing observer v9 / realism v3)
+    # Axis 3: Musical & Harmonic Integrity (anchored to the observer's fault score, unchanged since realism v3)
     levels_default = realism['levels']['default']
     check_dev = levels_default.get('by_check') or {}
     scored = len(plans) - realism.get('unscored_transitions', 0)
-    integrity_score = realism_score
+    integrity_score = realism.get('fault_score')
+    mix_score = realism.get('mix_score')
 
     # Axis 4: Live-DJ Craft & Set Flow
     craft = evaluate_live_craft(run, plans, analyses, metadata=metadata)
@@ -315,11 +317,13 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
             'mean_tail_flatness': _mean([t['components']['tail_flatness'] for t in pcm_transitions]),
         }
 
-    # A plan-only run cannot stand in for a measured four-axis composite.
+    # A plan-only run cannot stand in for a measured composite. The four axes hear
+    # tone, level and faults, so a mix whose bars never line up still sounds clean
+    # to them. The mixing score gates them as it gates the fault score.
     weighted = [(0.30, audio_smoothness), (0.25, beat_precision),
                 (0.25, integrity_score), (0.20, craft['live_dj_craft'])]
-    composite = (round(sum(w * s for w, s in weighted), 2)
-                 if all(s is not None for _, s in weighted) else None)
+    composite = (round(math.sqrt(sum(w * s for w, s in weighted) * mix_score), 2)
+                 if mix_score is not None and all(s is not None for _, s in weighted) else None)
 
     version = {3: 3, 4: VERSION}.get((pcm_report or {}).get('version'), 4)
     return {
@@ -332,12 +336,16 @@ def evaluate_set_naturalness(eval_report, plans, analyses, pcm_report=None, meta
             'audio_smoothness': round(audio_smoothness, 2) if audio_smoothness is not None else None,
             'beat_precision_and_punch': round(beat_precision, 2) if beat_precision is not None else None,
             'musical_integrity_v3': round(integrity_score, 2) if integrity_score is not None else None,
+            'mix_score': round(mix_score, 2) if mix_score is not None else None,
             'live_dj_craft': craft['live_dj_craft'],
             'composite_naturalness': composite,
         },
         'legacy_benchmark': {
             'observer_version': eval_report['observer_version'],
+            'realism_version': realism.get('version'),
             'realism_score': realism_score,
+            'realism_fault_score': integrity_score,
+            'realism_mix_score': mix_score,
             'realism_bounds': realism.get('score_bounds'),
             'unscored_transitions': realism.get('unscored_transitions'),
             'clean_default': levels_default.get('clean'),
@@ -360,10 +368,11 @@ def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_toleranc
 
     def versions(report):
         return (report.get('version'), report['legacy_benchmark'].get('observer_version'),
+                report['legacy_benchmark'].get('realism_version'),
                 (report.get('pcm_summary') or {}).get('pcm_version'))
 
     if versions(baseline) != versions(candidate):
-        raise ValueError('Re-evaluate both reports with the same observer and PCM versions')
+        raise ValueError('Re-evaluate both reports with the same observer, realism and PCM versions')
     if baseline.get('quality') or candidate.get('quality'):
         regressions.extend(quality.compare(baseline.get('quality'), candidate.get('quality'),
                                            axis_tolerance, pair_tolerance=pair_tolerance))
@@ -383,7 +392,7 @@ def compare_reports(baseline, candidate, *, realism_tolerance=2.0, axis_toleranc
         regressions.append(f'default deviating transitions grew {b_dev} -> {c_dev}')
 
     for axis in (*quality.AXES, *quality.CONTENT_AXES, 'audio_smoothness', 'beat_precision_and_punch',
-                 'musical_integrity_v3', 'live_dj_craft', 'composite_naturalness'):
+                 'musical_integrity_v3', 'mix_score', 'live_dj_craft', 'composite_naturalness'):
         bv = baseline['axes'].get(axis)
         cv = candidate['axes'].get(axis)
         if bv is not None and cv is not None:

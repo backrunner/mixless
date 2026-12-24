@@ -39,6 +39,25 @@ class ContentTests(unittest.TestCase):
         args[1][0]['incoming_varispeed'] = True
         self.assertEqual(transition(args)['content_fit'], 100)
 
+    def test_clean_sound_without_a_mix_does_not_score_as_a_good_transition(self):
+        args = material()
+        blend = evaluate_set_naturalness(*args)
+        mixing = args[0]['runs'][0]['pairs'][0]['mixing']
+        mixing.update(score=25., kind='cut', shared_beats=0.)
+        cut = evaluate_set_naturalness(*args)
+        a, b = (r['quality']['transitions'][0] for r in (blend, cut))
+        self.assertEqual(a['sound_quality'], b['sound_quality'])
+        self.assertEqual(b['transition_quality'], a['transition_quality'] / 2)
+        self.assertTrue(any('transition_quality index 0' in r
+                            for r in compare_reports(blend, cut)['regressions']))
+        mixing.update(score=None, status='unknown')
+        unknown = evaluate_set_naturalness(*args)
+        self.assertIsNone(unknown['axes']['transition_quality'])
+        self.assertEqual(unknown['quality']['summary']['missing'], {'unknown': 1})
+        del args[0]['runs'][0]['pairs'][0]['mixing']
+        with self.assertRaisesRegex(ValueError, 'evaluate-automix'):
+            evaluate_set_naturalness(*args)
+
     def test_last_beat_can_differ_from_the_rest_of_the_bar(self):
         args = material()
         notes = args[2][0]['stems']['notes']

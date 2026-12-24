@@ -38,6 +38,8 @@ class RealismTests(unittest.TestCase):
         data = [track(1), track(2)]
         for t, bpm, key in zip(data, bpms, keys):
             t['tempo']['global_bpm'], t['camelot'], t['key_confidence'] = bpm, key, .9
+            t['tempo'].update(meter_num=4, downbeats=t['tempo']['beats'][::4])
+            t['phrase_boundaries'] = [{'time_sec': s, 'confidence': .9} for s in (4, 12, 20)]
         self.tracks = {t['track_id']: Track(t) for t in data}
 
     def run_plans(self, plans):
@@ -52,8 +54,10 @@ class RealismTests(unittest.TestCase):
             self.assertEqual(self.level(result, name=name)['status'], 'clean')
         summary = result['realism']
         self.assertEqual(summary['levels']['default']['clean_rate'], 1)
-        self.assertAlmostEqual(result['pairs'][0]['realism']['score'], 100)
-        self.assertAlmostEqual(summary['score'], 100)
+        realistic = result['pairs'][0]['realism']
+        self.assertAlmostEqual(realistic['fault_score'], 100)
+        self.assertAlmostEqual(summary['fault_score'], 100)
+        self.assertAlmostEqual(realistic['score'], (100 * realistic['mix_score']) ** .5)
         self.assertEqual(summary['queue']['native_key_clash_pairs'], 0)
         self.assertEqual(summary['dj_reference']['played_tracks'], 2)
         self.assertEqual(summary['dj_reference']['transposed']['tracks'], 0)
@@ -170,6 +174,13 @@ class RealismTests(unittest.TestCase):
         self.assertGreater(score({'key': 'default', 'energy': 'default'}), lenient)
         self.assertAlmostEqual(score({c: None for c in realism.CHECKS}), 0)
 
+    def test_headline_needs_both_a_clean_and_a_mixed_transition(self):
+        self.assertAlmostEqual(realism.headline(100, 25), 50)
+        self.assertEqual(realism.headline(100, 0), 0)
+        self.assertEqual(realism.headline(0, 100), 0)
+        for pair in ((None, 80), (80, None)):
+            self.assertIsNone(realism.headline(*pair))
+
     def test_measured_transposition_orders_the_score(self):
         self.use(keys=('8A', '3B'))
         scores = [self.run_plans([held(pitch=v)])['pairs'][0]['realism']['credits']['key'] for v in (1, 2, 3, 6)]
@@ -182,13 +193,14 @@ class RealismTests(unittest.TestCase):
         summary = result['realism']
         self.assertIsNone(result['pairs'][1]['realism']['score'])
         self.assertEqual((summary['scored_transitions'], summary['unscored_transitions']), (1, 1))
-        self.assertAlmostEqual(summary['score'], 100)
-        self.assertEqual([round(v) for v in summary['score_bounds']], [50, 100])
+        first = result['pairs'][0]['realism']['score']
+        self.assertAlmostEqual(summary['score'], first)
+        self.assertEqual(summary['score_bounds'], [first / 2, (first + 100) / 2])
         # A deviation known at every level is scored on the observed checks.
         failed = held(pitch=6)
         failed['lanes']['loop_a'] = {'start': 0}
         # Structure and tempo pass; the shift fails both key and settle.
-        self.assertAlmostEqual(self.run_plans([failed])['pairs'][0]['realism']['score'], 100 * .6 * 2 / 4)
+        self.assertAlmostEqual(self.run_plans([failed])['pairs'][0]['realism']['fault_score'], 100 * .6 * 2 / 4)
 
     def test_settle_judges_what_the_track_keeps_after_the_plan(self):
         self.use(bpms=(120, 150))
@@ -305,6 +317,9 @@ class RealismTests(unittest.TestCase):
         same = compare(before, copy.deepcopy(before), .05)
         self.assertNotIn('realism_deviating_transitions', same['alerts'])
         self.assertNotIn('realism_score', same['alerts'])
+        # A better mix must not hide a new fault behind the same headline.
+        self.assertIn('realism_fault_score', review['alerts'])
+        self.assertNotIn('realism_mix_score', review['alerts'])
         del before['realism']
         self.assertIsNone(compare(before, after, .05)['realism'])
 

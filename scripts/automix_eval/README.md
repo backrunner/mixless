@@ -5,7 +5,7 @@ of the planner's candidate scores. Use one reference analysis for every variant.
 Python 3.10+ and its standard library suffice for scoring. The rendered benchmark
 also needs the Rust examples and local audio. Keep all personal data outside Git.
 
-## Rendered transition scores, version 5
+## Rendered transition scores, version 6
 
 Run on a fixed queue first. Retain the audio, audit, routing, analysis and plan
 from **one** render. Use a new output path for each set. The independent dry
@@ -26,7 +26,7 @@ audit without hashes can be remeasured with independently verified originals.
 Its report marks `source_hashes_checked` false. File duration, sample rate, track
 order and routing clocks are checked separately. Rerun the observer to include
 per-deck audible intervals. Omitting `--sources` preserves the v3 measurement
-and scoring path. PCM v4 with aligned originals now produces score v5.
+and scoring path. PCM v4 with aligned originals now produces score v6.
 Re-score both sides from frozen inputs before comparing different plans.
 
 Each numeric quality axis in `quality.transitions` and `quality.summary` uses 0–100.
@@ -41,7 +41,16 @@ pending listening calibration. Keep raw measurements and blind listening pairs.
 | `progression_match` | 30% phrase placement, 35% section continuity, 35% energy and groove movement |
 | `quality_before_content` | 60% output naturalness and 40% progression match |
 | `content_fit` | Musical continuity at the audible change of foreground |
-| `transition_quality` | 75% of `quality_before_content` and 25% content fit for the **same occurrence** |
+| `sound_quality` | 75% of `quality_before_content` and 25% content fit for the **same occurrence**. This was `transition_quality` up to version 5 |
+| `transition_quality` | Geometric mean of `sound_quality` and the observer's [mixing](#mixing) score for the same occurrence |
+
+`sound_quality` hears tone, level and continuity, not whether anything was mixed.
+In one ten-transition render, replacing every blend with a hard cut left it at 76.8
+against 77.0, and starting every incoming record a beat late left it at 75.4. The
+same edits take `transition_quality` from 67.6 to 52.0 and 0. `spectral_naturalness`
+compares the master with the full recordings, so a passage that deliberately plays
+only some stems can lose points without a fault. Listen before treating that loss
+as a regression. `composite_naturalness` is gated by the mean mixing score too.
 
 Every 50 ms, measure 400 ms of the actual master. Use up to four seconds on
 either side, clipped at neighbouring exchanges. Only complete solo windows
@@ -166,7 +175,7 @@ the complete comparison gate.
 
 Unobserved edges, unsupported dry processing, missing sections or weak phrase
 evidence can leave progression and the combined score null. Keep any measured
-master score. Without PCM, both the combined score and the older four-axis
+master score. Without PCM, both the combined score and
 `composite_naturalness` are null. A corpus pools individual transitions, reports
 linear-interpolated P10, minimum, worst occurrence, coverage and bounds assigning
 0 or 100 to each missing score. Bounds describe missing evidence only.
@@ -442,8 +451,19 @@ threshold sensitivity without selecting the threshold that flatters a variant.
 
 ## DJ practice comparison
 
-Each run also reports `realism` (version 3), computed from the measurements above
+Each run also reports `realism` (version 4), computed from the measurements above
 and the plan's own rate and pitch lanes. It never reads planner scores.
+
+| Score | Question |
+| --- | --- |
+| `fault_score` | Does anything go wrong? The nine checks below, unchanged from version 3 |
+| `mix_score` | Are the two records mixed? See [Mixing](#mixing) |
+| `score` | `sqrt(fault_score * mix_score)`, the headline |
+
+Version 3 used `fault_score` as the headline. A hard cut overlaps nothing, so it
+passed most checks and scored like a blend. Moving the incoming record one beat
+off also left most scores unchanged. Do not compare headlines across versions.
+Read both parts: a gain in one can hide a loss in the other.
 
 ### Checks
 
@@ -489,7 +509,7 @@ exit stands in when no outgoing sound was observed at the cut.
 ### Score
 
 Each check earns 1 point when it passes strict, 0.8 at default, 0.5 at lenient
-and 0 otherwise. A transition's `score` is
+and 0 otherwise. A transition's `fault_score` is
 
 `100 * (0.6 * mean check points + 0.4 * clean)`
 
@@ -497,7 +517,7 @@ where `clean` is 1 with no deviation at default, 0.5 with none at lenient and 0
 otherwise. A clean transition therefore scores at least 88, one that is clean
 only at lenient at most 76.7, and one with a check failing at every level at
 most 53.3. A flawed transition still keeps the points of the checks it passes.
-The run `score` is the mean over scored transitions.
+Each run score is the mean over scored transitions.
 
 A transition whose missing evidence could still hide a deviation is unscored. It
 is excluded from the mean and bounds it through `score_bounds` (0 and 100 for
@@ -507,8 +527,45 @@ level without points.
 
 The point values, the 0.4 clean share and every limit are engineering
 assumptions. Report the three levels and the per-check counts beside the score.
-The score treats a clean mid-record cut and a clean blend alike; read `overlap`
-(heard bars, cuts, play-outs) with it.
+`fault_score` treats a clean mid-record cut and a clean blend alike.
+
+### Mixing
+
+`mixing` (version 1) reads the observer's source clocks, stems and controls every
+50 ms. Stem power is averaged over 0.4 s, so the gap between two kicks is not
+silence.
+
+`100 * sync * (1 - 0.6 * low_end) * (0.6 * blend + 0.4 * placement)`
+
+| Term | Meaning |
+| --- | --- |
+| `sync` | Share of shared rhythm in which both decks are at the same place in the bar. Full credit within 0.1 beat, none beyond 0.25. Half and double time share bar lines |
+| `low_end` | Beats in which two kicks, or two basslines, are each within 6 dB of their own record's usual low end. Loss runs from 2 to 8 beats. One record's bass under the other's kick is an ordinary layer |
+| `blend` | Beats in which both records are heard and the quieter is within 12 dB of the louder, up to 32 |
+| `placement` | Half for the change of hands landing on a four-bar phrase line, half for the two records' phrases agreeing. Kick and bass are placed separately |
+
+`kind` is `blend`, `cut` (under four shared beats), `drop_cut` or `gap`. A drop cut
+stops A on a phrase line and starts B on the downbeat of a peak; it earns half of
+the blend credit. In a gap, A has run down to silence before B is heard; it scores 0.
+A pair without downbeats, phrase marks or a supported path stays unscored.
+
+The 32 beats come from the first peak of the transition lengths in Kim et al.,
+section 6.3. They publish no shares, so longer blends earn no more. Every other
+limit is an engineering assumption. The run also describes repeated techniques
+without scoring them, because repetition can be a style.
+
+The version was checked against known-bad edits of real plans, each compared with
+its own original: one beat off, half a bar off, phrases three bars apart, doubled
+low end, and a hard cut in place of a blend. See the
+[validation record](../../.agents/history/2026-12-23-automix-mixing-score.md) for
+the results, including the control that missed its limit. Known weak points:
+
+- An original that already carries the defect cannot get worse, so report the
+  controls for all pairs and for intact originals.
+- Phrase agreement uses the nearest mark. Around an irregular phrase the previous
+  and the next mark can disagree by one or two bars.
+- `sync` counts rhythmic instruments. An arpeggio over a beat at another tempo is
+  charged even when it is quiet.
 
 ### Published DJ shares
 
@@ -540,8 +597,9 @@ shares, so `overlap` (heard and nominal bars, blends of at least four heard bars
 stays a descriptor.
 
 `compare-automix.py` reports `realism` before and after. It raises
-`realism_score` when the run score drops and `realism_deviating_transitions`
-when any level gains a deviating transition. None of this is listening
+`realism_score`, `realism_fault_score` or `realism_mix_score` when that run score
+drops and `realism_deviating_transitions` when any level gains a deviating
+transition. None of this is listening
 acceptance, and no reference DJ mix of the evaluated playlists exists yet.
 Recorded human transitions for the same tracks would be the direct comparison.
 

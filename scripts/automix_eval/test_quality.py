@@ -46,6 +46,7 @@ def observed():
         'overlap': {'runs_wall_seconds': [[0, 8]]}},
         'metrics': {'tonal_roughness': {'observed_seconds': 2, 'eligible_seconds': 2,
                                        'mean': .2, 'above_seconds': {'0.4': .1}}},
+        'mixing': {'status': 'observed', 'score': 100., 'kind': 'blend', 'shared_beats': 32.},
         'integrity': {}, 'realism': {'levels': {'default': {'deviating': [], 'unknown': []}}}}
 
 

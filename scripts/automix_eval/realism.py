@@ -3,9 +3,12 @@
 Derived from observer measurements and the plan's own controls, never from
 planner scores:
 
-* `score`: 0-100 per transition and per run. Every check earns points for the
+* `fault_score`: 0-100 per transition. Every check earns points for the
   tightest level it passes, and a transition with no deviation earns a further
   share, so clean transitions are rewarded and flawed ones keep partial credit.
+  A hard cut overlaps nothing and passes most checks, so this is not a mix score.
+* `mix_score`: how well the decks are mixed (`mixing`).
+* `score`: the geometric mean of both. Neither can stand in for the other.
 * `clean_rate`: the share of observed transitions in which no check deviates.
 * `dj_reference`: tempo and key manipulation per played track, next to the
   shares measured in real DJ mixes.
@@ -17,9 +20,10 @@ key a track keeps afterwards. Every limit and point value is an engineering
 assumption except the reference shares. None of this is listening acceptance.
 """
 import math
+from . import mixing
 from .signal import Plan
 
-VERSION = 3
+VERSION = 4
 
 # Kim, Choi, Sacks, Yang, Nam: "A Computational Analysis of Real-World DJ Mixes
 # using Mix-To-Track Subsequence Alignment", ISMIR 2020 (arXiv:2008.10267),
@@ -218,6 +222,16 @@ def score(levels, credits):
     return 100 * ((1 - CLEAN_SHARE) * sum(known) / len(known) + CLEAN_SHARE * clean)
 
 
+def headline(fault, mix):
+    """Faultless but unmixed and mixed but faulty are both short of a DJ mix."""
+    return None if fault is None or mix is None else math.sqrt(fault * mix)
+
+
+def average(values):
+    known = [v for v in values if v is not None]
+    return sum(known) / len(known) if known else None
+
+
 def tail(k, n, p):
     """P(at least k of n) under the reference share; small n stays visible."""
     if k <= 0:
@@ -292,6 +306,7 @@ def overlap(pairs):
 
 def annotate(result, plans, tracks, audible=.02):
     pairs = result['pairs']
+    mixing.annotate(result, plans[:len(pairs)], tracks, audible)
     states = [heard_states(Plan(plan, tracks), audible) for plan in plans[:len(pairs)]]
     summary = {name: {'clean': 0, 'deviating': 0, 'unknown': 0,
                       'checks': {c: {'clean': 0, 'deviating': 0, 'unknown': 0} for c in CHECKS}}
@@ -317,7 +332,9 @@ def annotate(result, plans, tracks, audible=.02):
                        'unknown' if values[name][c] is None else 'clean')
                 summary[name]['checks'][c][key] += 1
         credits = {c: credit(values, c) for c in CHECKS}
-        pair['realism'] = {'score': score(levels, credits), 'credits': credits,
+        fault, mix = score(levels, credits), pair['mixing']['score']
+        pair['realism'] = {'score': headline(fault, mix), 'fault_score': fault, 'mix_score': mix,
+                           'credits': credits,
                            'played_out': ended,
                            'tempo_adjustment': tempo, 'forced_tempo_adjustment': forced,
                            'tempo_excess': excess, 'transposition_semitones': pitch,
@@ -339,6 +356,8 @@ def annotate(result, plans, tracks, audible=.02):
                          # Unscored transitions bound the run between 0 and 100 each.
                          'score_bounds': ([sum(scored) / len(pairs), (sum(scored) + 100 * unscored) / len(pairs)]
                                           if pairs else None),
+                         'fault_score': average(p['realism']['fault_score'] for p in pairs),
+                         'mix_score': average(p['realism']['mix_score'] for p in pairs),
                          'scored_transitions': len(scored), 'unscored_transitions': unscored,
                          'points': {'credit': CREDIT, 'clean_share': CLEAN_SHARE},
                          'queue': {'forced_tempo_over_5_percent_pairs': sum(d['forced_tempo_adjustment'] >= .05 for d in demands),

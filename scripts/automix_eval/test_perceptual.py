@@ -2,12 +2,15 @@ import unittest
 from automix_eval import perceptual
 
 
-def _mock_eval(score=85.0, playouts=0, heard_4bar=4, transposed=0.05, deviating=1):
+def _mock_eval(score=85.0, mix=70.0, playouts=0, heard_4bar=4, transposed=0.05, deviating=1):
     return {
         'observer_version': 8,
         'runs': [{
             'realism': {
-                'score': score,
+                'version': 4,
+                'score': (score * mix) ** .5,
+                'fault_score': score,
+                'mix_score': mix,
                 'score_bounds': [score, score],
                 'unscored_transitions': 0,
                 'levels': {'default': {'clean': 4 - deviating, 'deviating': deviating, 'unknown': 0, 'by_check': {}}},
@@ -98,6 +101,21 @@ class PerceptualBenchmarkTests(unittest.TestCase):
         self.assertFalse(cmp_res['passed_non_regression'])
         self.assertTrue(any('realism_score' in r for r in cmp_res['regressions']))
         self.assertTrue(any('planner runtime' in r for r in cmp_res['regressions']))
+
+    def test_poor_mixing_is_reported_without_moving_the_integrity_axis(self):
+        analyses = [{'bars': [{'rms': 0.25}]} for _ in range(5)]
+        plans = [{'summary': {'strategy': 'StemSwap', 'length_bars': 16}, 'lanes': {}} for _ in range(4)]
+        base = perceptual.evaluate_set_naturalness(_mock_eval(), plans, analyses, _mock_pcm())
+        worse = perceptual.evaluate_set_naturalness(_mock_eval(mix=40.0), plans, analyses, _mock_pcm())
+        self.assertEqual(worse['axes']['musical_integrity_v3'], base['axes']['musical_integrity_v3'])
+        self.assertEqual(worse['axes']['mix_score'], 40.0)
+        silent = perceptual.evaluate_set_naturalness(_mock_eval(mix=0.0), plans, analyses, _mock_pcm())
+        self.assertEqual(silent['axes']['composite_naturalness'], 0.0)
+        self.assertTrue(any('axis mix_score' in r for r in perceptual.compare_reports(base, worse)['regressions']))
+        older = perceptual.evaluate_set_naturalness(_mock_eval(), plans, analyses, _mock_pcm())
+        older['legacy_benchmark']['realism_version'] = 3
+        with self.assertRaisesRegex(ValueError, 'realism'):
+            perceptual.compare_reports(older, base)
 
     def test_consistent_smooth_blends_are_not_penalized_and_fixed_queues_ignore_playlist_jumps(self):
         # Consistent PhraseBlend set with erratic fixed-queue track energies and same artist

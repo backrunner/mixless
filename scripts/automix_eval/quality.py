@@ -1,5 +1,6 @@
 """Fixed-weight transition scores, coverage and paired regression checks."""
 from collections import Counter
+from math import sqrt
 from statistics import mean
 import re
 
@@ -8,7 +9,7 @@ from .signal import Plan, Track
 
 AXES = ('spectral_naturalness', 'level_continuity', 'output_naturalness',
         'progression_match', 'transition_quality')
-CONTENT_AXES = ('content_fit', 'quality_before_content')
+CONTENT_AXES = ('content_fit', 'quality_before_content', 'sound_quality')
 
 
 def _score_row(pcm, pair, data, tracks, incoming, sources):
@@ -64,9 +65,17 @@ def _score_row(pcm, pair, data, tracks, incoming, sources):
     if source_aware:
         fit = content.measure(plan, pair, tracks)
         old = row['transition_quality']
+        sound = (.75 * old + .25 * fit['score']
+                 if old is not None and fit['score'] is not None else None)
+        # Clean sound is not evidence of a mix. Hard cuts and a beat-late B keep
+        # their sound score, so the observer's mixing evidence gates the total.
+        if 'mixing' not in pair:
+            raise ValueError('Rerun evaluate-automix to include mixing evidence')
+        mixing = {k: pair['mixing'].get(k) for k in ('status', 'score', 'kind', 'shared_beats')}
         row.update(content=fit, content_fit=fit['score'], quality_before_content=old,
-                   transition_quality=round(.75 * old + .25 * fit['score'], 2)
-                   if old is not None and fit['score'] is not None else None)
+                   sound_quality=round(sound, 2) if sound is not None else None, mixing=mixing,
+                   transition_quality=round(sqrt(sound * mixing['score']), 2)
+                   if sound is not None and mixing['score'] is not None else None)
     return row
 
 
@@ -114,7 +123,7 @@ def summarize(rows):
             'supported_windows': sum(r.get('supported_windows', 0) for r in refs),
             'total_windows': sum(r.get('total_windows', 0) for r in refs),
         }
-    details = ('output', 'progression', 'content') if with_content else ('output', 'progression')
+    details = ('output', 'progression', 'content', 'mixing') if with_content else ('output', 'progression')
     result['missing'] = dict(Counter(r[key]['status'] for r in rows for key in details
                                      if r[key]['score'] is None))
     return result

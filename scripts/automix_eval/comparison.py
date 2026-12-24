@@ -142,12 +142,15 @@ def compare(before, after, step):
                                       for key in ('clean', 'deviating', 'unknown')} for level in ra['levels']},
                    'dj_reference_gap_points': {'before': ra['dj_reference'].get('mean_gap_percentage_points'),
                                                'after': rb['dj_reference'].get('mean_gap_percentage_points')}}
-        realism['score'] = {'before': ra['score'], 'after': rb['score']}
+        # The headline is a mean of two parts. Alert on each, so that gaining one
+        # never hides losing the other.
+        for key in ('score', 'fault_score', 'mix_score'):
+            realism[key] = {'before': ra.get(key), 'after': rb.get(key)}
+            if ra.get(key) is not None and (rb.get(key) is None or rb[key] < ra[key] - 1e-6):
+                alerts.append('realism_' + key)
         realism['unscored_transitions'] = {'before': ra['unscored_transitions'], 'after': rb['unscored_transitions']}
         if any(v['deviating']['after'] > v['deviating']['before'] for v in realism['levels'].values()):
             alerts.append('realism_deviating_transitions')
-        if ra['score'] is not None and (rb['score'] is None or rb['score'] < ra['score'] - 1e-6):
-            alerts.append('realism_score')
     incomplete = (any(new['integrity'][k] for k in ('partial_pairs', 'unavailable_pairs'))
                   or any(new['handoff'][k] for k in ('unavailable_pairs', 'unknown_heard_endpoint_pairs'))
                   or new['handoff']['overlap_unknown_seconds'] > step

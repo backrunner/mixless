@@ -77,9 +77,12 @@ def main():
                                       'integrity': result['summary']['integrity']}, separators=(',', ':')), flush=True)
         level, practice = result['realism']['levels']['default'], result['realism']['dj_reference']
         print(run['name'], json.dumps({
-            'score': result['realism']['score'], 'unscored': result['realism']['unscored_transitions'],
+            'score': result['realism']['score'], 'fault_score': result['realism']['fault_score'],
+            'mix_score': result['realism']['mix_score'], 'unscored': result['realism']['unscored_transitions'],
             'clean_transitions': level['clean'], 'deviating': level['deviating'], 'unknown': level['unknown'],
             'dj_reference_gap_points': practice.get('mean_gap_percentage_points')}, separators=(',', ':')), flush=True)
+        print(run['name'], json.dumps({'mixing': {k: v for k, v in result['mixing'].items() if k != 'interpretation'}},
+                                      separators=(',', ':')), flush=True)
     output['input_sha256'] = inputs
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2, allow_nan=False) + '\n')
