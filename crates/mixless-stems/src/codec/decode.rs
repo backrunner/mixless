@@ -17,8 +17,8 @@ use symphonia::core::{
     meta::MetadataOptions,
 };
 
-fn open(
-    path: &Path,
+fn open_source(
+    source: Box<dyn symphonia::core::io::MediaSource>,
     kind: StorageFormat,
 ) -> Result<(Box<dyn FormatReader>, u32, AudioCodecParameters, u64)> {
     let mut hint = Hint::new();
@@ -26,7 +26,7 @@ fn open(
     let probed = symphonia::default::get_probe()
         .probe(
             &hint,
-            MediaSourceStream::new(Box::new(File::open(path)?), Default::default()),
+            MediaSourceStream::new(source, Default::default()),
             FormatOptions::default(),
             MetadataOptions::default(),
         )
@@ -59,6 +59,13 @@ fn open(
     Ok((probed, id, params, frames))
 }
 
+fn open(
+    path: &Path,
+    kind: StorageFormat,
+) -> Result<(Box<dyn FormatReader>, u32, AudioCodecParameters, u64)> {
+    open_source(Box::new(File::open(path)?), kind)
+}
+
 pub(crate) fn probe(path: &Path, kind: StorageFormat) -> Result<u64> {
     Ok(open(path, kind)?.3)
 }
@@ -70,7 +77,31 @@ pub(crate) fn read(
     gain: f32,
     active: &impl Fn() -> bool,
 ) -> Result<Vec<f32>> {
-    let (mut format, track, params, expected_frames) = open(path, kind)?;
+    decode_opened(open(path, kind)?, frames, gain, active)
+}
+
+pub(crate) fn read_bytes(
+    bytes: Vec<u8>,
+    kind: StorageFormat,
+    frames: u64,
+    gain: f32,
+    active: &impl Fn() -> bool,
+) -> Result<Vec<f32>> {
+    decode_opened(
+        open_source(Box::new(std::io::Cursor::new(bytes)), kind)?,
+        frames,
+        gain,
+        active,
+    )
+}
+
+fn decode_opened(
+    opened: (Box<dyn FormatReader>, u32, AudioCodecParameters, u64),
+    frames: u64,
+    gain: f32,
+    active: &impl Fn() -> bool,
+) -> Result<Vec<f32>> {
+    let (mut format, track, params, expected_frames) = opened;
     if expected_frames != frames || !gain.is_finite() || !(1.0..=128.).contains(&gain) {
         return Err(codec_error("Stem duration or gain mismatch"));
     }

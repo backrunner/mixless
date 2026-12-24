@@ -24,12 +24,16 @@ pub fn key_version(content: &str, version: u32) -> String {
     .to_string()
 }
 pub fn read(dir: &Path, duration: f32) -> Result<Option<StemAnalysis>> {
-    read_version(dir, duration, crate::evidence::VERSION)
+    Ok(validated_manifest(dir, duration, crate::evidence::VERSION)?.map(|m| m.analysis))
 }
 pub fn read_legacy(dir: &Path, duration: f32) -> Result<Option<StemAnalysis>> {
-    read_version(dir, duration, 1)
+    Ok(validated_manifest(dir, duration, 1)?.map(|m| m.analysis))
 }
-fn read_version(dir: &Path, duration: f32, version: u32) -> Result<Option<StemAnalysis>> {
+pub(crate) fn validated_manifest(
+    dir: &Path,
+    duration: f32,
+    version: u32,
+) -> Result<Option<Manifest>> {
     let data = match fs::read(dir.join("analysis.json")) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -82,7 +86,7 @@ fn read_version(dir: &Path, duration: f32, version: u32) -> Result<Option<StemAn
     }
     let _ = fs::File::open(dir.join("analysis.json"))
         .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now())));
-    Ok(Some(manifest.analysis))
+    Ok(Some(manifest))
 }
 
 pub(crate) fn manifest(dir: &Path) -> Result<Manifest> {
@@ -97,18 +101,46 @@ pub(crate) fn audio(
     active: &impl Fn() -> bool,
 ) -> Result<Vec<f32>> {
     let path = dir.join(&manifest.files()[index + 1]);
-    let (frames, gain) = if let Some(storage) = &manifest.storage {
+    if let Some(storage) = &manifest.storage {
         if !storage.valid(manifest.analysis.duration_sec)
             || fs::metadata(&path)?.len() != storage.bytes[index]
-            || digest(&path, active)? != storage.blake3[index]
         {
             return Err(crate::Error::Model("Corrupt stem cache".into()));
         }
-        (storage.frames, storage.gain[index])
+        // Compressed FLAC/MP3 stems are compact (~3-12 MiB). Read once into a
+        // bounded buffer to verify BLAKE3 and decode in memory without a second
+        // disk read; large uncompressed WAVs still stream in 64 KiB blocks.
+        const MAX_IN_MEMORY_BYTES: u64 = 32 * 1024 * 1024;
+        if storage.bytes[index] <= MAX_IN_MEMORY_BYTES {
+            crate::check(active)?;
+            let bytes = fs::read(&path)?;
+            if bytes.len() as u64 != storage.bytes[index]
+                || blake3::hash(&bytes).to_hex().as_str() != storage.blake3[index]
+            {
+                return Err(crate::Error::Model("Corrupt stem cache".into()));
+            }
+            return crate::codec::read_bytes(
+                bytes,
+                manifest.format(),
+                storage.frames,
+                storage.gain[index],
+                active,
+            );
+        }
+        if digest(&path, active)? != storage.blake3[index] {
+            return Err(crate::Error::Model("Corrupt stem cache".into()));
+        }
+        crate::codec::read(
+            &path,
+            manifest.format(),
+            storage.frames,
+            storage.gain[index],
+            active,
+        )
     } else {
-        (hound::WavReader::open(&path)?.duration() as u64, 1.)
-    };
-    crate::codec::read(&path, manifest.format(), frames, gain, active)
+        let frames = hound::WavReader::open(&path)?.duration() as u64;
+        crate::codec::read(&path, manifest.format(), frames, 1., active)
+    }
 }
 
 fn digest(path: &Path, active: &impl Fn() -> bool) -> Result<String> {

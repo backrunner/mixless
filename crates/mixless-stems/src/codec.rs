@@ -6,7 +6,7 @@ mod encode;
 mod flac;
 #[cfg(test)]
 mod tests;
-pub(crate) use decode::{probe, read};
+pub(crate) use decode::{probe, read, read_bytes};
 #[cfg(any(stems_ort, test))]
 pub(crate) use encode::write;
 
