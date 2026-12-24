@@ -113,6 +113,10 @@ impl Library {
                     [id.0],
                 )?;
                 tx.execute(
+                    &format!("DELETE FROM track_loudness WHERE track_id IN {MEMBERS}"),
+                    [id.0],
+                )?;
+                tx.execute(
                     &format!("DELETE FROM cues WHERE track_id IN {MEMBERS} AND user_set=0"),
                     [id.0],
                 )?;
@@ -127,6 +131,7 @@ impl Library {
                     [],
                 )?;
                 tx.execute("DELETE FROM track_analysis", [])?;
+                tx.execute("DELETE FROM track_loudness", [])?;
                 tx.execute("DELETE FROM cues WHERE user_set=0", [])?;
                 tx.execute("DELETE FROM cue_versions", [])?;
             }

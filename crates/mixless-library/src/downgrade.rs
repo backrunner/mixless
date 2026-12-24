@@ -205,6 +205,7 @@ pub fn replace(
             DELETE FROM cues WHERE user_set=0 AND track_id IN (SELECT track_id FROM invalid_cues);
             DELETE FROM cue_versions WHERE track_id IN (SELECT track_id FROM invalid_cues);
             DELETE FROM track_analysis WHERE track_id IN (SELECT track_id FROM invalid_analysis);
+            DELETE FROM track_loudness WHERE track_id IN (SELECT track_id FROM invalid_analysis);
             DELETE FROM best_orders;
             DELETE FROM pair_costs;",
         )?;
@@ -252,6 +253,7 @@ fn rebuild_schema(
         if !keep_derived
             && [
                 "track_analysis",
+                "track_loudness",
                 "track_waveforms",
                 "best_orders",
                 "pair_costs",

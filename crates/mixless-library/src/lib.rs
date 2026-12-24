@@ -179,6 +179,12 @@ impl Library {
                 payload TEXT NOT NULL,
                 FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS track_loudness (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                content_hash TEXT NOT NULL,
+                lufs REAL,
+                true_peak_db REAL
+            );
             CREATE TABLE IF NOT EXISTS track_waveforms (
                 track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
                 content_hash TEXT NOT NULL,
@@ -428,6 +434,45 @@ impl Library {
             params![bpm, key, camelot, id.0],
         )?;
         Ok(())
+    }
+
+    /// Persist compact source loudness readings (2 floats per track, cascaded on delete).
+    pub fn save_loudness(
+        &self,
+        id: TrackId,
+        content_hash: &str,
+        integrated_lufs: Option<f32>,
+        true_peak_db: Option<f32>,
+    ) -> Result<(), LibraryError> {
+        let conn = self.conn.lock().expect("library mutex");
+        conn.execute(
+            "INSERT INTO track_loudness(track_id, content_hash, lufs, true_peak_db)
+             SELECT id, content_hash, ?3, ?4 FROM tracks WHERE id=?1 AND content_hash=?2
+             ON CONFLICT(track_id) DO UPDATE SET
+                content_hash=excluded.content_hash,
+                lufs=excluded.lufs,
+                true_peak_db=excluded.true_peak_db",
+            params![id.0, content_hash, integrated_lufs, true_peak_db],
+        )?;
+        Ok(())
+    }
+
+    /// Read cached loudness only when matching the track's current verified content hash.
+    pub fn load_loudness(
+        &self,
+        id: TrackId,
+        content_hash: &str,
+    ) -> Result<Option<(Option<f32>, Option<f32>)>, LibraryError> {
+        let conn = self.conn.lock().expect("library mutex");
+        conn.query_row(
+            "SELECT l.lufs, l.true_peak_db
+             FROM track_loudness l JOIN tracks t ON l.track_id = t.id
+             WHERE l.track_id = ?1 AND l.content_hash = t.content_hash AND l.content_hash = ?2",
+            params![id.0, content_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Only cache results belonging to the current file revision.
