@@ -29,6 +29,18 @@ pub(crate) fn terminal_handoff(
     !sung_takeover && exit >= (audible_end * 0.92).min(audible_end - 8.) && overlap < 4.
 }
 
+/// The outgoing record has already faded away by the end of the plan: nothing
+/// is left to hand over, so the room hears a stop and then another song. The
+/// two bars before the exit are compared with the record's own usual level.
+fn ran_dry(p: &MixPlan, a: &mixless_protocol::TrackAnalysis) -> bool {
+    let Some(usual) = crate::regime::audible_end_and_usual(a).1 else {
+        return false;
+    };
+    let grid = crate::grid::Grid(a);
+    let from = grid.sec((grid.beat(p.t_out_a) - 2. * grid.meter()).max(0.));
+    crate::musical::average_rms(a, from, p.t_out_a).is_some_and(|rms| rms < usual * 0.15)
+}
+
 /// Order repair must see a missing foreground even when occasional attacks
 /// interrupt its sample-level gaps. Combine the existing whole-bar missing
 /// time budget with the arranger's 6 dB foreground budget. Scattered short
@@ -82,7 +94,11 @@ pub(crate) fn merit(
     };
     let active_bars = (s.length_bars as f32 - p.incoming_start_bar).max(0.);
     s.score
-        - if terminal_handoff(p, a, b) { 0.22 } else { 0. }
+        - if terminal_handoff(p, a, b) {
+            0.22 + if ran_dry(p, a) { 0.2 } else { 0. }
+        } else {
+            0.
+        }
         - if p.lanes.loop_a.is_some() { 0.04 } else { 0. }
         - if active_bars < 2. && s.strategy == mixless_protocol::StrategyId::DryCut {
             0.20 + 0.35 * crate::naturalness::discontinuity_cost(p, a, b)
@@ -167,9 +183,25 @@ pub(crate) fn overlap_with_reference(
     b: &mixless_protocol::TrackAnalysis,
     reference: [f32; 2],
 ) -> f32 {
+    participation(p, a, b, reference)[0]
+}
+
+/// The quieter record is present while it stays within 12 dB of the louder
+/// one. Below that it is a ghost under the mix: legal, but not a shared bar.
+const PRESENT: f32 = 0.063;
+
+/// Bars in which both decks participate, and bars in which both are present.
+/// The first is a feasibility gate; only the second earns blend duration.
+pub(crate) fn participation(
+    p: &MixPlan,
+    a: &mixless_protocol::TrackAnalysis,
+    b: &mixless_protocol::TrackAnalysis,
+    reference: [f32; 2],
+) -> [f32; 2] {
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     let [ra, rb] = reference;
     let mut audible = 0.;
+    let mut present = 0.;
     // A deck has exactly zero power on the flat, fully closed part of
     // the fader curve. Retain both interpolation brackets at its edges.
     let span = &p.lanes.xfader.nodes;
@@ -200,9 +232,13 @@ pub(crate) fn overlap_with_reference(
         // each source removes mastering gain; tiny fade tails earn no time.
         if normalized.iter().all(|v| *v > 0.01 && *v > total * 0.01) {
             audible += 0.125;
+            let [x, y] = normalized;
+            if x.min(y) >= x.max(y) * PRESENT {
+                present += 0.125;
+            }
         }
     }
-    audible
+    [audible, present]
 }
 
 /// The first master bar where B is heard louder than A, both relative to

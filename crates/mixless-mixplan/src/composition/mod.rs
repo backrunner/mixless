@@ -7,6 +7,7 @@ mod description;
 mod evaluation;
 mod evidence;
 mod harmony;
+mod layers;
 mod occupancy;
 mod participation;
 mod phrasing;
@@ -59,8 +60,11 @@ fn gains(shape: &Shape, u: f32) -> [[f32; 4]; 2] {
 
 #[inline]
 fn highpass(g: [f32; 4], other: [f32; 4]) -> f32 {
-    // An isolated rhythm layer starts above the other deck's kick/bass.
-    let exp = (1. - g[0]) * (1. - g[2]) * (1. - g[3]) * g[1] * other[3];
+    // Two kicks need one owner. A kit layered over the other deck's kick and
+    // bass leaves it the low end, whether or not its instruments have joined.
+    // Once that kick has left, this one drives the other deck's bass in full.
+    // A singer keeps the body of the voice.
+    let exp = (1. - g[0]) * (1. - g[3]) * g[1] * (other[3] * other[1]);
     if exp == 0. {
         20.
     } else {

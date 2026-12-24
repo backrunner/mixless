@@ -153,6 +153,14 @@ fn merge_points(
     }
     points.extend_from_slice(grid);
 }
+
+/// Power the background deck may reach in the foreground's mid and high bands.
+/// A second melody or voice stays 9 dB under. A deck with only its kit open has
+/// neither to confuse, so it sits 3 dB under and is heard as a groove.
+pub(super) fn separation(g: [f32; 4]) -> f32 {
+    0.125 * 4f32.powf(1. - g[0].max(g[2]))
+}
+
 pub(super) fn apply_prepared_compact(
     p: &mut MixPlan,
     frames: &[Frame],
@@ -371,8 +379,9 @@ pub(super) fn apply_prepared_compact(
                 usize::from(g[1][2] >= 0.5)
             };
             let background = 1 - owner;
+            let separation = separation(g[background]);
             let calc = |b: usize| {
-                let num = band[owner][b].max(1e-12) * 0.125;
+                let num = band[owner][b].max(1e-12) * separation;
                 let den = band[background][b].max(1e-12);
                 if num >= den {
                     0.
@@ -594,8 +603,8 @@ pub(super) fn apply_prepared(
         line.nodes.clear();
         line.nodes.reserve(points.len());
     }
-    // Filter only a genuinely isolated rhythm layer. Its bass and tonal
-    // stems remain governed independently; the full incoming track ends dry.
+    // Filter only a kit layered over the other deck's bass. Its stems remain
+    // governed independently; the full incoming track ends dry.
     for filter in [&mut l.filter_a, &mut l.filter_b] {
         filter.lp_hz.nodes.clear();
         filter.lp_hz.nodes.push((0.0, 20000.));
@@ -671,8 +680,9 @@ pub(super) fn apply_prepared(
                 usize::from(g[1][2] >= 0.5)
             };
             let background = 1 - owner;
+            let separation = separation(g[background]);
             let calc = |b: usize| {
-                let num = band[owner][b].max(1e-12) * 0.125;
+                let num = band[owner][b].max(1e-12) * separation;
                 let den = band[background][b].max(1e-12);
                 if num >= den {
                     0.

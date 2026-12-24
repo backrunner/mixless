@@ -152,6 +152,11 @@ pub(super) fn direct(
     if loop_roll && ((correction - 1.).abs() > 0.12 || ga.meter() != gb.meter()) {
         return miss!();
     }
+    // Locked decks share every bar line. Starting B on its pickup beats keeps
+    // the pulse but leaves its bars a beat or two away for the whole overlap.
+    if (blend || loop_roll) && !(ga.on_bar(out) && gb.on_bar(input)) {
+        return miss!();
+    }
     let boundary_only = length == 0 && mode == TransitionMode::PhraseBridge;
     let mut n = length.max(1);
     if let Some((min, _)) = user_range(ctx.cues_out, a.sample_rate) {

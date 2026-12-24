@@ -236,3 +236,34 @@ fn smooth_skips_measured_leading_silence_and_rejects_silent_tracks() {
         .summary
         .is_none());
 }
+
+#[test]
+fn a_pickup_intro_is_blended_from_its_first_downbeat() {
+    for pickup in 0..4usize {
+        let a = track(1, 128., "8A", S::Outro, 64, 0.9, 0.2);
+        let mut b = track(2, 128., "8A", S::Intro, 64, 0.9, 0.2);
+        b.tempo.downbeats = b
+            .tempo
+            .beats
+            .iter()
+            .skip(pickup)
+            .step_by(4)
+            .copied()
+            .collect();
+        let p = Planner::new().plan_pair(&a, &b, &[], &[], Default::default(), Default::default());
+        assert_eq!(
+            p.transition_mode,
+            Some(mixless_protocol::TransitionMode::BeatBlend),
+            "pickup {pickup}"
+        );
+        for (t, sec) in [(&a, p.t_in_a), (&b, p.t_in_b)] {
+            let near = t
+                .tempo
+                .downbeats
+                .iter()
+                .map(|d| (d - sec).abs())
+                .fold(f32::MAX, f32::min);
+            assert!(near < 0.01, "pickup {pickup}: {near} s from a bar line");
+        }
+    }
+}

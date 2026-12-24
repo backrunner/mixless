@@ -4,7 +4,7 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 49;
+pub const ORDER_VERSION: u32 = 50;
 
 pub use crate::scheduling::OrderPriority;
 pub use mixless_protocol::SetArc;

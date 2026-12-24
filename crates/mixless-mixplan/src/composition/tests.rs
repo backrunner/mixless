@@ -1,6 +1,7 @@
 use super::*;
 mod early_exchange;
 mod harmonic_exchange;
+mod staged;
 
 #[test]
 fn distinct_rests_survive_dense_placements_in_one_breath() {

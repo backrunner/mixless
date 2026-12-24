@@ -193,7 +193,7 @@ pub(super) fn choose(
             Some(sources()),
             Some(buffers.projection.clone()),
             || {
-                let overlap = crate::experience::overlap_with_reference(
+                let [overlap, shared] = crate::experience::participation(
                     scratch,
                     ctx.outgoing,
                     ctx.incoming,
@@ -202,8 +202,8 @@ pub(super) fn choose(
                 if !manual && overlap < 1. {
                     return Eval::Infeasible;
                 }
-                let deduction = duration_reward(n) - duration_reward(overlap);
-                let short_cost = super::short_blend_deficit(overlap, n, manual);
+                let deduction = duration_reward(n) - duration_reward(shared);
+                let short_cost = super::short_blend_deficit(shared, n, manual);
                 let cost = candidate.base + deduction.max(0.) + short_cost + solo_mute_cost;
                 // `uncertainty`, `arrival_debt`, and `loss_cost - arrival_loss`
                 // are all nonnegative finite terms; prune before the expensive

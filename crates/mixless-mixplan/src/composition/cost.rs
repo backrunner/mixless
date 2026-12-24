@@ -150,8 +150,8 @@ fn eval_fade_exact(fade: super::Fade, u: f32, invert: bool) -> f32 {
 }
 
 #[inline(always)]
-fn highpass_from_prefix(hp_prefix: f32, g_drum: f32, other_bass: f32) -> f32 {
-    let exp = (hp_prefix * g_drum) * other_bass;
+fn highpass_from_prefix(hp_prefix: f32, g_drum: f32, other: [f32; 2]) -> f32 {
+    let exp = (hp_prefix * g_drum) * (other[0] * other[1]);
     if exp == 0. {
         20.
     } else {
@@ -316,10 +316,7 @@ impl Prepared {
                 ]
             });
             frames.push(SharedFrame {
-                hp_prefix: [
-                    ((1. - g0[0]) * (1. - g0[1])) * (1. - g0[2]),
-                    ((1. - g1[0]) * (1. - g1[1])) * (1. - g1[2]),
-                ],
+                hp_prefix: [(1. - g0[0]) * (1. - g0[2]), (1. - g1[0]) * (1. - g1[2])],
                 g_bass: [g0[2], g1[2]],
                 progress: g1[1],
                 p0,
@@ -370,8 +367,8 @@ impl Prepared {
             }
             let g01 = eval_fade_exact(drum0, f.u, true);
             let g11 = eval_fade_exact(drum1, f.u, false);
-            let hp0 = highpass_from_prefix(sf.hp_prefix[0], g01, sf.g_bass[1]);
-            let hp1 = highpass_from_prefix(sf.hp_prefix[1], g11, sf.g_bass[0]);
+            let hp0 = highpass_from_prefix(sf.hp_prefix[0], g01, [sf.g_bass[1], g11]);
+            let hp1 = highpass_from_prefix(sf.hp_prefix[1], g11, [sf.g_bass[0], g01]);
             let d0 = hp_denom(hp0);
             let d1 = hp_denom(hp1);
             let g01_sq = g01 * g01;

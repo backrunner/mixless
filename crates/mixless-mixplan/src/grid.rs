@@ -98,12 +98,53 @@ impl Grid<'_> {
         }
         (self.beat(sec) / self.meter() + 0.00001).floor() * self.meter()
     }
+    /// Whether a beat is a measured bar line. A recording can open on pickup
+    /// beats, so its first beat or section edge is not automatically one.
+    pub fn on_bar(&self, beat: f32) -> bool {
+        (self.floor_bar(self.sec(beat) + 0.02) - beat).abs() < 0.05
+    }
     pub fn ceil_bar(&self, sec: f32) -> f32 {
         let floor = self.floor_bar(sec);
         if self.sec(floor) + 0.0001 >= sec {
             floor
         } else {
             floor + self.meter()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pickup_beats_are_not_bar_lines() {
+        for pickup in 0..4usize {
+            let mut t = crate::tests::track(
+                1,
+                120.,
+                "8A",
+                mixless_protocol::SectionLabel::Intro,
+                32,
+                0.9,
+                0.2,
+            );
+            t.tempo.downbeats = t
+                .tempo
+                .beats
+                .iter()
+                .skip(pickup)
+                .step_by(4)
+                .copied()
+                .collect();
+            let g = Grid(&t);
+            for beat in 0..16 {
+                assert_eq!(
+                    g.on_bar(beat as f32),
+                    beat >= pickup && (beat - pickup) % 4 == 0,
+                    "pickup {pickup} beat {beat}"
+                );
+            }
+            assert!(!g.on_bar(pickup as f32 + 0.5));
         }
     }
 }

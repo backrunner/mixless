@@ -511,3 +511,31 @@ fn skipped_peak_bound_requires_silence_beyond_the_opening_bar() {
         assert!(ArrivalFloor::new(&p, &b).is_none());
     }
 }
+
+#[test]
+fn playing_a_record_dry_costs_more_than_leaving_near_its_end() {
+    let (mut a, mut p) = fixture(120., 1., 0.);
+    let b = a.clone();
+    p.summary.as_mut().unwrap().length_bars = 0;
+    p.summary.as_mut().unwrap().strategy = StrategyId::DryCut;
+    p.t_in_a = a.duration_sec;
+    p.t_out_a = a.duration_sec;
+    assert!(terminal_handoff(&p, &a, &b));
+    assert!(
+        !ran_dry(&p, &a),
+        "a record still driving can be cut at its end"
+    );
+    let driving = merit(&p, &a, &b);
+    let last = a.bars.len() - 4;
+    for (i, bar) in a.bars[last..].iter_mut().enumerate() {
+        bar.rms *= [0.3, 0.1, 0.05, 0.03][i];
+    }
+    assert!(ran_dry(&p, &a));
+    assert!(merit(&p, &a, &b) < driving - 0.1);
+    // Leaving before the fade is an ordinary exit of the same record.
+    p.t_out_a = a.bars[last].start_sec;
+    assert!(!ran_dry(&p, &a));
+    // Too little material to know a usual level is not evidence of a fade.
+    a.bars.truncate(6);
+    assert!(!ran_dry(&p, &a));
+}

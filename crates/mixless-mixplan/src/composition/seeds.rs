@@ -83,10 +83,13 @@ pub(super) fn generate<'a>(
         .filter(|peak| peak.0 >= p.t_in_b - 0.05 && peak.0 < p.t_end_b - 0.05)
         .map(|peak| bar_at(&p.incoming_source, peak.0))
         .fold(n, f32::min);
+    let phrases = layers::Phrases::new(p, ctx, manual);
     let candidate = |shape: Shape, failures: &mut search::Failures| {
         // Count the audible overlap, not a reserved playback window.
         costs.get_with_local(&shape, failures).map(|c| {
-            let base = (c / 100.).min(0.1) + harmony::cost(conflicts(), &shape, reference);
+            let base = (c / 100.).min(0.1)
+                + harmony::cost(conflicts(), &shape, reference)
+                + phrases.cost(&shape);
             let upper = samples().map_or(n, |samples| {
                 participation::upper(samples, &shape, reference)
             });
@@ -306,6 +309,23 @@ pub(super) fn generate<'a>(
                         result.push(c);
                     }
                 }
+            }
+        }
+    }
+    let ranked: Vec<_> = result.iter().map(|c| (c.lower_cost, c.shape)).collect();
+    let mut rejected = search::Failures::default();
+    for shape in layers::shapes(
+        &ranked,
+        &phrases,
+        p.incoming_start_bar,
+        arrival,
+        protected,
+        harmonic,
+        n,
+    ) {
+        if seen.insert(search::key(&shape)) {
+            if let Some(c) = candidate(shape, &mut rejected) {
+                result.push(c);
             }
         }
     }
