@@ -65,11 +65,13 @@ impl UiState {
             let loaded_hash = match crate::analysis::load_manual(&core, deck, track_id, &active) {
                 Ok(Some(hash)) => {
                     let _ = tx.send(Ok(()));
+                    core.wake_ui();
                     hash
                 }
                 Ok(None) => return,
                 Err(error) => {
                     let _ = tx.send(Err(error));
+                    core.wake_ui();
                     return;
                 }
             };
@@ -88,8 +90,13 @@ impl UiState {
                 if !revision_matches && prepared.track.content_hash != loaded_hash {
                     return Err("File changed after loading; reload the track".into());
                 }
-                core.engine
-                    .set_waveform(deck, track_id, prepared.wave.clone());
+                let already_spectral = core.engine.deck_waveform(deck).is_some_and(|current| {
+                    current.columns == prepared.wave.columns && !current.peak_pos.is_empty()
+                });
+                if !already_spectral {
+                    core.engine
+                        .set_waveform(deck, track_id, prepared.wave.clone());
+                }
                 if prepared.analysis.tempo.beats.len() >= 2 {
                     core.engine
                         .set_beat_grid(deck, track_id, prepared.analysis.tempo.clone())
@@ -127,7 +134,9 @@ impl UiState {
             })();
             if active() {
                 let _ = grid_tx.send(grid);
+                core.wake_ui();
                 crate::analysis::attach_stems(&core, deck, track_id, &loaded_hash);
+                core.wake_ui();
                 crate::analysis::promote_deep(&core, track_id);
             }
         });

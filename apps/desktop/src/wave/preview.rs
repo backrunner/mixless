@@ -19,16 +19,14 @@ pub struct Preview {
 }
 
 impl Preview {
-    fn render_image(&self, width: f32, height: f32, scale: f32) -> Option<Arc<gpui::RenderImage>> {
+    fn rasterize(
+        wave: &[cache::Column],
+        width: f32,
+        height: f32,
+        scale: f32,
+    ) -> ((u32, u32), Arc<gpui::RenderImage>) {
         let w = (width * scale).round().clamp(1., 4096.) as u32;
         let h = (height * scale).round().clamp(1., 256.) as u32;
-        let mut slot = self.image.lock().unwrap();
-        if let Some(((cw, ch), img)) = slot.as_ref()
-            && *cw == w
-            && *ch == h
-        {
-            return Some(img.clone());
-        }
         let bg = theme::PANEL_INSET;
         let background = [
             (bg.b * 255.) as u8,
@@ -39,25 +37,44 @@ impl Preview {
         let mut pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(background));
         let center = h as f32 * 0.5;
         let half = (height * 0.5 - 4.).max(1.) * scale;
-        let columns = self.wave.len() as f64;
-        let cpp = (columns / w as f64) as f32;
-        for x in 0..w {
-            let column = sampling::sample(&self.wave, (x as f64 + 0.5) / w as f64 * columns, cpp);
-            let top = center - column.pos * half;
-            let bottom = center + column.neg * half;
-            for y in top.floor().max(0.) as u32..bottom.ceil().min(h as f32) as u32 {
-                let coverage = ((y as f32 + 1.).min(bottom) - (y as f32).max(top)).clamp(0., 1.);
-                let color = [column.color.b, column.color.g, column.color.r];
-                let mut p = background;
-                for c in 0..3 {
-                    p[c] = (background[c] as f32 * (1. - coverage) + color[c] * 255. * coverage)
-                        .round() as u8;
+        let columns = wave.len() as f64;
+        if columns > 0. {
+            let cpp = (columns / w as f64) as f32;
+            for x in 0..w {
+                let column = sampling::sample(wave, (x as f64 + 0.5) / w as f64 * columns, cpp);
+                let top = center - column.pos * half;
+                let bottom = center + column.neg * half;
+                for y in top.floor().max(0.) as u32..bottom.ceil().min(h as f32) as u32 {
+                    let coverage =
+                        ((y as f32 + 1.).min(bottom) - (y as f32).max(top)).clamp(0., 1.);
+                    let color = [column.color.b, column.color.g, column.color.r];
+                    let mut p = background;
+                    for c in 0..3 {
+                        p[c] = (background[c] as f32 * (1. - coverage) + color[c] * 255. * coverage)
+                            .round() as u8;
+                    }
+                    pixels.put_pixel(x, y, image::Rgba(p));
                 }
-                pixels.put_pixel(x, y, image::Rgba(p));
             }
         }
-        let image = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
-        *slot = Some(((w, h), image.clone()));
+        (
+            (w, h),
+            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)])),
+        )
+    }
+
+    fn render_image(&self, width: f32, height: f32, scale: f32) -> Option<Arc<gpui::RenderImage>> {
+        let w = (width * scale).round().clamp(1., 4096.) as u32;
+        let h = (height * scale).round().clamp(1., 256.) as u32;
+        let mut slot = self.image.lock().unwrap();
+        if let Some(((cw, ch), img)) = slot.as_ref()
+            && *cw == w
+            && *ch == h
+        {
+            return Some(img.clone());
+        }
+        let (dims, image) = Self::rasterize(&self.wave, width, height, scale);
+        *slot = Some((dims, image.clone()));
         Some(image)
     }
 }
@@ -68,6 +85,7 @@ struct Key {
     analyzed: bool,
     revision: u64,
     columns: usize,
+    raster_dims: Option<(f32, f32, f32)>,
 }
 impl Key {
     fn covers(&self, other: &Self) -> bool {
@@ -92,11 +110,22 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct PreviewStore(Arc<Mutex<Inner>>);
 impl PreviewStore {
+    #[cfg(test)]
     fn get(
         &self,
         track: &Track,
         core: &Arc<crate::state::AppCore>,
         columns: usize,
+    ) -> Option<Arc<Preview>> {
+        self.get_with_dims(track, core, columns, None)
+    }
+
+    fn get_with_dims(
+        &self,
+        track: &Track,
+        core: &Arc<crate::state::AppCore>,
+        columns: usize,
+        raster_dims: Option<(f32, f32, f32)>,
     ) -> Option<Arc<Preview>> {
         let mut state = self.0.lock().unwrap();
         let key = Key {
@@ -105,6 +134,7 @@ impl PreviewStore {
             analyzed: track.analyzed,
             revision: *state.revisions.get(&track.id).unwrap_or(&0),
             columns,
+            raster_dims,
         };
         // Stale-while-revalidate: a key change queues a refresh but keeps the
         // last preview on screen instead of blanking the row.
@@ -145,17 +175,25 @@ impl PreviewStore {
                         } else {
                             vec![]
                         };
+                        let overview = cache::overview(&wave, key.columns);
+                        // Pre-rasterize on the background worker so scrolling never
+                        // executes 75k-pixel software rasterization on the 120 Hz UI thread.
+                        let pre_raster = key
+                            .raster_dims
+                            .filter(|(w, h, _)| *w >= 1. && *h >= 1. && !overview.is_empty())
+                            .map(|(w, h, scale)| Preview::rasterize(&overview, w, h, scale));
                         Some(Arc::new(Preview {
-                            wave: cache::overview(&wave, key.columns),
+                            wave: overview,
                             duration: wave.duration_sec,
                             sample_rate,
                             cues,
-                            image: Mutex::new(None),
+                            image: Mutex::new(pre_raster),
                         }))
                     })();
                     if replies.send((key, result)).is_err() {
                         break;
                     }
+                    core.wake_ui();
                 }
             });
             state.tx = Some(tx);
@@ -180,7 +218,9 @@ impl PreviewStore {
                 state.order.push_back(key.track);
                 state.entries.insert(key.track, (key, value));
                 changed = true;
-                while state.order.len() > 256 {
+                // Keep memory bounded (~128 recent thumbnails instead of 256)
+                // while covering ~16x a typical visible viewport.
+                while state.order.len() > 128 {
                     let id = state.order.pop_front().unwrap();
                     state.entries.remove(&id);
                 }
@@ -224,8 +264,11 @@ pub fn element(
         move |bounds, window, _| {
             // Layout is resolved here, so flex columns and Retina scale
             // contribute their actual physical width, even after resize.
-            let columns = sampling::resolution(pf(bounds.size.width), window.scale_factor());
-            previews.get(&track, &core, columns)
+            let w = pf(bounds.size.width);
+            let h = pf(bounds.size.height);
+            let scale = window.scale_factor();
+            let columns = sampling::resolution(w, scale);
+            previews.get_with_dims(&track, &core, columns, Some((w, h, scale)))
         },
         overlay,
         positions,

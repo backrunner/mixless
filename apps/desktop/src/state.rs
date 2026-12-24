@@ -2,7 +2,7 @@
 //! background threads can import and load tracks without blocking the UI.
 
 mod album_fetch;
-mod artwork;
+pub(crate) mod artwork;
 mod artwork_fetch;
 mod audio;
 mod automix;
@@ -75,6 +75,16 @@ pub struct AppCore {
 }
 
 impl AppCore {
+    /// Wake the GPUI event loop immediately when background audio/analysis work completes,
+    /// avoiding up to 50 ms of idle timer polling latency on paused decks.
+    pub fn wake_ui(&self) {
+        if let Ok(guard) = self.controller_wake.lock()
+            && let Some(wake) = guard.as_ref()
+        {
+            wake();
+        }
+    }
+
     /// Download root; Spotify imports use a playlist-named child folder.
     /// Falls back to the managed `acquired` directory inside the app data dir.
     pub fn download_dir(&self) -> PathBuf {
@@ -451,6 +461,7 @@ pub struct UiState {
     pub presentation_frames: [f64; 2],
     pub deck_artwork: [artwork::DeckArtwork; 2],
     artwork_cache: Arc<artwork::ArtworkCache>,
+    pub row_thumbnails: artwork::RowThumbnails,
     wave_cache_rx: [Option<Receiver<Arc<crate::wave::WaveCache>>>; 2],
     pub wave_tempo: [Option<Arc<TempoMap>>; 2],
     grid_rx: [Option<Receiver<Result<TempoMap, String>>>; 2],
@@ -582,6 +593,7 @@ impl UiState {
             presentation_frames: [0.; 2],
             deck_artwork: Default::default(),
             artwork_cache: Default::default(),
+            row_thumbnails: Default::default(),
             wave_cache_rx: [None, None],
             wave_tempo: [None, None],
             grid_rx: [None, None],

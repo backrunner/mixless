@@ -17,6 +17,10 @@ use super::AppCore;
 
 const COVER_SIZE: u32 = 512;
 const CACHED_COVERS: usize = 8;
+/// Compact 64x64px (16 KiB) library-row covers; 192 entries cap RAM at <= 3 MiB
+/// instead of loading full-resolution multi-megabyte album art via `gpui::img(PathBuf)`.
+const ROW_THUMB_SIZE: u32 = 64;
+const CACHED_ROW_THUMBS: usize = 192;
 
 #[derive(Default)]
 pub struct DeckArtwork {
@@ -61,6 +65,7 @@ impl DeckArtwork {
                         .and_then(|track| track.artwork_path)
                         .and_then(|path| cache.load(&path));
                     let _ = tx.send(image);
+                    core.wake_ui();
                 });
             }
         }
@@ -104,6 +109,14 @@ impl ArtworkCache {
 }
 
 fn decode(path: &Path) -> Result<RenderImage, image::ImageError> {
+    decode_sized(path, COVER_SIZE, FilterType::Lanczos3)
+}
+
+fn decode_sized(
+    path: &Path,
+    max_side: u32,
+    filter: FilterType,
+) -> Result<RenderImage, image::ImageError> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(128 * 1024 * 1024);
@@ -112,7 +125,7 @@ fn decode(path: &Path) -> Result<RenderImage, image::ImageError> {
     let orientation = decoder.orientation()?;
     let mut decoded = DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);
-    let size = decoded.width().min(decoded.height()).min(COVER_SIZE);
+    let size = decoded.width().min(decoded.height()).min(max_side);
     // Crop before downsampling: panoramic artwork must not produce an enormous
     // intermediate image. Do not upscale tiny embedded thumbnails.
     let side = decoded.width().min(decoded.height());
@@ -123,13 +136,94 @@ fn decode(path: &Path) -> Result<RenderImage, image::ImageError> {
             side,
             side,
         )
-        .resize_exact(size, size, FilterType::Lanczos3)
+        .resize_exact(size, size, filter)
         .into_rgba8();
     // GPUI's GPU image format is BGRA, with straight alpha.
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
     Ok(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+#[derive(Default)]
+struct ThumbInner {
+    entries: std::collections::HashMap<String, Option<Arc<RenderImage>>>,
+    order: VecDeque<String>,
+    pending: std::collections::HashSet<String>,
+    tx: Option<std::sync::mpsc::Sender<String>>,
+    rx: Option<Receiver<(String, Option<Arc<RenderImage>>)>>,
+}
+
+/// Asynchronous, strictly bounded (<= 3 MiB RAM, 0 disk bloat) 64x64 cover cache for library rows.
+#[derive(Clone, Default)]
+pub struct RowThumbnails(Arc<Mutex<ThumbInner>>);
+
+impl RowThumbnails {
+    pub fn get(&self, path: &str, core: &Arc<AppCore>) -> Option<Arc<RenderImage>> {
+        if path.is_empty() {
+            return None;
+        }
+        let mut guard = self.0.lock().unwrap();
+        if let Some(cached) = guard.entries.get(path) {
+            return cached.clone();
+        }
+        if guard.pending.len() >= 64 || !guard.pending.insert(path.to_owned()) {
+            return None;
+        }
+        if guard.tx.is_none() {
+            let (tx, requests) = channel::<String>();
+            let (replies, rx) = channel();
+            let core = Arc::downgrade(core);
+            std::thread::spawn(move || {
+                while let Ok(path) = requests.recv() {
+                    let image =
+                        decode_sized(Path::new(&path), ROW_THUMB_SIZE, FilterType::Triangle)
+                            .ok()
+                            .map(Arc::new);
+                    if replies.send((path, image)).is_err() {
+                        break;
+                    }
+                    if let Some(core) = core.upgrade() {
+                        core.wake_ui();
+                    }
+                }
+            });
+            guard.tx = Some(tx);
+            guard.rx = Some(rx);
+        }
+        let _ = guard.tx.as_ref().unwrap().send(path.to_owned());
+        None
+    }
+
+    pub fn poll(&self) -> bool {
+        let mut guard = self.0.lock().unwrap();
+        let mut changed = false;
+        while let Some(Ok((path, image))) = guard.rx.as_ref().map(|rx| rx.try_recv()) {
+            guard.pending.remove(&path);
+            // Do not permanently cache missing-file misses so cleared/re-extracted covers recover.
+            if image.is_none() && !Path::new(&path).exists() {
+                continue;
+            }
+            guard.order.retain(|k| k != &path);
+            guard.order.push_back(path.clone());
+            if image.is_some() {
+                changed = true;
+            }
+            guard.entries.insert(path, image);
+            while guard.order.len() > CACHED_ROW_THUMBS {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.entries.remove(&evicted);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.0.lock().unwrap();
+        guard.entries.clear();
+        guard.order.clear();
+    }
 }
 
 #[cfg(test)]

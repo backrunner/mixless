@@ -45,13 +45,17 @@ impl Render for UiState {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    drag_state.update(cx, |state, _cx| {
+                    drag_state.update(cx, |state, cx| {
                         if state.drag.is_some() {
                             if ev.dragging() {
-                                state.pending_drag =
-                                    Some((ev.position.x.into(), ev.position.y.into()));
+                                // Dispatch atomic engine controls immediately at full pointer
+                                // polling rate instead of queueing behind the next VSync frame.
+                                state.pending_drag = None;
+                                state.drag_move(ev.position.x.into(), ev.position.y.into());
+                                cx.notify();
                             } else {
                                 state.end_drag();
+                                cx.notify();
                             }
                         }
                     });

@@ -60,9 +60,21 @@ pub(super) fn pcm(
         .iter()
         .find(|(id, hash, _)| *id == track.id && *hash == track.content_hash)
         .map(|(_, _, buf)| buf.clone());
-    let buf = match cached {
-        Some(buf) => buf,
-        None => mixless_engine::decode_file(Path::new(&track.path)).map_err(|e| e.to_string())?,
+    let (buf, write_loudness) = match cached {
+        Some(buf) => (buf, false),
+        None => {
+            let cached_loudness = core
+                .library
+                .load_loudness(track.id, &track.content_hash)
+                .ok()
+                .flatten()
+                .map(|(lufs, tp)| mixless_engine::Loudness::from_cached(lufs, tp));
+            let missing_loudness = cached_loudness.is_none();
+            let decoded =
+                mixless_engine::decode_file_with_loudness(Path::new(&track.path), cached_loudness)
+                    .map_err(|e| e.to_string())?;
+            (decoded, missing_loudness)
+        }
     };
     if core
         .library
@@ -71,6 +83,14 @@ pub(super) fn pcm(
         != track.content_hash
     {
         return Err("File changed while loading; retry".into());
+    }
+    if write_loudness {
+        let _ = core.library.save_loudness(
+            track.id,
+            &track.content_hash,
+            buf.loudness.integrated_lufs,
+            buf.loudness.true_peak_db,
+        );
     }
     remember_audio(core, track, buf.clone());
     Ok(buf)
@@ -153,8 +173,13 @@ pub fn load_manual(
         .iter()
         .find(|p| p.track.id == id && p.track.content_hash == track.content_hash)
         .map(|p| p.wave.clone());
-    let wave = prepared_wave
-        .unwrap_or_else(|| Arc::new(mixless_engine::compute_preview_waveform(&buf, 4096)));
+    let wave = match prepared_wave {
+        Some(wave) => wave,
+        None => match core.library.load_waveform(id).ok().flatten() {
+            Some(wave) => Arc::new(wave),
+            None => Arc::new(mixless_engine::compute_preview_waveform(&buf, 4096)),
+        },
+    };
     let _commit = core
         .automix_commit
         .lock()

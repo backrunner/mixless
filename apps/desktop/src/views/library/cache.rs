@@ -79,19 +79,30 @@ impl UiState {
     }
     pub(crate) fn library_render_key(&self, viewport_width: f32, scale: f32) -> LibraryKey {
         // Overview markers only invalidate the cached table after moving a
-        // logical pixel across the actual waveform column width (not full viewport).
+        // logical pixel across the actual waveform column width (not full viewport),
+        // and only when that deck's loaded track is actually present in the shown list.
+        let shown = self.shown_tracks();
         let preview_span = (viewport_width - 880.).max(280.);
+        let raw_positions =
+            crate::wave::preview::positions(&self.snapshot.decks, self.presentation_frames);
+        let visible_positions = std::array::from_fn(|i| {
+            let tid = self.snapshot.decks[i].track_id?;
+            let pos = raw_positions[i]?;
+            shown
+                .iter()
+                .any(|t| t.id == tid)
+                .then(|| (pos * preview_span).round() as u32)
+        });
         (
             // BEST can replace the displayed order without changing the source
             // playlist, including while both decks are paused.
-            std::sync::Arc::as_ptr(&self.shown_tracks()) as usize,
+            std::sync::Arc::as_ptr(&shown) as usize,
             std::sync::Arc::as_ptr(&self.playlists) as usize,
             self.playlist_sel,
             (self.track_sel, self.track_sel_entry),
             self.focus,
             self.snapshot.decks.each_ref().map(|d| d.track_id),
-            crate::wave::preview::positions(&self.snapshot.decks, self.presentation_frames)
-                .map(|p| p.map(|p| (p * preview_span).round() as u32)),
+            visible_positions,
             (
                 self.analysis_revision,
                 self.mix_preview_visible(),

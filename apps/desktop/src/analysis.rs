@@ -239,6 +239,10 @@ impl AnalysisJobs {
             .lock()
             .expect("prepared cache")
             .retain(|p| p.track.id != id);
+        self.decoded
+            .lock()
+            .expect("decoded cache")
+            .retain(|(tid, _, _)| *tid != id);
         self.states.lock().expect("analysis states").remove(&id);
         self.stem_states.lock().expect("stem states").remove(&id);
         self.latest.lock().expect("analysis metadata").remove(&id);

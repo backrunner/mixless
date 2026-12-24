@@ -45,7 +45,7 @@ impl UiState {
         changed |= self.poll_package();
         changed |= self.poll_import_retries();
         changed |= self.poll_update();
-        if self.library_previews.poll() {
+        if self.library_previews.poll() | self.row_thumbnails.poll() {
             self.library_key = None;
             changed = true;
         }
@@ -188,9 +188,11 @@ impl UiState {
                 if let Some((_, wave)) = &self.wave[i] {
                     let (tx, rx) = channel();
                     let wave = wave.clone();
+                    let wake_core = self.core.clone();
                     self.wave_cache_rx[i] = Some(rx);
                     std::thread::spawn(move || {
                         let _ = tx.send(Arc::new(crate::wave::WaveCache::new(wave)));
+                        wake_core.wake_ui();
                     });
                 }
             }
@@ -320,6 +322,7 @@ impl UiState {
             changed = true;
         }
         if self.artwork_fetch.poll() > 0 {
+            self.row_thumbnails.clear();
             for artwork in &mut self.deck_artwork {
                 artwork.invalidate();
             }

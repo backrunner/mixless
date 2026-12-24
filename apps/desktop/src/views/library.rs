@@ -16,9 +16,9 @@ pub use playlist_menu::PlaylistMenu;
 pub(crate) use sources::{SourceEntry, SourceTree, playlist_sources};
 use sources::{SourceIcon, source_count, source_icon};
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::state::UiState;
+use crate::state::{AppCore, UiState};
 use crate::theme;
 use crate::views::{TextTip, ellipsized_text};
 mod cache;
@@ -72,8 +72,16 @@ fn cover_placeholder(track: &Track) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn track_cover(track: &Track) -> gpui::AnyElement {
-    let tile = if let Some(path) = &track.artwork_path {
+fn track_cover(
+    track: &Track,
+    thumbs: &crate::state::artwork::RowThumbnails,
+    core: &Arc<AppCore>,
+) -> gpui::AnyElement {
+    let tile = if let Some(image) = track
+        .artwork_path
+        .as_deref()
+        .and_then(|path| thumbs.get(path, core))
+    {
         gpui::div()
             .flex()
             .flex_none()
@@ -82,7 +90,7 @@ fn track_cover(track: &Track) -> gpui::AnyElement {
             .overflow_hidden()
             .bg(theme::PANEL_RAISED)
             .child(
-                gpui::img(PathBuf::from(path))
+                gpui::img(image)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover),
             )
@@ -211,6 +219,7 @@ impl UiState {
         let menu_playlist = self.playlist_sel;
         let track_state = cx.entity();
         let previews = self.library_previews.clone();
+        let row_thumbnails = self.row_thumbnails.clone();
         let mix_overlays = self.library_mix_overlays(&shown);
         let preview_core = self.core.clone();
         let reorder_end_state = track_state.clone();
@@ -387,7 +396,7 @@ impl UiState {
                                             }),
                                     ),
                             )
-                            .child(track_cover(t))
+                            .child(track_cover(t, &row_thumbnails, &preview_core))
                             .child(metadata::cell(
                                 format!("track-title-{row_ix}"),
                                 t.title.clone(),
