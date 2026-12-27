@@ -3,7 +3,7 @@
 use super::super::Shape;
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-pub(in crate::composition) struct Envelopes(Shape);
+pub(crate) struct Envelopes(Shape);
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 impl Envelopes {
@@ -13,6 +13,17 @@ impl Envelopes {
     #[inline]
     pub fn at(&self, u: f32) -> [[f32; 4]; 2] {
         super::super::gains(&self.0, u)
+    }
+    #[inline]
+    pub fn at_deck(&self, d: usize, u: f32) -> [f32; 4] {
+        std::array::from_fn(|s| {
+            let x = self.0[d][s].at(u);
+            if d == 0 {
+                1. - x
+            } else {
+                x
+            }
+        })
     }
 }
 
@@ -28,7 +39,7 @@ struct Deck {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-pub(in crate::composition) struct Envelopes([Deck; 2]);
+pub(crate) struct Envelopes([Deck; 2]);
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 impl Envelopes {
@@ -52,31 +63,34 @@ impl Envelopes {
     }
 
     #[inline(always)]
-    pub fn at(&self, u: f32) -> [[f32; 4]; 2] {
+    pub fn at_deck(&self, d: usize, u: f32) -> [f32; 4] {
         // SAFETY: the target enables NEON and each store writes four f32s.
         unsafe {
             let zero = vdupq_n_f32(0.);
             let one = vdupq_n_f32(1.);
             let position = vdupq_n_f32(u);
-            std::array::from_fn(|d| {
-                let lane = &self.0[d];
-                let x = vdivq_f32(vsubq_f32(position, lane.start), lane.width);
-                // Comparisons/selects preserve signed zero and NaN behavior of
-                // f32::clamp; floating min/max instructions would change -0 to +0.
-                let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
-                let x = vbslq_f32(vcgtq_f32(x, one), one, x);
-                let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
-                let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
-                let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
-                let step = vbslq_f32(vcgeq_f32(position, lane.end), one, zero);
-                let value = vbslq_f32(lane.step, step, smooth);
-                let value = if d == 0 { vsubq_f32(one, value) } else { value };
+            let lane = &self.0[d];
+            let x = vdivq_f32(vsubq_f32(position, lane.start), lane.width);
+            // Comparisons/selects preserve signed zero and NaN behavior of
+            // f32::clamp; floating min/max instructions would change -0 to +0.
+            let x = vbslq_f32(vcltq_f32(x, zero), zero, x);
+            let x = vbslq_f32(vcgtq_f32(x, one), one, x);
+            let inner = vaddq_f32(vdupq_n_f32(-15.), vmulq_f32(vdupq_n_f32(6.), x));
+            let inner = vaddq_f32(vdupq_n_f32(10.), vmulq_f32(x, inner));
+            let smooth = vmulq_f32(vmulq_f32(vmulq_f32(x, x), x), inner);
+            let step = vbslq_f32(vcgeq_f32(position, lane.end), one, zero);
+            let value = vbslq_f32(lane.step, step, smooth);
+            let value = if d == 0 { vsubq_f32(one, value) } else { value };
 
-                let mut result = [0.; 4];
-                vst1q_f32(result.as_mut_ptr(), value);
-                result
-            })
+            let mut result = [0.; 4];
+            vst1q_f32(result.as_mut_ptr(), value);
+            result
         }
+    }
+
+    #[inline(always)]
+    pub fn at(&self, u: f32) -> [[f32; 4]; 2] {
+        [self.at_deck(0, u), self.at_deck(1, u)]
     }
 }
 

@@ -300,6 +300,11 @@ fn prepend_curves(
             shift(line, bars, true);
         }
     }
+    if let Some(stems) = &mut p.six_stem_mix {
+        for line in stems.outgoing.iter_mut().chain(&mut stems.incoming) {
+            shift(line, bars, true);
+        }
+    }
     for stage in &mut p.stages {
         stage.start_bar += bars;
         stage.end_bar += bars;
@@ -324,6 +329,52 @@ fn prepend_curves(
 mod tests {
     use super::*;
     use mixless_protocol::SectionLabel as L;
+
+    #[test]
+    fn six_lead_in_holds_the_first_levels_until_the_prepared_downbeat() {
+        let a = crate::tests::track(1, 120., "8A", L::Outro, 64, 0.9, 0.2);
+        let b = crate::tests::track(2, 132., "8A", L::Intro, 64, 0.9, 0.2);
+        let ctx = PlanContext {
+            outgoing: &a,
+            incoming: &b,
+            cues_in: &[],
+            cues_out: &[],
+            offset_a: Default::default(),
+            offset_b: Default::default(),
+        };
+        let mut mix = crate::six::unity();
+        for (j, line) in mix.outgoing.iter_mut().chain(&mut mix.incoming).enumerate() {
+            let level = j as f32 / 12.;
+            line.nodes = vec![(0., level), (1., 1. - level)];
+        }
+        let mut plan = MixPlan {
+            six_stem_mix: Some(Box::new(mix.clone())),
+            requires_stems: true,
+            summary: Some(mixless_protocol::MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: S::EnergyHold,
+                score: 0.7,
+                used_fallback: false,
+                length_bars: 8,
+            }),
+            ..Default::default()
+        };
+        let prep = build_prep(&ctx, 16., 4., 1.002).unwrap();
+        prepend_curves(&ctx, &mut plan, prep, 8., 4.).unwrap();
+        assert!(plan.stem_mix.is_none());
+        assert_eq!(plan.incoming_start_bar, 4.);
+        let after = plan.six_stem_mix.unwrap();
+        for (old, shifted) in mix
+            .outgoing
+            .iter()
+            .chain(&mix.incoming)
+            .zip(after.outgoing.iter().chain(&after.incoming))
+        {
+            assert_eq!(shifted.sample(3.5), old.sample(0.));
+            assert_eq!(shifted.sample(4.25), old.sample(0.25));
+            assert_eq!(shifted.sample(5.), old.sample(1.));
+        }
+    }
 
     #[test]
     fn carried_tempo_uses_the_feasible_intersection_instead_of_an_invalid_midpoint() {

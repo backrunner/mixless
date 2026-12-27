@@ -7,6 +7,7 @@ from pathlib import Path
 
 from automix_eval.perceptual import compare_reports, evaluate_set_naturalness
 from automix_eval.quality import corpus
+from automix_eval.layouts import validate
 
 
 def load(path):
@@ -22,6 +23,7 @@ def main():
     s_eval.add_argument('--plans', type=Path, required=True)
     s_eval.add_argument('--analyses', type=Path, required=True)
     s_eval.add_argument('--pcm', type=Path)
+    s_eval.add_argument('--reference', type=Path, help='Matched v3 observer evidence for a native four-stem render')
     s_eval.add_argument('--meta', type=Path)
     s_eval.add_argument('--output', type=Path, required=True)
 
@@ -40,18 +42,28 @@ def main():
     if args.cmd == 'score':
         observer = load(args.eval)
         pcm = load(args.pcm) if args.pcm else None
+        reference = args.reference or args.analyses
+        analyses = load(reference)
+        if args.reference:
+            if not pcm or pcm.get('version') != 4 or not pcm.get('source_hashes_checked'):
+                parser.error('Cross-layout scoring requires PCM v4 with checked originals')
+            validate(load(args.analyses), analyses)
         if pcm and pcm.get('version') in (3, 4):
             for name, path in [('plans', args.plans), ('analyses', args.analyses)]:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                if digest != pcm.get(name + '_sha256') or digest not in observer.get('input_sha256', {}).values():
-                    parser.error(f'{name} differ from the PCM or observer inputs')
+                if hashlib.sha256(path.read_bytes()).hexdigest() != pcm.get(name + '_sha256'):
+                    parser.error(f'{name} differ from the PCM inputs')
+            for path in (args.plans, reference):
+                if hashlib.sha256(path.read_bytes()).hexdigest() not in observer.get('input_sha256', {}).values():
+                    parser.error('Reference analysis or plans differ from the observer inputs')
         report = evaluate_set_naturalness(
             observer,
             load(args.plans),
-            load(args.analyses),
+            analyses,
             pcm_report=pcm,
             metadata=load(args.meta) if args.meta else None,
         )
+        if report['quality']:
+            report['quality']['reference_sha256'] = hashlib.sha256(reference.read_bytes()).hexdigest()
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
         result = dict(report['axes'])

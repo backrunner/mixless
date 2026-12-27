@@ -27,7 +27,12 @@ fn cache_modes_play_resample_transfer_and_reject_corruption() {
     let p = Processor::new(dir.path().join("models"), dir.path().join("cache"), false);
     let stems = fixture(44100 * 3 + 317);
     let analysis = crate::evidence::extract(&stems, vec![]);
-    for format in [StorageFormat::Wav, StorageFormat::Flac, StorageFormat::Mp3] {
+    for format in [
+        StorageFormat::QuaAudio,
+        StorageFormat::Flac,
+        StorageFormat::Wav,
+        StorageFormat::Mp3,
+    ] {
         let hash = format!("{format:?}");
         let path = p.cache_path(&hash);
         cache::save_as(&path, &stems, &analysis, format, &|| true).unwrap();
@@ -48,7 +53,7 @@ fn cache_modes_play_resample_transfer_and_reject_corruption() {
             .install_portable_cache(&hash, analysis.duration_sec, &path, &|| true)
             .unwrap();
         assert!(imported.playback(&hash, frames, RATE).unwrap().is_some());
-        p.set_storage_format(StorageFormat::Mp3);
+        p.set_storage_format(StorageFormat::Wav);
         p.analyze(
             &hash,
             analysis.duration_sec,
@@ -107,3 +112,5 @@ fn legacy_float_wav_stays_readable_and_unknown_storage_cannot_supply_paths() {
     assert!(Processor::portable_files(&path).is_err());
     assert!(cache::read(&path, analysis.duration_sec).unwrap().is_none());
 }
+
+mod six;

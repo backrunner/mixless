@@ -1,6 +1,6 @@
 //! Source-time musical decisions shared by the smooth planner's envelopes.
 use crate::{grid::Grid, phrasing::boundary_quality};
-use mixless_protocol::{BarFeature, Polyline, TrackAnalysis};
+use mixless_protocol::{BarFeature, TrackAnalysis};
 
 pub(crate) fn feature(track: &TrackAnalysis, sec: f32) -> Option<&BarFeature> {
     let i = track.bars.partition_point(|b| b.end_sec <= sec);
@@ -26,35 +26,50 @@ pub(crate) fn average_rms(t: &TrackAnalysis, start: f32, end: f32) -> Option<f32
 pub(crate) fn bass_handoff(
     a: &TrackAnalysis,
     b: &TrackAnalysis,
-    source_a: &Polyline,
-    source_b: &Polyline,
+    source_a: &crate::smooth::timing::SourceGrid,
+    source_b: &crate::smooth::timing::SourceGrid,
     n: f32,
 ) -> Option<f32> {
     let mut best = None;
+    let ga = Grid(a);
+    let gb = Grid(b);
+    let mut bar_a = 0usize;
+    let mut bar_b = 0usize;
+    fn bar_at<'a>(bars: &'a [BarFeature], hint: &mut usize, sec: f32) -> Option<&'a BarFeature> {
+        if *hint > 0 && bars.get(*hint - 1).is_some_and(|b| b.end_sec > sec) {
+            *hint = bars.partition_point(|b| b.end_sec <= sec);
+        } else {
+            while *hint < bars.len() && bars[*hint].end_sec <= sec {
+                *hint += 1;
+            }
+        }
+        bars.get(*hint).filter(|b| b.start_sec <= sec)
+    }
     for bar in 1..n as usize {
         let u = bar as f32;
         // Leave room to introduce and remove the secondary layer.
         if u < n * 0.25 || u > n * 0.75 {
             continue;
         }
-        let ta = source_a.sample(u);
-        let tb = source_b.sample(u);
-        let ga = Grid(a);
-        let gb = Grid(b);
+        let ta = source_a.sample(a, u);
+        let tb = source_b.sample(b, u);
         if (ga.sec(ga.floor_bar(ta)) - ta).abs() > 0.02
             || (gb.sec(gb.floor_bar(tb)) - tb).abs() > 0.02
         {
             continue;
         }
-        let pa = boundary_quality(a, ta);
-        let pb = boundary_quality(b, tb);
-        let (Some(fa), Some(fb)) = (feature(a, ta - 0.01), feature(b, tb + 0.01)) else {
+        let (Some(fa), Some(fb)) = (
+            bar_at(&a.bars, &mut bar_a, ta - 0.01),
+            bar_at(&b.bars, &mut bar_b, tb + 0.01),
+        ) else {
             continue;
         };
         // Don't remove a driving bassline to reveal an empty intro/breakdown.
         if fa.kick_salience > 0.5 && fb.kick_salience < 0.35 {
             continue;
         }
+        let pa = boundary_quality(a, ta);
+        let pb = boundary_quality(b, tb);
         let energy = 1. - (fa.kick_salience - fb.kick_salience).abs();
         // An eight-bar blend may have no internal phrase. Its midpoint is
         // still a valid shared downbeat, but measured phrases win decisively.

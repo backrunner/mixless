@@ -10,11 +10,11 @@ imageType: image/png
 
 ## On your device
 
-mixless contains no telemetry, analytics, tracking, or crash reporting. Your library, analysis, waveforms, stems, cue points, playlists, preferences, and MIDI maps are stored locally. Audio and analysis are not uploaded for inference.
+mixless has no usage analytics, tracking or crash reporting of its own. The development build disables ONNX Runtime telemetry before the inference runtime starts. Your library, analysis, waveforms, stems, cue points, playlists, preferences, and MIDI maps are stored locally. Audio and analysis are not uploaded for inference.
 
 ## Network activity
 
-- **Models:** the standard installer downloads pinned, SHA-256-verified model files from Hugging Face and GitHub (with verified fallback mirrors and macOS system proxy support) on first stem/note analysis or on demand from **Preferences → Storage**. The installer with models reads the same files from the app without downloading them. Inference runs on device.
+- **Model downloads.** The standard installer downloads BS-RoFormer and Basic Pitch on first use or from **Preferences → Storage**. The installer with models contains both files. In the development build, selecting six stems can download DeFormer-M or DeFormer-S with either installer. mixless uses Hugging Face and GitHub, with hf-mirror.com and cdn.jsdelivr.net as fallback mirrors. Downloads use the macOS system proxy and are verified with SHA-256. Model selection, hardware checks and audio analysis stay on your Mac.
 - **Spotify:** importing a playlist requests metadata. Missing artwork for linked Spotify tracks can be fetched in the background from Spotify and its image CDN. Spotify does not supply decoded audio for mixing.
 - **Optional acquisition:** separately installed yt-dlp contacts the services selected for acquiring audio. Built-in audio conversion processes downloaded files locally. Those services have their own terms and privacy practices.
 - **Updates:** release builds check GitHub for updates at launch and when requested. An available update downloads its manifest and installer; it does not upload your music library.

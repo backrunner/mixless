@@ -37,6 +37,11 @@ await Promise.all([
   sharp(siteCapture).webp({ quality: 94 }).toFile(image('workspace-full.webp')),
   sharp(siteCapture).resize(1680).webp({ quality: 91 }).toFile(image('workspace.webp')),
   sharp(siteCapture).resize(840).webp({ quality: 86 }).toFile(image('workspace-small.webp')),
+  sharp(source('stem-mixer')).extract({ left: 36, top: 1152, width: 1808, height: 192 })
+    .webp({ quality: 96 }).toFile(image('stem-mixer.webp')),
+  sharp(source('stem-rack')).resize(1840).webp({ quality: 92 }).toFile(image('stem-rack.webp')),
+  sharp(source('stem-rack')).extract({ left: 16, top: 1096, width: 1420, height: 136 })
+    .webp({ quality: 96 }).toFile(image('stem-rack-detail.webp')),
   sharp(source('preferences')).webp({ quality: 92 }).toFile(image('preferences.webp'))
 ]);
 // Keep intrinsic sizes and srcset descriptors tied to the actual capture.

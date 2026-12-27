@@ -1,4 +1,4 @@
-//! Continuous offline set with actual carried deck state and four-stem PCM.
+//! Continuous offline set with actual carried deck state and four- or six-stem PCM.
 //! render-set ANALYSES PATHS PLANS MODELS CACHE OUTPUT.wav
 //! MIXLESS_AUDIT_LIBRARY may name a SQLite backup to reuse verified legacy stem identities.
 //! MIXLESS_AUDIT_GAIN=off disables only compensation. OUTPUT.audit.json and
@@ -17,6 +17,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let plans: Vec<MixPlan> = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     if tracks.len() < 2 || paths.len() != tracks.len() || plans.len() + 1 != tracks.len() {
         return Err("Mismatched set inputs".into());
+    }
+    let six = tracks[0].stems.as_ref().is_some_and(|s| s.six_lanes());
+    if tracks
+        .iter()
+        .any(|t| t.stems.as_ref().is_some_and(|s| s.six_lanes() != six))
+        || plans.iter().any(|p| {
+            if six {
+                p.stem_mix.is_some()
+            } else {
+                p.six_stem_mix.is_some()
+            }
+        })
+    {
+        return Err("Set evidence and mixer layouts must agree".into());
     }
     let processor = mixless_stems::Processor::new((&args[3]).into(), (&args[4]).into(), false);
     let library = std::env::var_os("MIXLESS_AUDIT_LIBRARY")
@@ -49,19 +63,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         // Match desktop's metadata-independent cache identity. Older audits
         // may still have a full-file cache, so retain that read-only fallback.
-        let audio_hash = if let Some(library) = &library {
-            library.stem_hash(Path::new(&paths[index]))?
+        let path = Path::new(&paths[index]);
+        let audio_hash = mixless_library::stem_content_hash(path)?;
+        // Bind each reader to its own M or S checkpoint. A preference
+        // must never redirect an existing plan to different cached audio.
+        let processor = if six {
+            processor
+                .select(mixless_stems::StemModel::DeFormerM)
+                .for_evidence(track.stems.as_ref())
+                .ok_or("Missing DeFormer identity")?
         } else {
-            mixless_library::stem_content_hash(Path::new(&paths[index]))?
+            processor.clone()
         };
-        let pcm = match processor.playback(&audio_hash, source.frames, source.sample_rate)? {
-            Some(pcm) => pcm,
-            None => processor
-                .playback(&hash, source.frames, source.sample_rate)?
-                .ok_or("Missing four-stem cache")?,
-        };
+        let read = |key: &str| processor.playback(key, source.frames, source.sample_rate);
+        let mut pcm = read(&audio_hash)?;
+        if pcm.is_none() {
+            // A previous desktop build may have memoized a legacy identity
+            // for these same file bytes. Only consult a verified mapping.
+            if let Some(library) = &library {
+                let legacy = library.stem_hash(path)?;
+                if legacy != audio_hash {
+                    pcm = read(&legacy)?;
+                }
+            }
+        }
+        if pcm.is_none() {
+            pcm = read(&hash)?;
+        }
+        let pcm = pcm.ok_or_else(|| format!("Missing matching stem cache at index {index}"))?;
+        if pcm.has_six() != six || (six && pcm.six_stem_model() != Some(processor.model())) {
+            return Err("Stem playback does not match analysis".into());
+        }
         if !pcm.has_bass() || !engine.attach_stems(deck, track.track_id, &source, pcm)? {
-            return Err("Four-stem attachment failed".into());
+            return Err("Stem attachment failed".into());
         }
         // Match desktop's reset_deck. Engine loads intentionally preserve
         // mixer controls; the outgoing fader from the previous use is closed.
@@ -146,7 +180,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     "gain": s.decks.each_ref().map(|d| d.automix_gain_db),
                     "eq": s.decks.each_ref().map(|d| d.eq_db),
                     "auto_eq": s.decks.each_ref().map(|d| d.automix_eq_db),
-                    "stems": s.decks.each_ref().map(|d| d.stem_gain),
+                    "stems": s.decks.each_ref().map(|d| d.stem_levels()),
                     "auto_stems": s.decks.each_ref().map(|d| d.automix_stem_db),
                     "master": s.master_meters,
                 }),
@@ -236,7 +270,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !deck.playing {
             return Err("Incoming deck did not continue".into());
         }
-        if deck.fader <= 0.001 || deck.stem_gain.iter().all(|g| *g <= 0.001) {
+        if deck.fader <= 0.001 || deck.all_stems_closed() {
             return Err("Incoming deck completed with its signal closed".into());
         }
         if (deck.sounding_pitch_semitones() - expected.pitch_semitones).abs() > 0.02
@@ -280,7 +314,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Path::new(&args[5]).with_extension("audit.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "sample_rate": 48000, "frames": frames.get(), "sample_peak": peak,
-            "transitions": transitions, "source_blake3": source_hashes,
+            "six_stems": six, "transitions": transitions, "source_blake3": source_hashes,
         }))?,
     )?;
     println!(

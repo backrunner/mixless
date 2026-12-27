@@ -1,6 +1,6 @@
 //! Plan every adjacent pair of a playlist the way desktop AUTO does and
 //! summarize how often the result is a boundary cut or a played-out track.
-//! cargo run -p mixless-mixplan --features trace --example automix-audit -- ANALYSES.json [--stems] [--summary] [--best]
+//! cargo run -p mixless-mixplan --features trace --example automix-audit -- ANALYSES.json [--stems] [--active] [--drop-cut] [--summary] [--best]
 //! Time cold AUTO calls on the playback worker pool, emitting JSONL on stderr:
 //! cargo run --release -p mixless-mixplan --features audit --example automix-audit -- ANALYSES.json --stems --playback-timing --json
 use mixless_mixplan::{short_handoff, PlanContext, Planner, PlannerOptions};
@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let path = args
         .first()
-        .ok_or("Usage: automix-audit ANALYSES.json [--stems] [--summary] [--best] [--json] [--playback-timing]")?;
+        .ok_or("Usage: automix-audit ANALYSES.json [--stems] [--active] [--drop-cut] [--summary] [--best] [--json] [--playback-timing]")?;
     let playback_timing = args.iter().any(|a| a == "--playback-timing");
     if playback_timing && cfg!(feature = "trace") {
         return Err("Use --features audit without trace to time the production search".into());
@@ -21,16 +21,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     let json_out = args.iter().any(|a| a == "--json");
     let quiet = args.iter().any(|a| a == "--summary") || json_out;
     let mut tracks: Vec<TrackAnalysis> = serde_json::from_slice(&std::fs::read(path)?)?;
+    // The layout is a property of the evidence, even in a dry planning run.
+    // Reject mixed layouts before a planner failure becomes a short handoff.
+    let mut layouts = tracks
+        .iter()
+        .filter_map(|t| t.stems.as_ref())
+        .map(|s| s.six_lanes());
+    let six_stems = layouts.next().unwrap_or(false);
+    if layouts.any(|six| six != six_stems)
+        || (six_stems
+            && tracks
+                .iter()
+                .any(|t| t.stems.as_ref().is_none_or(|s| !s.valid(t.duration_sec))))
+    {
+        return Err("Expected one complete stem layout per set".into());
+    }
+    let options = PlannerOptions {
+        harmonic_key_shift: true,
+        stem_playback: stems,
+        six_stems,
+        strategy: args
+            .iter()
+            .any(|a| a == "--drop-cut")
+            .then_some(mixless_protocol::StrategyId::DropCut),
+        live_moves: if args.iter().any(|a| a == "--active") {
+            mixless_mixplan::LiveMoves::Active
+        } else {
+            mixless_mixplan::LiveMoves::Subtle
+        },
+        ..Default::default()
+    };
     if args.iter().any(|a| a == "--best") {
         let refs: Vec<_> = tracks.iter().collect();
-        let order = mixless_mixplan::order::best_cycle(
-            &refs,
-            &PlannerOptions {
-                harmonic_key_shift: true,
-                stem_playback: stems,
-                ..Default::default()
-            },
-        );
+        let order = mixless_mixplan::order::best_cycle(&refs, &options);
         if let Ok(out) = std::env::var("AUDIT_ORDER_OUT") {
             std::fs::write(out, serde_json::to_vec(&order)?)?;
         }
@@ -72,12 +95,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             offset_b: PerformanceOffset::identity(),
         };
         let planner = Planner::with_options(PlannerOptions {
-            harmonic_key_shift: true,
             outgoing_entry_sec: entry,
             earliest_outgoing_sec: earliest,
-            stem_playback: stems,
             recent_strategies: recent_strategies.clone(),
-            ..Default::default()
+            ..options.clone()
         });
         let plan_pair = || planner.plan_with_following(&ctx, tracks.get(i + 2));
         let mut plan = if playback_timing {

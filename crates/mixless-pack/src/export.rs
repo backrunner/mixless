@@ -41,12 +41,12 @@ pub fn export(
     for (index, track) in catalog.tracks.iter().enumerate() {
         check(&active)?;
         progress(format!(
-            "Packing {}/{} · {}",
+            "Packing {}/{}  {}",
             index + 1,
             report.tracks,
             track.title
         ));
-        let mut record = library.portable_track(track)?;
+        let mut record = library.portable_track_for(track, stems.model().six())?;
         let audio = pack.add(File::open(&track.path)?, &active)?;
         let expected = format!("blake3-{}", audio.hash);
         if !track.content_hash.is_empty() && track.content_hash != expected {
@@ -76,7 +76,15 @@ pub fn export(
             .analysis
             .as_ref()
             .map_or(track.duration_ms as f32 / 1000., |(_, a)| a.duration_sec);
-        let cached = stems
+        // If both DeFormer checkpoints have been used on this Mac, pack
+        // the same audio that produced the exported musical analysis.
+        let reader = match record.analysis.as_ref().and_then(|(_, a)| a.stems.as_ref()) {
+            Some(evidence) => stems
+                .for_evidence(Some(evidence))
+                .ok_or_else(|| Error::Invalid("Incompatible stem evidence".into()))?,
+            None => stems.clone(),
+        };
+        let cached = reader
             .with_portable_cache(
                 &library.stem_hash(Path::new(&record.track.path))?,
                 duration,

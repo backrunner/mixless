@@ -1,34 +1,111 @@
-use crate::storage::{Manifest, NAMES};
+use crate::storage::Manifest;
 #[cfg(stems_ort)]
-use crate::storage::{Storage, StorageFormat, RATE};
-use crate::Result;
+use crate::storage::{Storage, StorageFormat, LANES, NAMES, RATE};
 #[cfg(stems_ort)]
 use crate::{Error, Stems};
+use crate::{Result, StemModel};
 use mixless_protocol::StemAnalysis;
 use std::{fs, path::Path};
 
-pub fn key(content: &str) -> String {
-    key_version(content, crate::evidence::VERSION)
-}
-pub fn key_version(content: &str, version: u32) -> String {
-    blake3::hash(
-        format!(
-            "{}:{}:{}:{content}",
-            version,
-            crate::models::SEPARATOR_HASH,
-            crate::models::NOTES_HASH
+#[derive(Clone, Copy)]
+pub(crate) struct Identity(pub StemModel, pub u32);
+impl Identity {
+    pub(crate) fn current(model: StemModel) -> Self {
+        Self(
+            model,
+            if model.six() {
+                crate::six::VERSION
+            } else {
+                crate::VERSION
+            },
         )
-        .as_bytes(),
+    }
+    pub(crate) fn family(model: StemModel) -> [Self; 2] {
+        match model {
+            StemModel::Four => [Self::current(model), Self(model, 1)],
+            StemModel::DeFormerM => [Self::current(model), Self::current(StemModel::DeFormerS)],
+            StemModel::DeFormerS => [Self::current(model), Self::current(StemModel::DeFormerM)],
+        }
+    }
+    pub(crate) fn detect(a: &StemAnalysis) -> Option<Self> {
+        [StemModel::Four, StemModel::DeFormerM, StemModel::DeFormerS]
+            .into_iter()
+            .find(|m| {
+                m.artifact().sha256 == a.separator_sha256
+                    && if m.six() {
+                        a.version == crate::six::VERSION
+                    } else {
+                        matches!(a.version, 1 | 2)
+                    }
+            })
+            .map(|m| Self(m, a.version))
+    }
+    pub(crate) fn key(self, content: &str) -> String {
+        blake3::hash(
+            format!(
+                "{}:{}:{}:{content}",
+                self.1,
+                self.0.artifact().sha256,
+                crate::models::NOTES_HASH
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    }
+    pub(crate) fn validated_manifest(self, dir: &Path, duration: f32) -> Result<Option<Manifest>> {
+        validated_manifest(dir, duration, self.1)
+            .map(|m| m.filter(|m| m.analysis.separator_sha256 == self.0.artifact().sha256))
+    }
+    pub(crate) fn read(self, dir: &Path, duration: f32) -> Result<Option<StemAnalysis>> {
+        Ok(self.validated_manifest(dir, duration)?.map(|m| m.analysis))
+    }
+}
+
+#[cfg(all(test, stems_ort))]
+pub fn key(content: &str) -> String {
+    Identity::current(StemModel::Four).key(content)
+}
+#[cfg(all(test, stems_ort))]
+pub fn key_version(content: &str, version: u32) -> String {
+    Identity(
+        if version == 3 {
+            StemModel::DeFormerM
+        } else {
+            StemModel::Four
+        },
+        version,
     )
-    .to_hex()
-    .to_string()
+    .key(content)
 }
+#[cfg(all(test, stems_ort))]
 pub fn read(dir: &Path, duration: f32) -> Result<Option<StemAnalysis>> {
-    Ok(validated_manifest(dir, duration, crate::evidence::VERSION)?.map(|m| m.analysis))
+    let version = manifest(dir)
+        .map(|m| m.analysis.version)
+        .unwrap_or(crate::VERSION);
+    read_version(dir, duration, version)
 }
-pub fn read_legacy(dir: &Path, duration: f32) -> Result<Option<StemAnalysis>> {
-    Ok(validated_manifest(dir, duration, 1)?.map(|m| m.analysis))
+// A failed deck read can arrive after a new generation was published.
+// Ask for a digest check on subsequent cache hits instead of deleting
+// any files or unconditionally rejecting whatever now occupies the path.
+const RECHECK_AUDIO: &str = ".recheck-audio";
+
+pub(super) fn recheck_audio(dir: &Path) {
+    if let Err(error) = fs::File::create_new(dir.join(RECHECK_AUDIO)) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            tracing::warn!(%error, "Cannot request stem cache verification");
+        }
+    }
 }
+
+pub(crate) fn read_version(
+    dir: &Path,
+    duration: f32,
+    version: u32,
+) -> Result<Option<StemAnalysis>> {
+    Ok(validated_manifest(dir, duration, version)?.map(|m| m.analysis))
+}
+
 pub(crate) fn validated_manifest(
     dir: &Path,
     duration: f32,
@@ -45,30 +122,39 @@ pub(crate) fn validated_manifest(
     };
     let analysis = &manifest.analysis;
     if analysis.version != version
-        || analysis.separator_sha256 != crate::models::SEPARATOR_HASH
-        || analysis.notes_sha256 != crate::models::NOTES_HASH
+        || !crate::compatible_evidence(analysis)
         || !analysis.valid(duration)
     {
         return Ok(None);
     }
     if let Some(storage) = &manifest.storage {
-        if version != crate::VERSION || !storage.valid(duration) {
+        if !storage.valid(duration, version) {
             return Ok(None);
         }
-        for (i, name) in manifest.files()[1..].iter().enumerate() {
-            let path = dir.join(name);
-            if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[i])
-                || crate::codec::probe(&path, storage.format).ok() != Some(storage.frames)
+        let recheck = version == crate::six::VERSION && dir.join(RECHECK_AUDIO).is_file();
+        if storage.format.is_solid_bank() {
+            let path = dir.join(crate::storage::BANK_FILE);
+            if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[0])
+                || crate::codec::quaaudio::probe_bank(&path, manifest.names(), storage.frames)
+                    .is_err()
+                || (recheck && digest(&path, &|| true)? != storage.blake3[0])
             {
                 return Ok(None);
+            }
+        } else {
+            for (i, name) in manifest.files()[1..].iter().enumerate() {
+                let path = dir.join(name);
+                if fs::metadata(&path).map(|m| m.len()).ok() != Some(storage.bytes[i])
+                    || crate::codec::probe(&path, storage.format).ok() != Some(storage.frames)
+                    || (recheck && digest(&path, &|| true)? != storage.blake3[i])
+                {
+                    return Ok(None);
+                }
             }
         }
     } else {
         // Legacy float WAV caches remain readable without being rewritten.
-        for name in NAMES {
-            if version == 1 && name == "bass" {
-                continue;
-            }
+        for name in manifest.names() {
             let path = dir.join(format!("{name}.wav"));
             let Ok(wav) = hound::WavReader::open(&path) else {
                 return Ok(None);
@@ -100,12 +186,52 @@ pub(crate) fn audio(
     index: usize,
     active: &impl Fn() -> bool,
 ) -> Result<Vec<f32>> {
-    let path = dir.join(&manifest.files()[index + 1]);
+    if manifest.format().is_solid_bank() {
+        let storage = manifest
+            .storage
+            .as_ref()
+            .ok_or_else(|| crate::Error::Model("Missing solid bank storage metadata".into()))?;
+        let six = manifest.analysis.version == crate::six::VERSION;
+        if !storage.valid(manifest.analysis.duration_sec, manifest.analysis.version) {
+            return Err(if six {
+                crate::Error::DamagedAudio
+            } else {
+                crate::Error::Model("Corrupt stem cache".into())
+            });
+        }
+        let name = *manifest
+            .names()
+            .get(index)
+            .ok_or_else(|| crate::Error::Model("Invalid cached stem index".into()))?;
+        return crate::codec::quaaudio::read_bank_one(
+            &dir.join(crate::storage::BANK_FILE),
+            name,
+            storage.frames,
+            storage.gain[index],
+            storage.bytes[0],
+            &storage.blake3[0],
+            six,
+            active,
+        );
+    }
+    let files = manifest.files();
+    let path = dir.join(
+        files
+            .get(index + 1)
+            .ok_or_else(|| crate::Error::Model("Invalid cached stem index".into()))?,
+    );
     if let Some(storage) = &manifest.storage {
-        if !storage.valid(manifest.analysis.duration_sec)
+        let corrupt = || {
+            if manifest.analysis.version == crate::six::VERSION {
+                crate::Error::DamagedAudio
+            } else {
+                crate::Error::Model("Corrupt stem cache".into())
+            }
+        };
+        if !storage.valid(manifest.analysis.duration_sec, manifest.analysis.version)
             || fs::metadata(&path)?.len() != storage.bytes[index]
         {
-            return Err(crate::Error::Model("Corrupt stem cache".into()));
+            return Err(corrupt());
         }
         // Compressed FLAC/MP3 stems are compact (~3-12 MiB). Read once into a
         // bounded buffer to verify BLAKE3 and decode in memory without a second
@@ -117,7 +243,7 @@ pub(crate) fn audio(
             if bytes.len() as u64 != storage.bytes[index]
                 || blake3::hash(&bytes).to_hex().as_str() != storage.blake3[index]
             {
-                return Err(crate::Error::Model("Corrupt stem cache".into()));
+                return Err(corrupt());
             }
             return crate::codec::read_bytes(
                 bytes,
@@ -128,7 +254,7 @@ pub(crate) fn audio(
             );
         }
         if digest(&path, active)? != storage.blake3[index] {
-            return Err(crate::Error::Model("Corrupt stem cache".into()));
+            return Err(corrupt());
         }
         crate::codec::read(
             &path,
@@ -141,6 +267,52 @@ pub(crate) fn audio(
         let frames = hound::WavReader::open(&path)?.duration() as u64;
         crate::codec::read(&path, manifest.format(), frames, 1., active)
     }
+}
+
+pub(crate) fn selected_audio(
+    dir: &Path,
+    manifest: &Manifest,
+    indices: &[usize],
+    active: &impl Fn() -> bool,
+) -> Result<Vec<Vec<f32>>> {
+    if manifest.format().is_solid_bank() {
+        let storage = manifest
+            .storage
+            .as_ref()
+            .ok_or_else(|| crate::Error::Model("Missing solid bank storage metadata".into()))?;
+        let six = manifest.analysis.version == crate::six::VERSION;
+        if !storage.valid(manifest.analysis.duration_sec, manifest.analysis.version) {
+            return Err(if six {
+                crate::Error::DamagedAudio
+            } else {
+                crate::Error::Model("Corrupt stem cache".into())
+            });
+        }
+        let all_names = manifest.names();
+        let mut names = Vec::with_capacity(indices.len());
+        let mut gains = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let name = *all_names
+                .get(idx)
+                .ok_or_else(|| crate::Error::Model("Invalid cached stem index".into()))?;
+            names.push(name);
+            gains.push(storage.gain[idx]);
+        }
+        return crate::codec::quaaudio::read_bank(
+            &dir.join(crate::storage::BANK_FILE),
+            &names,
+            storage.frames,
+            &gains,
+            storage.bytes[0],
+            &storage.blake3[0],
+            six,
+            active,
+        );
+    }
+    indices
+        .iter()
+        .map(|&idx| audio(dir, manifest, idx, active))
+        .collect()
 }
 
 fn digest(path: &Path, active: &impl Fn() -> bool) -> Result<String> {
@@ -160,7 +332,7 @@ fn digest(path: &Path, active: &impl Fn() -> bool) -> Result<String> {
 }
 
 #[cfg(all(test, stems_ort))]
-pub fn save(dir: &Path, stems: &Stems, analysis: &StemAnalysis) -> Result<()> {
+pub fn save(dir: &Path, stems: &impl CacheAudio, analysis: &StemAnalysis) -> Result<()> {
     save_as(dir, stems, analysis, StorageFormat::Wav, &|| true)
 }
 
@@ -194,18 +366,38 @@ fn stage_one_stem(
 }
 
 #[cfg(stems_ort)]
+pub(crate) trait CacheAudio {
+    fn sources(&self) -> Vec<(&'static str, &[f32])>;
+}
+#[cfg(stems_ort)]
+impl CacheAudio for Stems {
+    fn sources(&self) -> Vec<(&'static str, &[f32])> {
+        crate::storage::LEGACY_NAMES
+            .into_iter()
+            .zip(self.audio.iter().chain([&self.bass]).map(Vec::as_slice))
+            .collect()
+    }
+}
+#[cfg(stems_ort)]
+impl CacheAudio for crate::six::Stems {
+    fn sources(&self) -> Vec<(&'static str, &[f32])> {
+        NAMES
+            .into_iter()
+            .zip(LANES.map(|i| self.audio[i].as_slice()))
+            .collect()
+    }
+}
+#[cfg(stems_ort)]
 pub(crate) fn stage_audio(
     dir: &Path,
-    stems: &Stems,
+    stems: &impl CacheAudio,
     format: StorageFormat,
     active: &impl Fn() -> bool,
 ) -> Result<StagedAudio> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let frames = stems.audio[0].len() as u64 / 2;
-    if frames == 0
-        || stems.audio.iter().any(|s| s.len() != frames as usize * 2)
-        || stems.bass.len() != frames as usize * 2
-    {
+    let sources = stems.sources();
+    let frames = sources[0].1.len() as u64 / 2;
+    if frames == 0 || sources.iter().any(|(_, s)| s.len() != frames as usize * 2) {
         return Err(Error::Model("Invalid stem cache input".into()));
     }
     let root = dir
@@ -218,72 +410,81 @@ pub(crate) fn stage_audio(
         .tempdir_in(root)?;
     let temp_path = temp.path();
 
-    let cancelled = AtomicBool::new(false);
-    let bg_active = || !cancelled.load(Ordering::Relaxed);
-    let fg_active = || {
-        if active() {
-            true
-        } else {
-            cancelled.store(true, Ordering::Relaxed);
-            false
-        }
-    };
-
-    let results: [Result<(f32, u64, String)>; 4] = std::thread::scope(|scope| {
-        let h1 = scope.spawn(|| {
-            stage_one_stem(
-                temp_path,
-                NAMES[1],
-                &stems.audio[1],
-                frames,
-                format,
-                &bg_active,
-            )
-        });
-        let h2 = scope.spawn(|| {
-            stage_one_stem(
-                temp_path,
-                NAMES[2],
-                &stems.audio[2],
-                frames,
-                format,
-                &bg_active,
-            )
-        });
-        let h3 = scope
-            .spawn(|| stage_one_stem(temp_path, NAMES[3], &stems.bass, frames, format, &bg_active));
-        let r0 = stage_one_stem(
-            temp_path,
-            NAMES[0],
-            &stems.audio[0],
-            frames,
-            format,
-            &fg_active,
-        );
-        if r0.is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        [
-            r0,
-            h1.join().expect("drums encode thread"),
-            h2.join().expect("instruments encode thread"),
-            h3.join().expect("bass encode thread"),
-        ]
-    });
-
     let mut storage = Storage {
-        version: crate::storage::STORAGE_VERSION,
+        version: if sources.len() == 5 {
+            crate::storage::SIX_STORAGE_VERSION
+        } else {
+            crate::storage::STORAGE_VERSION
+        },
         format,
         frames,
-        gain: [1.; 4],
-        bytes: [0; 4],
-        blake3: Default::default(),
+        gain: Vec::new(),
+        bytes: Vec::new(),
+        blake3: Vec::new(),
     };
-    for (i, res) in results.into_iter().enumerate() {
-        let (gain, bytes, hash) = res?;
-        storage.gain[i] = gain;
-        storage.bytes[i] = bytes;
-        storage.blake3[i] = hash;
+    if format.is_solid_bank() {
+        let (gain, bytes, hash) = crate::codec::quaaudio::write_bank(
+            &temp_path.join(crate::storage::BANK_FILE),
+            &sources,
+            frames,
+            active,
+        )?;
+        storage.gain = gain;
+        storage.bytes.push(bytes);
+        storage.blake3.push(hash);
+    } else {
+        let cancelled = AtomicBool::new(false);
+        let bg_active = || !cancelled.load(Ordering::Relaxed);
+        let fg_active = || {
+            if active() {
+                true
+            } else {
+                cancelled.store(true, Ordering::Relaxed);
+                false
+            }
+        };
+
+        let encode = |i: usize| {
+            stage_one_stem(
+                temp_path,
+                sources[i].0,
+                sources[i].1,
+                frames,
+                format,
+                &bg_active,
+            )
+        };
+        let results = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for i in 1..sources.len() {
+                let encode = &encode;
+                jobs.push(scope.spawn(move || encode(i)));
+            }
+            let first = stage_one_stem(
+                temp_path,
+                sources[0].0,
+                sources[0].1,
+                frames,
+                format,
+                &fg_active,
+            );
+            if first.is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            let mut results = vec![first];
+            results.extend(
+                jobs.into_iter()
+                    .map(|j| j.join().expect("stem encode thread")),
+            );
+            results
+        });
+
+        for result in results {
+            let (gain, bytes, hash) = result?;
+            storage.gain.push(gain);
+            storage.bytes.push(bytes);
+            storage.blake3.push(hash);
+        }
     }
     crate::check(active)?;
     Ok(StagedAudio { temp, storage })
@@ -298,6 +499,9 @@ pub(crate) fn commit_staged(
 ) -> Result<()> {
     let frames = staged.storage.frames;
     if !crate::is_current(analysis)
+        || !staged
+            .storage
+            .valid(analysis.duration_sec, analysis.version)
         || (frames as f64 / RATE as f64 - analysis.duration_sec as f64).abs() > 0.05
     {
         return Err(Error::Model("Invalid stem cache input".into()));
@@ -327,12 +531,13 @@ pub(crate) fn commit_staged(
 #[cfg(all(test, stems_ort))]
 pub(crate) fn save_as(
     dir: &Path,
-    stems: &Stems,
+    stems: &impl CacheAudio,
     analysis: &StemAnalysis,
     format: StorageFormat,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
-    let frames = stems.audio[0].len() as u64 / 2;
+    let sources = stems.sources();
+    let frames = sources[0].1.len() as u64 / 2;
     if !crate::is_current(analysis)
         || frames == 0
         || (frames as f64 / RATE as f64 - analysis.duration_sec as f64).abs() > 0.05
@@ -416,8 +621,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(key("a"));
         let stems = Stems {
-            bass: vec![0.; 4410],
             audio: std::array::from_fn(|_| vec![0.; 4410]),
+            bass: vec![0.; 4410],
             residual_rms: 0.,
         };
         let analysis = crate::evidence::extract(&stems, vec![]);

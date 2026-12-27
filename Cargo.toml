@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["third-party/rust/ffmpeg-sys-next-9.0.1", "third-party/rust/block-0.1.6", "third-party/rust/proc-macro-error2-2.0.1"]
+exclude = ["third-party/rust/ffmpeg-sys-next-9.0.1", "third-party/rust/block-0.1.6", "third-party/rust/proc-macro-error2-2.0.1", "third-party/rust/quaaudio"]
 members = [
     "crates/mixless-protocol",
     "crates/mixless-engine",
@@ -40,6 +40,7 @@ mixless-mixplan = { path = "crates/mixless-mixplan" }
 mixless-midi = { path = "crates/mixless-midi" }
 mixless-controllers = { path = "crates/mixless-controllers" }
 mixless-spotify = { path = "crates/mixless-spotify" }
+quaaudio = { path = "third-party/rust/quaaudio" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 rfd = "0.18"
@@ -90,6 +91,8 @@ opt-level = 2
 [profile.dev.package.libflac-sys]
 opt-level = 3
 [profile.dev.package.mp3lame-sys]
+opt-level = 3
+[profile.dev.package.quaaudio]
 opt-level = 3
 [profile.dev.package.rustfft]
 opt-level = 2

@@ -86,20 +86,25 @@ fn audio_hash(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     Ok(format!("audio-v2-{}", hash.finalize().to_hex()))
 }
 impl Library {
-    /// Persistent memoization is addressed by verified full-file bytes, never by filename.
-    pub fn stem_hash(&self, path: &Path) -> Result<String, LibraryError> {
-        let file_hash = self.verified_content_hash(path)?;
-        if let Some(hash) = self
+    /// A lookup for a previously verified file revision. Never reads or
+    /// hashes a second copy of the audio on basic library preparation.
+    pub fn known_stem_hash(&self, file_hash: &str) -> Result<Option<String>, LibraryError> {
+        Ok(self
             .conn
             .lock()
             .expect("library mutex")
             .query_row(
                 "SELECT audio_hash FROM stem_identities WHERE file_hash=?1",
-                [&file_hash],
+                [file_hash],
                 |r| r.get(0),
             )
-            .optional()?
-        {
+            .optional()?)
+    }
+
+    /// Persistent memoization is addressed by verified full-file bytes, never by filename.
+    pub fn stem_hash(&self, path: &Path) -> Result<String, LibraryError> {
+        let file_hash = self.verified_content_hash(path)?;
+        if let Some(hash) = self.known_stem_hash(&file_hash)? {
             return Ok(hash);
         }
         let hash = stem_content_hash(path)?;
@@ -122,16 +127,7 @@ impl Library {
             .map(|(id, fallback)| {
                 let track = self.get_track(id)?;
                 // Offline/removable sources can still be accounted for and cleared.
-                let cached = self
-                    .conn
-                    .lock()
-                    .expect("library mutex")
-                    .query_row(
-                        "SELECT audio_hash FROM stem_identities WHERE file_hash=?1",
-                        [&fallback],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
+                let cached = self.known_stem_hash(&fallback)?;
                 let hash = match cached {
                     Some(hash) => hash,
                     None if Path::new(&track.path).is_file() => {

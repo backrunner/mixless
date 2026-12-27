@@ -73,6 +73,7 @@ impl<K: PartialEq> CachedSlot<K> {
 
 #[derive(PartialEq)]
 struct FxBarKey {
+    racks: Option<[crate::fx::rack::RackKey; 2]>,
     slots: [[(FxKind, bool, u32); FxSlot::INSERTS.len()]; 2],
     momentary: Option<(DeckId, usize)>,
     automix_fx: [mixless_protocol::AutomixFx; 2],
@@ -132,6 +133,7 @@ struct DeckHeaderKey {
 
 #[derive(PartialEq)]
 struct DeckTempoKey {
+    six: bool,
     synced: bool,
     sync_master: bool,
     sync_locked: bool,
@@ -256,7 +258,7 @@ impl PanelViews {
     pub(crate) fn new(owner: WeakEntity<UiState>, cx: &mut gpui::Context<UiState>) -> Self {
         Self {
             fxbar: CachedSlot::new("cached-fxbar", owner.clone(), cx, |state, _, cx| {
-                state.render_fxbar(cx, 288.0)
+                state.render_fxbar(cx)
             }),
             topbar_main: CachedSlot::new(
                 "cached-topbar-main",
@@ -358,6 +360,10 @@ impl UiState {
         _cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let key = FxBarKey {
+            racks: self
+                .core
+                .six_stems()
+                .then(|| [DeckId::A, DeckId::B].map(|deck| self.rack_key(deck))),
             slots: std::array::from_fn(|d| {
                 std::array::from_fn(|s| {
                     let fx = &self.fx[d][s];
@@ -475,7 +481,9 @@ impl UiState {
         .fold(0u8, |mask, (bit, stem)| {
             mask | ((d.stem_available(stem) as u8) << bit)
         });
+        let six = self.core.six_stems();
         let key = DeckTempoKey {
+            six,
             synced: d.synced,
             sync_master: d.sync_master,
             sync_locked: d.sync_locked,
@@ -489,12 +497,21 @@ impl UiState {
             rate_bits: d.rate.to_bits(),
             stems_ready: d.stems_ready,
             stem_avail_mask,
-            stem_gain_bits: d.stem_gain.map(f32::to_bits),
+            stem_gain_bits: if six {
+                [0; 4]
+            } else {
+                std::array::from_fn(|i| d.stem_gain[i].to_bits())
+            },
             width: viewport_width.to_bits(),
             height: viewport_height.to_bits(),
             scale: scale.to_bits(),
         };
-        let style = div().flex_none().w(px(128.)).h_full().style().clone();
+        let style = div()
+            .flex_none()
+            .w(px(if six { 92. } else { 128. }))
+            .h_full()
+            .style()
+            .clone();
         self.panels.deck_tempo[i].render_cached(key, style)
     }
 

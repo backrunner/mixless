@@ -1,9 +1,10 @@
 """Versioned diagnostics with exposure, coverage and counterfactual references."""
 import math
 from .signal import Plan, grid_error, heard_chroma, roughness
-from . import handoff, integrity
+from . import drop, handoff, integrity
+from .power import backing_mid_high, tonal_parts
 
-VERSION = 9
+VERSION = 10
 STEP = .05
 
 
@@ -36,19 +37,15 @@ class Measure:
                                   for t in self.thresholds}}
 
 
-def total(p):
-    return sum(sum(band) for band in p) if p else 0
-
-
 def tonal(p):
-    return sum(p[0][1:]) + sum(p[2][1:]) if p else 0
+    return sum(p[0][1:]) + backing_mid_high(p) if p else 0
 
 
 def rhythmic(d):
     p, raw = d['heard'], d['raw']
     if not p or not raw:
         return 0
-    return sum(p[1]) + (sum(p[2]) + sum(p[3]) if raw['rhythmic_instruments'] else 0)
+    return sum(p[1]) + (sum(sum(p[i]) for i in tonal_parts(p)[1:]) if raw['rhythmic_instruments'] else 0)
 
 
 def db_ratio(a, b):
@@ -138,12 +135,12 @@ def evaluate_pair(data, tracks, previous=None, audible=.02):
                     if d['playing']:
                         result['stem_eligible_deck_seconds'] += dt
                         result['stem_observed_deck_seconds'] += dt * (d['raw'] is not None)
-                if all(d['raw'] for d in decks) and min(total(d['heard']) for d in decks) > audible:
+                if all(d['raw'] for d in decks) and min((d['level'] or 0.) for d in decks) > audible:
                     result['audible_overlap_seconds'] += dt
                     du = plan.inverse.at(min(duration, wall + dt / 2)) - plan.inverse.at(max(0, wall - dt / 2))
                     result['audible_overlap_bars'] += du
                 for d in decks:
-                    if total(d['heard']) > audible:
+                    if (d['level'] or 0.) > audible:
                         result['pitch_semitone_seconds'] += abs(d['pitch']) * dt
                         result['pitch_observed_seconds'] += dt
                         result['max_abs_pitch'] = max(result['max_abs_pitch'], abs(d['pitch']))
@@ -157,28 +154,28 @@ def evaluate_pair(data, tracks, previous=None, audible=.02):
                         metrics['drum_grid_period_fraction'].add(error[0], dt)
                         metrics['drum_grid_phase_ms'].add(error[1], dt)
                 ta, tb = tonal(a['heard']), tonal(b['heard'])
-                harmonic_power = [sum(sum(d['heard'][part]) for part in (0, 2, 3))
+                harmonic_power = [sum(sum(d['heard'][part]) for part in tonal_parts(d['heard']))
                                   if d['heard'] else 0 for d in decks]
                 if min(harmonic_power) > audible:
                     ca, cb = heard_chroma(a), heard_chroma(b)
                     metrics['tonal_roughness'].add(roughness(ca, cb) if ca and cb else None, dt, min(harmonic_power))
-                if observed and min(total(d['heard']) for d in decks) > audible:
+                if observed and min((d['level'] or 0.) for d in decks) > audible:
                     metrics['foreground_competition'].add(min(ta, tb), dt)
                 # Audible pitch movement is assessed separately from the benefit
                 # of reducing long-term offset. A muted deck does not bend a voice.
                 if i:
                     for side, d in enumerate(decks):
-                        if d['raw'] and d['raw']['voice'] and total(d['heard']) > audible:
+                        if d['raw'] and d['raw']['voice'] and (d['level'] or 0.) > audible:
                             velocity = abs(d['pitch'] - rows[i - 1]['decks'][side]['pitch']) / dt
                             metrics['pitch_motion_voice_exposure'].add(velocity * math.sqrt(sum(d['heard'][0])), dt)
             # Include one second after handoff: a cut cannot evade energy metrics.
             if 0 <= wall < plan.mix_end + 1:
                 window = rows[max(0, i - 19):i + 1]
                 known = all(all(d['raw'] for d in r['decks']) for r in window)
-                outgoing = sum(total(r['decks'][0]['raw']['power']) for r in window if r['decks'][0]['raw']) / len(window)
+                outgoing = sum(r['decks'][0]['raw']['total'] for r in window if r['decks'][0]['raw']) / len(window)
                 if outgoing >= .5:
                     if known:
-                        heard = sum(sum(total(d['heard']) for d in r['decks']) for r in window) / len(window)
+                        heard = sum(sum((d['level'] or 0.) for d in r['decks']) for r in window) / len(window)
                         # The continuing outgoing track is the reference. A
                         # loud but muted incoming peak is not lost heard energy.
                         metrics['peak_deficit_db'].add(max(0, db_ratio(outgoing, heard)), dt)
@@ -192,7 +189,7 @@ def evaluate_pair(data, tracks, previous=None, audible=.02):
                         old = rows[i - 5]['decks'][side]
                         delta = sum(d['raw']['power'][part][band] * max(0,
                             math.sqrt(d['gains'][part][band]) - math.sqrt(old['gains'][part][band])) ** 2
-                                    for part in (0, 2) for band in (1, 2))
+                                    for part in ((0, 2, 4) if len(d['gains']) == 6 else (0, 2)) for band in (1, 2))
                         rises.append(math.sqrt(delta) / .25)
                     metrics['tonal_control_rise_per_second'].add(max(rises, default=0), dt)
         for ep in voice_episodes(rows, 0):
@@ -230,6 +227,9 @@ def evaluate_pair(data, tracks, previous=None, audible=.02):
             0., duration - plan.clock.at(data.get('incoming_start_bar', 0)))
         for metric in metrics.values():
             metric.add(None, max(duration, STEP))
+    landing = drop.measure(plan)
+    if landing is not None:
+        result['drop_landing'] = landing
     result['metrics'] = {k: v.report() for k, v in metrics.items()}
     result['handoff'] = handoff.summarize(plan, rows, audible)
     result['audible_overlap_seconds'] = result['handoff']['overlap']['seconds_lower']
@@ -258,10 +258,10 @@ def evaluate_set(plans, tracks, audible=.02, evaluated_pairs=None, integrity_res
         first = tracks[plans[0]['summary']['pair'][0]]
         offset = plans[0]['outgoing_offset']
         rate = max(.01, offset['rate'])
-        for frame, bands in zip(first.frames, first.powers):
+        for frame, level in zip(first.frames, first.totals):
             seconds = max(0, min(plans[0]['t_in_a'], frame['end_sec']) - frame['start_sec']) / rate
             solo_observed += seconds
-            if total(bands) > audible:
+            if level > audible:
                 solo_audible += seconds
                 solo_burden += seconds * abs(offset['pitch_semitones'])
                 if seconds > 0:
@@ -274,10 +274,10 @@ def evaluate_set(plans, tracks, audible=.02, evaluated_pairs=None, integrity_res
         rate = max(.01, offset['rate'])
         seconds = max(0, end - p['t_end_b']) / rate
         audible_seconds = 0.
-        for frame, bands in zip(track.frames, track.powers):
+        for frame, level in zip(track.frames, track.totals):
             covered = max(0, min(end, frame['end_sec']) - max(p['t_end_b'], frame['start_sec'])) / rate
             solo_observed += covered
-            if total(bands) > audible:
+            if level > audible:
                 audible_seconds += covered
         solo_burden += audible_seconds * abs(offset['pitch_semitones'])
         solo_audible += audible_seconds

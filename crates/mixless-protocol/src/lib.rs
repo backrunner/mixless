@@ -8,8 +8,8 @@ mod fx;
 mod ids;
 mod instrument_phrase;
 pub use instrument_phrase::{
-    instrument_boundaries, instrument_voices, InstrumentBoundary, InstrumentBoundaryKind,
-    InstrumentEvidence, InstrumentScope, InstrumentVoice, TrackInstruments,
+    instrument_boundaries, instrument_voices, with_instrument_boundaries, InstrumentBoundary,
+    InstrumentBoundaryKind, InstrumentEvidence, InstrumentScope, InstrumentVoice, TrackInstruments,
 };
 pub mod inference_runtime;
 mod master;
@@ -18,6 +18,7 @@ mod models;
 pub use master::*;
 mod phrases;
 mod snapshot;
+mod stem_power;
 mod stems;
 mod tonal;
 mod vocal_pattern;
@@ -31,14 +32,16 @@ pub use fx::*;
 pub use ids::*;
 pub use mixplan::*;
 pub use models::{
-    ModelArtifact, STEM_MODELS, STEM_NOTES, STEM_SEPARATOR, STEM_SEPARATORS, STEM_SEPARATOR_HASH,
+    ModelArtifact, StemModel, DEFORMER_M, DEFORMER_S, STEM_MODELS, STEM_NOTES, STEM_SEPARATOR,
+    STEM_SEPARATORS, STEM_SEPARATOR_HASH,
 };
 pub use phrases::{
     automatic_mix_points, drop_suspension, main_peak, major_peaks, peak_ranges, peak_units,
-    percussion_release, relative_recoveries, released_peak, MixCuePoints, PeakEvidence, PeakScope,
-    TrackPeaks,
+    percussion_release, relative_recoveries, released_peak, with_major_peaks, with_peak_ranges,
+    with_peak_units, MixCuePoints, PeakEvidence, PeakScope, TrackPeaks,
 };
 pub use snapshot::*;
+pub use stem_power::StemPower;
 pub use stems::*;
 pub use tonal::{
     estimate_harmonic_key, estimate_key, key_candidates, local_tonality, tonal_harmonic_summary,

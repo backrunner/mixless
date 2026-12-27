@@ -20,13 +20,19 @@ pub(super) fn major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
 /// The next drop's start at or after `sec` — where the current build
 /// resolves. A new section inside a running peak resolves nothing.
 pub(super) fn next_peak_start(track: &TrackAnalysis, sec: f32) -> Option<f32> {
-    runs(track).iter().map(|p| p.0).find(|&p| p >= sec - 0.05)
+    mixless_protocol::with_peak_ranges(track, |runs| {
+        runs.iter().map(|p| p.0).find(|&p| p >= sec - 0.05)
+    })
 }
 
 /// One complete full-weight drop is enough for a play-through. A shorter
 /// first chorus remains a preview when a real drop is still ahead. This is
 /// set policy, separate from the generic longest-drop OUT cue suggestion.
 pub(super) fn owed_peak(track: &TrackAnalysis, entry: f32) -> Option<(f32, f32)> {
+    crate::memo::owed_peak(track, entry, compute_owed_peak)
+}
+
+fn compute_owed_peak(track: &TrackAnalysis, entry: f32) -> Option<(f32, f32)> {
     let first_drop = major_peaks(track).into_iter().find(|p| {
         p.0 >= entry - 0.05
             && track
@@ -144,9 +150,11 @@ pub(super) fn allows(track: &TrackAnalysis, start: f32, end: f32, entry: f32, cu
 
 /// Strictly inside a peak, away from both of its edges.
 pub(super) fn inside_peak(track: &TrackAnalysis, sec: f32) -> bool {
-    peaks(track)
-        .iter()
-        .any(|&(start, end)| sec > start + 0.05 && sec < end - 0.05)
+    mixless_protocol::with_peak_units(track, |peaks| {
+        peaks
+            .iter()
+            .any(|&(start, end)| sec > start + 0.05 && sec < end - 0.05)
+    })
 }
 
 pub(super) fn recovery(label: S) -> bool {
@@ -156,8 +164,10 @@ pub(super) fn recovery(label: S) -> bool {
 /// The incoming track starts outside its peaks, and with at least one major
 /// peak still ahead, so the play-through reaches what the track is about.
 pub(super) fn entry_allowed(track: &TrackAnalysis, entry: f32) -> bool {
-    let major = major_peaks(track);
-    !inside_peak(track, entry) && (major.is_empty() || major.iter().any(|p| p.0 >= entry - 0.05))
+    !inside_peak(track, entry)
+        && mixless_protocol::with_major_peaks(track, |major| {
+            major.is_empty() || major.iter().any(|p| p.0 >= entry - 0.05)
+        })
 }
 
 /// A track that opens on its peak has no build to skip: a phrase line inside
@@ -165,17 +175,18 @@ pub(super) fn entry_allowed(track: &TrackAnalysis, entry: f32) -> bool {
 pub(super) fn opening_peak(track: &TrackAnalysis, entry: f32) -> bool {
     let g = crate::grid::Grid(track);
     let opening = g.sec(16. * g.meter());
-    peaks(track)
-        .first()
-        .is_some_and(|p| p.0 <= opening && entry > p.0 && entry < p.1)
+    mixless_protocol::with_peak_units(track, |peaks| {
+        peaks
+            .first()
+            .is_some_and(|p| p.0 <= opening && entry > p.0 && entry < p.1)
+    })
 }
 
 /// Major peaks the entry skips; each one is part of the track never heard.
 pub(super) fn skipped(track: &TrackAnalysis, entry: f32) -> usize {
-    major_peaks(track)
-        .iter()
-        .filter(|p| p.0 < entry - 0.05)
-        .count()
+    mixless_protocol::with_major_peaks(track, |major| {
+        major.iter().filter(|p| p.0 < entry - 0.05).count()
+    })
 }
 
 pub(super) fn penalty(track: &TrackAnalysis, exit: f32, entry: f32) -> f32 {

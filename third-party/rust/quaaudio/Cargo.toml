@@ -1,0 +1,16 @@
+[package]
+name = "quaaudio"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["QuaDevTeam"]
+repository = "https://github.com/QuaDevTeam/QuaAudio"
+description = "Cleanroom high-compression spectral lossless & perceptual spatial VBR audio codec with solid bank bundling for QuaEngine"
+
+[features]
+default = []
+wasm-encoder = []
+
+[lib]
+name = "quaaudio"
+crate-type = ["rlib"]

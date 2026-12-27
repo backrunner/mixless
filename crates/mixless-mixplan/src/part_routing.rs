@@ -28,32 +28,88 @@ pub(crate) struct Routing {
     pub stems: [[f32; 4]; 2],
 }
 
+#[inline(always)]
+pub(crate) fn gain_db_two() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 10. * 2.0f32.log10())
+}
+
+#[inline(always)]
+pub(crate) fn lin_gain_two() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 10f32.powf(gain_db_two() / 20.))
+}
+
+#[inline(always)]
+pub(crate) fn pow_gain_two() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 10f32.powf(gain_db_two() / 10.))
+}
+
+#[inline(always)]
 pub(crate) fn route(parts: [[f32; 4]; 2]) -> Routing {
     // Below -40 dB, finish the routing move instead of holding the fader in
     // the centre for a numerical envelope tail.
-    let levels = parts.map(|p| p.into_iter().fold(0f32, f32::max));
-    let levels = levels.map(|v| if v <= 0.01 { 0. } else { v });
-    let power = levels[0].powi(2) + levels[1].powi(2);
+    let l0 = parts[0].into_iter().fold(0f32, f32::max);
+    let l1 = parts[1].into_iter().fold(0f32, f32::max);
+    let l0 = if l0 <= 0.01 { 0. } else { l0 };
+    let l1 = if l1 <= 0.01 { 0. } else { l1 };
+    if l0 == 1. && l1 == 1. {
+        return Routing {
+            crossfader: 0.,
+            gain_db: gain_db_two(),
+            stems: parts,
+        };
+    }
+    if l0 == 1. && l1 == 0. {
+        return Routing {
+            crossfader: -1.,
+            gain_db: 0.,
+            stems: [parts[0], [0.; 4]],
+        };
+    }
+    if l0 == 0. && l1 == 1. {
+        return Routing {
+            crossfader: 1.,
+            gain_db: 0.,
+            stems: [[0.; 4], parts[1]],
+        };
+    }
+    let p0 = l0 * l0;
+    let p1 = l1 * l1;
+    let power = p0 + p1;
+    if power <= 0. {
+        return Routing {
+            crossfader: 1.,
+            gain_db: 0.,
+            stems: [[0.; 4]; 2],
+        };
+    }
     let gain_power = if (power - 1.).abs() < 1e-6 { 1. } else { power };
-    let crossfader = if power > 0. {
-        (levels[1].powi(2) - levels[0].powi(2)) / power
+    let crossfader = (p1 - p0) / power;
+    let gain_db = if gain_power == 1. {
+        0.
     } else {
-        1.
+        10. * gain_power.log10()
+    };
+    let s0 = if l0 == 1. {
+        parts[0]
+    } else if l0 > 0. {
+        parts[0].map(|v| v / l0)
+    } else {
+        [0.; 4]
+    };
+    let s1 = if l1 == 1. {
+        parts[1]
+    } else if l1 > 0. {
+        parts[1].map(|v| v / l1)
+    } else {
+        [0.; 4]
     };
     Routing {
         crossfader,
-        gain_db: if power > 0. {
-            if gain_power == 1. {
-                0.
-            } else {
-                10. * gain_power.log10()
-            }
-        } else {
-            0.
-        },
-        stems: std::array::from_fn(|d| {
-            parts[d].map(|v| if levels[d] > 0. { v / levels[d] } else { 0. })
-        }),
+        gain_db,
+        stems: [s0, s1],
     }
 }
 

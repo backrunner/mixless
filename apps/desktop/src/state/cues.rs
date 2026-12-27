@@ -65,7 +65,11 @@ impl UiState {
         if index >= 8 {
             return;
         }
-        if let Err(e) = self.core.library.clear_cue(id, index as u8) {
+        if let Err(e) = self
+            .core
+            .library
+            .clear_cue_for(id, index as u8, self.core.six_stems())
+        {
             self.error = format!("Could not clear cue: {e}").into();
             return;
         }

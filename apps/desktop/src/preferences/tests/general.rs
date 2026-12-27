@@ -48,7 +48,7 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
     let (_temp, view, cx) = fixture(cx);
     view.update(cx, |s, cx| {
         s.tab = Tab::General;
-        assert_eq!(s.core.settings.get().stem_storage, StorageFormat::Wav);
+        assert_eq!(s.core.settings.get().stem_storage, StorageFormat::QuaAudio);
         cx.notify();
     });
     for (width, height) in [(940., 820.), (720., 540.)] {
@@ -65,9 +65,10 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
             );
         }
         for (id, format) in [
-            ("stem-storage-0", StorageFormat::Wav),
+            ("stem-storage-0", StorageFormat::QuaAudio),
             ("stem-storage-1", StorageFormat::Flac),
-            ("stem-storage-2", StorageFormat::Mp3),
+            ("stem-storage-2", StorageFormat::Wav),
+            ("stem-storage-3", StorageFormat::Mp3),
         ] {
             click(cx, id);
             view.read_with(cx, |s, _| {
@@ -85,7 +86,7 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
     view.update(cx, |s, _| {
         let blocked = s.core.settings.path.with_extension("json.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        s.save_general(|p| p.stem_storage = StorageFormat::Wav);
+        s.save_general(|p| p.stem_storage = StorageFormat::QuaAudio);
         assert_eq!(
             s.core.stems.as_ref().unwrap().storage_format(),
             StorageFormat::Mp3
@@ -95,13 +96,13 @@ fn stem_storage_choices_fit_apply_and_persist(cx: &mut TestAppContext) {
         s.reset_defaults();
         assert_eq!(
             s.core.stems.as_ref().unwrap().storage_format(),
-            StorageFormat::Wav
+            StorageFormat::QuaAudio
         );
         assert_eq!(
             crate::settings::SettingsStore::load(s.core.settings.path.clone())
                 .get()
                 .stem_storage,
-            StorageFormat::Wav
+            StorageFormat::QuaAudio
         );
     });
 }
@@ -177,5 +178,107 @@ fn download_filename_choice_fits_and_persists(cx: &mut TestAppContext) {
                 );
             });
         }
+    }
+}
+
+#[gpui::test]
+fn stem_mixer_choice_persists_can_retry_and_can_cancel(cx: &mut TestAppContext) {
+    let (_temp, view, cx) = fixture(cx);
+    view.update(cx, |s, cx| {
+        s.tab = Tab::General;
+        assert!(!s.core.settings.get().six_stems);
+        assert!(!s.core.six_stems());
+        cx.notify();
+    });
+    for (width, height) in [(940., 820.), (720., 540.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let content = cx.debug_bounds("settings-content").unwrap();
+        let choice = cx.debug_bounds("stem-layout-switcher").unwrap();
+        assert!(choice.left() >= content.left() && choice.right() <= content.right());
+        if choice.bottom() > content.bottom() || choice.top() < content.top() {
+            scroll(
+                cx,
+                content.center(),
+                f32::from(content.center().y - choice.center().y),
+            );
+        }
+        for selector in ["stem-layout-1", "stem-layout-1", "stem-layout-0"] {
+            click(cx, selector);
+            let enabled = selector == "stem-layout-1";
+            view.read_with(cx, |s, _| {
+                let stored =
+                    crate::settings::SettingsStore::load(s.core.settings.path.clone()).get();
+                assert_eq!(stored.six_stems, enabled);
+                if !enabled || !mixless_stems::six_stems_supported() {
+                    assert!(s.core.pending_stem_model().is_none());
+                }
+                assert!(!s.core.six_stems());
+            });
+        }
+    }
+}
+
+#[gpui::test]
+fn six_stem_model_and_fast_mode_persist_with_small_default(cx: &mut TestAppContext) {
+    use crate::settings::SixStemModel;
+    let (_temp, view, cx) = fixture(cx);
+    view.update(cx, |s, cx| {
+        s.tab = Tab::General;
+        let stored = s.core.settings.get();
+        assert_eq!(stored.six_stem_model, SixStemModel::DeFormerS);
+        assert!(!stored.six_stem_fast);
+        s.save_general(|p| p.six_stems = true);
+        cx.notify();
+    });
+    for (width, height) in [(940., 820.), (720., 540.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let content = cx.debug_bounds("settings-content").unwrap();
+        let choice = cx.debug_bounds("six-stem-model-switcher").unwrap();
+        assert!(choice.left() >= content.left() && choice.right() <= content.right());
+        if choice.bottom() > content.bottom() || choice.top() < content.top() {
+            scroll(
+                cx,
+                content.center(),
+                f32::from(content.center().y - choice.center().y),
+            );
+        }
+        for (id, expected) in [
+            ("six-stem-model-1", SixStemModel::DeFormerM),
+            ("six-stem-model-0", SixStemModel::DeFormerS),
+        ] {
+            click(cx, id);
+            view.read_with(cx, |s, _| {
+                let stored =
+                    crate::settings::SettingsStore::load(s.core.settings.path.clone()).get();
+                assert_eq!(stored.six_stem_model, expected);
+            });
+        }
+        let toggle = cx.debug_bounds("six-stem-fast").unwrap();
+        assert!(toggle.left() >= content.left() && toggle.right() <= content.right());
+        if toggle.bottom() > content.bottom() || toggle.top() < content.top() {
+            scroll(
+                cx,
+                content.center(),
+                f32::from(content.center().y - toggle.center().y),
+            );
+        }
+        click(cx, "six-stem-fast");
+        view.read_with(cx, |s, _| {
+            let stored = crate::settings::SettingsStore::load(s.core.settings.path.clone()).get();
+            assert!(stored.six_stem_fast);
+            if let Some(p) = &s.core.stems {
+                assert!(p.six_stem_fast());
+            }
+        });
+        click(cx, "six-stem-fast");
+        view.read_with(cx, |s, _| {
+            let stored = crate::settings::SettingsStore::load(s.core.settings.path.clone()).get();
+            assert!(!stored.six_stem_fast);
+            if let Some(p) = &s.core.stems {
+                assert!(!p.six_stem_fast());
+            }
+        });
     }
 }

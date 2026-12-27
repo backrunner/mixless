@@ -325,7 +325,13 @@ impl Evidence {
         } else {
             0.0
         };
+        let drop_cost = if drop_cut {
+            crate::energy::drop::cost(a, b, end, bin)?
+        } else {
+            0.
+        };
         let score = ((quality
+            - drop_cost
             + position
             + phrase * 0.12
             + energy * 0.05

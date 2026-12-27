@@ -441,6 +441,20 @@ impl Preferences {
                 }
             }
         }
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|r| r.model != self.core.stem_model())
+        {
+            self.storage = None;
+            self.confirm_clear = None;
+            if self.tab == Tab::Storage {
+                self.refresh_storage();
+            }
+        }
+        if !self.core.six_stems() && self.binding.target.requires_six_stems() {
+            self.select_midi_target(MidiTarget::Master);
+        }
         self.start_queued_storage_scan();
     }
 
@@ -453,6 +467,16 @@ impl Preferences {
                 && let Some(processor) = &self.core.stems
             {
                 processor.set_storage_format(after.stem_storage);
+            }
+            if before.six_stem_fast != after.six_stem_fast
+                && let Some(processor) = &self.core.stems
+            {
+                processor.set_six_stem_fast(after.six_stem_fast);
+            }
+            if before.six_stems != after.six_stems
+                || (after.six_stems && before.six_stem_model != after.six_stem_model)
+            {
+                self.core.request_stem_mode(after.six_stems);
             }
             if before.deep_analysis != after.deep_analysis {
                 // Retry basic-only rows when enabled; disabling stops queued
@@ -1170,10 +1194,12 @@ impl Preferences {
         if result.is_ok() {
             self.controller_audio_draft = None;
             self.controller_audio_restore = None;
+            self.core.request_stem_mode(false);
             self.audio = defaults.audio.clone();
             defaults.apply_playback(&self.core.engine);
             if let Some(processor) = &self.core.stems {
                 processor.set_storage_format(defaults.stem_storage);
+                processor.set_six_stem_fast(defaults.six_stem_fast);
             }
             self.midi = defaults.midi.clone();
             self.core

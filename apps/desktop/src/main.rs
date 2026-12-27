@@ -40,6 +40,8 @@ use gpui::{
 const UI_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 fn main() {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     #[cfg(debug_assertions)]
     queue_preview::check_environment();
     #[cfg(debug_assertions)]

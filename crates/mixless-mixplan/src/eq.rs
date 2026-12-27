@@ -130,7 +130,7 @@ pub(crate) fn arrange(ctx: &PlanContext<'_>, plan: &mut MixPlan) {
     // Required stem plans have already fitted their band ownership against
     // the complete part/level curves. A second generic cut can remove the
     // foreground they deliberately preserved.
-    if plan.requires_stems && plan.stem_mix.is_some() {
+    if plan.requires_stems && plan.stem_lines(false).is_some() {
         return;
     }
     let Some(summary) = &plan.summary else { return };

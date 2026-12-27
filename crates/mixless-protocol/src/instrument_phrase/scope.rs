@@ -10,6 +10,17 @@ impl TrackInstruments {
     pub fn new(t: &TrackAnalysis) -> Self {
         Self(Arc::new(super::instrument_boundaries(t)))
     }
+
+    /// Build boundaries when `t.stems` has already passed `StemAnalysis::valid(t.duration_sec)`.
+    pub fn new_validated(t: &TrackAnalysis) -> Self {
+        Self(Arc::new(
+            super::scope::cached(t).unwrap_or_else(|| super::detect_validated(t)),
+        ))
+    }
+
+    pub fn empty() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
 }
 
 type Cache = [(usize, TrackInstruments); 2];
@@ -78,4 +89,25 @@ pub(super) fn cached(t: &TrackAnalysis) -> Option<Vec<InstrumentBoundary>> {
                 .map(|(_, v)| v.0.as_ref().clone())
         })
     })
+}
+
+/// Borrow cached instrument boundaries without cloning `Vec<InstrumentBoundary>`.
+pub fn with_instrument_boundaries<R>(
+    t: &TrackAnalysis,
+    f: impl FnOnce(&[InstrumentBoundary]) -> R,
+) -> R {
+    let hit = CACHE.with(|c| {
+        c.borrow().as_ref().and_then(|v| {
+            v.iter()
+                .find(|(key, _)| *key == t as *const _ as usize)
+                .map(|(_, v)| Arc::clone(&v.0))
+        })
+    });
+    match hit {
+        Some(arc) => f(&arc),
+        None => {
+            let computed = super::detect(t);
+            f(&computed)
+        }
+    }
 }

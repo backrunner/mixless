@@ -34,7 +34,7 @@ pub(super) struct ModelSession {
 
 // Propagate cancellation while a native call is in flight. Drain its reply before
 // returning so a subsequent request cannot accidentally clear its cancellation.
-fn receive<T>(
+pub(super) fn receive<T>(
     rx: &mpsc::Receiver<T>,
     cancelled: &AtomicBool,
     active: &impl Fn() -> bool,

@@ -110,9 +110,10 @@ impl Shared {
                 deck.source = bufs[index].clone();
                 deck.stems = None;
                 deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025));
-                deck.stem_values = [1.; 4];
+                deck.stem_values = [1.; 6];
+                deck.stem_eq.reset(sr);
                 deck.stem_stretch_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020));
-                deck.stem_stretch_values = [1.; 4];
+                deck.stem_stretch_values = [1.; 6];
                 deck.position = if buffer_id == 0 {
                     0.
                 } else {
@@ -160,7 +161,7 @@ impl Shared {
             }
             let was_playing = deck.playing;
             if let Ok(stems) = slot.stems.try_lock() {
-                deck.stems = stems
+                let next = stems
                     .as_ref()
                     .filter(|s| {
                         bufs[index]
@@ -168,18 +169,57 @@ impl Shared {
                             .is_some_and(|b| Arc::ptr_eq(b, &s.source))
                     })
                     .cloned();
+                if deck.stems.as_ref().is_some_and(|s| s.audio.has_six())
+                    != next.as_ref().is_some_and(|s| s.audio.has_six())
+                {
+                    deck.stem_eq.reset(sr);
+                    deck.stem_gain = std::array::from_fn(|_| SmoothValue::new(1., sr, 0.025));
+                    deck.stem_stretch_gain =
+                        std::array::from_fn(|_| SmoothValue::new(1., sr, 0.020));
+                    deck.stem_values = [1.; 6];
+                    deck.stem_stretch_values = [1.; 6];
+                }
+                if let Some(attached) = &next {
+                    if !deck
+                        .stems
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(old, attached))
+                    {
+                        deck.stem_eq.invalidate(attached.audio.sample_rate);
+                    }
+                }
+                deck.stems = next;
             }
             let auto_active = self.automation.enabled.load(Ordering::Acquire);
             let stem_smooth = if auto_active { 0.020 } else { 0.025 };
-            for i in 0..4 {
+            let six = deck.stems.as_ref().is_some_and(|s| s.audio.has_six());
+            for i in 0..if six { 6 } else { 4 } {
+                let muted = six && slot.stem_muted[i].load(Ordering::Relaxed);
+                if six {
+                    deck.stem_eq.set(
+                        i,
+                        std::array::from_fn(|band| {
+                            let db = slot.stem_eq_centi[i][band].load(Ordering::Relaxed);
+                            if db == 0 {
+                                1.
+                            } else {
+                                db_to_lin(db as f32 / 100.)
+                            }
+                        }),
+                    );
+                }
                 deck.stem_gain[i].set_duration(sr, stem_smooth);
                 deck.stem_stretch_gain[i].set_duration(sr, stem_smooth);
-                deck.stem_gain[i].set(if deck.stems.is_some() {
+                deck.stem_gain[i].set(if muted && deck.stems.is_some() {
+                    0.
+                } else if deck.stems.is_some() {
                     slot.effective_stem(i, self.compensation_active())
                 } else {
                     1.
                 });
-                deck.stem_stretch_gain[i].set(if deck.stems.is_some() {
+                deck.stem_stretch_gain[i].set(if muted && deck.stems.is_some() {
+                    0.
+                } else if deck.stems.is_some() {
                     slot.effective_stem_stretched(i, self.compensation_active())
                 } else {
                     1.

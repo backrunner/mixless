@@ -6,6 +6,8 @@ mod order;
 mod pair;
 mod performance;
 mod preparation;
+#[cfg(test)]
+mod replay;
 mod start;
 mod updates;
 #[cfg(test)]
@@ -118,7 +120,7 @@ fn cue_frame(core: &AppCore, track: &crate::analysis::PreparedTrack) -> Result<u
         .map_or(0., |s| s.start_sec);
     let hard_in = core
         .library
-        .cues(track.track.id)
+        .cues_for(track.track.id, track.six)
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|c| c.user_set && c.kind == mixless_protocol::CueKind::In)
@@ -326,21 +328,21 @@ pub fn run(
             let mut updates = updates::Watch::new(staged_revision);
             // Engine-timed live gestures on the playing deck evaluated inside
             // the audio callback at 32-frame precision until the plan starts.
-            let publish_moves = |analysis: &mixless_protocol::TrackAnalysis, until: f32| {
+            let publish_moves = |track: &crate::analysis::PreparedTrack, until: f32| {
                 let snapshot = core.engine.snapshot();
                 let d = snapshot.deck(outgoing);
                 let now = d.frame as f32 / d.src_sample_rate.max(1) as f32;
                 let moves = mixless_mixplan::performance_moves(
-                    analysis,
+                    &track.analysis,
                     now,
                     until,
-                    core.engine.stems_ready(outgoing),
+                    track.performance_stems_ready(d),
                     core.settings.get().live_moves,
                 );
                 core.engine
                     .set_performance_moves(outgoing, performance::to_engine_moves(moves));
             };
-            publish_moves(&a.analysis, start);
+            publish_moves(&a, start);
             let release = || {
                 core.engine.clear_performance_moves(outgoing, true);
             };
@@ -388,7 +390,7 @@ pub fn run(
                             plan = replacement;
                             start = plan.t_in_a;
                             next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
-                            publish_moves(&a.analysis, start);
+                            publish_moves(&a, start);
                             let _ = tx.send(AutomixMsg::Plan(
                                 outgoing,
                                 plan.clone(),
@@ -437,8 +439,8 @@ pub fn run(
                     }
                     let following_id = proposed_order.preview(1, shuffled).first().copied();
                     let earliest = seconds + 2.0 * live_deck.rate;
-                    let stems = core.engine.four_stems_ready(outgoing)
-                        && core.engine.four_stems_ready(incoming);
+                    let stems = a.deck_stems_ready(live_deck)
+                        && b.deck_stems_ready(snapshot.deck(incoming));
                     if let Ok(repl) = pair::scheduled_pair(
                         &core,
                         &a,
@@ -480,7 +482,7 @@ pub fn run(
                                 plan = repl_plan;
                                 start = plan.t_in_a;
                                 next_entry = mixless_mixplan::established_entry(&plan, &b.analysis);
-                                publish_moves(&a.analysis, start);
+                                publish_moves(&a, start);
                                 let _ = tx.send(AutomixMsg::Plan(
                                     outgoing,
                                     plan.clone(),

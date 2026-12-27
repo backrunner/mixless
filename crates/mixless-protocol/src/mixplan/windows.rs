@@ -79,6 +79,17 @@ impl MixPlan {
     /// Source positions occupied by the exchange. Loop windows show the
     /// repeated source region, never the unwrapped transport's fictitious exit.
     pub fn mix_windows(&self) -> Option<MixWindows> {
+        if let Some(s) = &self.six_stem_mix {
+            self.envelope_windows(Some((&s.outgoing, &s.incoming)))
+        } else {
+            self.envelope_windows(self.stem_mix.as_ref().map(|s| (&s.outgoing, &s.incoming)))
+        }
+    }
+
+    fn envelope_windows<const N: usize>(
+        &self,
+        mix: Option<(&[Polyline; N], &[Polyline; N])>,
+    ) -> Option<MixWindows> {
         self.summary.as_ref()?;
         let n = self.overlap_end_bar();
         if self.failure_reason.is_some() {
@@ -104,11 +115,7 @@ impl MixPlan {
         points.push(self.incoming_start_bar);
         for line in [&self.lanes.xfader, &self.lanes.gain_a, &self.lanes.gain_b]
             .into_iter()
-            .chain(
-                self.stem_mix
-                    .iter()
-                    .flat_map(|s| s.outgoing.iter().chain(&s.incoming)),
-            )
+            .chain(mix.into_iter().flat_map(|(a, b)| a.iter().chain(b)))
         {
             points.extend(line.nodes.iter().map(|p| p.0).filter(|u| *u <= n));
         }
@@ -117,20 +124,12 @@ impl MixPlan {
         let level = |incoming: bool, u: f32| {
             let x = ((self.lanes.xfader.sample(u) + 1.) * 0.5).clamp(0., 1.);
             let (side, db, parts) = if incoming {
-                (
-                    x,
-                    &self.lanes.gain_b,
-                    self.stem_mix.as_ref().map(|s| &s.incoming),
-                )
+                (x, &self.lanes.gain_b, mix.map(|s| s.1))
             } else {
-                (
-                    1. - x,
-                    &self.lanes.gain_a,
-                    self.stem_mix.as_ref().map(|s| &s.outgoing),
-                )
+                (1. - x, &self.lanes.gain_a, mix.map(|s| s.0))
             };
             let gain = side.sqrt() * 10f32.powf(db.sample(u) / 20.);
-            let stems = parts.map_or([1.; 4], |p| p.each_ref().map(|p| p.sample(u)));
+            let stems = parts.map_or([1.; N], |p| p.each_ref().map(|p| p.sample(u)));
             stems.map(|s| s * gain)
         };
         let reference_a = level(false, 0.);

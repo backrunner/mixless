@@ -4,8 +4,13 @@ use mixless_protocol::{MusicalMoment, TrackAnalysis};
 
 pub(crate) fn voice_gap(t: &TrackAnalysis, sec: f32) -> Option<bool> {
     let stems = t.stems.as_ref()?;
-    let first = stems.frames.partition_point(|f| f.end_sec <= sec - 0.1);
-    let last = stems.frames.partition_point(|f| f.start_sec < sec + 0.1);
+    let first = crate::level::evidence::frame_index(t, sec - 0.1)
+        .unwrap_or_else(|| stems.frames.partition_point(|f| f.end_sec <= sec - 0.1));
+    let mut last = first;
+    let hi = sec + 0.1;
+    while last < stems.frames.len() && stems.frames[last].start_sec < hi {
+        last += 1;
+    }
     let frames = &stems.frames[first..last];
     (frames.len() >= 3).then(|| {
         frames
@@ -61,8 +66,12 @@ pub(crate) fn silent(t: &TrackAnalysis, sec: f32, span: f32) -> bool {
 }
 
 pub(crate) fn voice_active(t: &TrackAnalysis, sec: f32) -> f32 {
-    if let Some(frame) = t.stems.as_ref().and_then(|s| s.frame_at(sec)) {
-        return frame.vocal_activity;
+    if let Some(stems) = &t.stems {
+        let i = crate::level::evidence::frame_index(t, sec)
+            .unwrap_or_else(|| stems.frames.partition_point(|f| f.end_sec <= sec));
+        if let Some(frame) = stems.frames.get(i).filter(|f| f.start_sec <= sec) {
+            return frame.vocal_activity;
+        }
     }
     moment(t, sec).map_or_else(
         || crate::musical::feature(t, sec).map_or(1., crate::vocals::risk),
@@ -104,19 +113,29 @@ pub(crate) fn voice_cut_safe(t: &TrackAnalysis, sec: f32) -> bool {
             .any(|s| (s.start_sec - sec).abs() < 0.04 || (s.end_sec - sec).abs() < 0.04);
         let released = || {
             (voice_active(t, sec - 0.15) < 0.35 && voice_active(t, sec - 0.30) < 0.5)
-                || (stems.notes.iter().any(|n| {
-                    n.stem == mixless_protocol::StemKind::Vocals
-                        && n.confidence >= 0.45
-                        && n.end_sec > sec - 0.30
-                        && n.end_sec < sec + 0.02
+                || (crate::level::evidence::with_vocal_index(t, |vi| {
+                    vi.has_note_ending_in(sec - 0.30, sec + 0.02)
+                })
+                .unwrap_or_else(|| {
+                    stems.notes.iter().any(|n| {
+                        n.stem == mixless_protocol::StemKind::Vocals
+                            && n.confidence >= 0.45
+                            && n.end_sec > sec - 0.30
+                            && n.end_sec < sec + 0.02
+                    })
                 }) && voice_active(t, sec + 0.10) < 0.4)
         };
         if structural
             && released()
-            && stems.notes.iter().any(|n| {
-                n.stem == mixless_protocol::StemKind::Vocals
-                    && (n.start_sec - sec).abs() < 0.035
-                    && n.confidence >= 0.5
+            && crate::level::evidence::with_vocal_index(t, |vi| {
+                vi.has_note_starting_near(sec, 0.035, 0.5)
+            })
+            .unwrap_or_else(|| {
+                stems.notes.iter().any(|n| {
+                    n.stem == mixless_protocol::StemKind::Vocals
+                        && (n.start_sec - sec).abs() < 0.035
+                        && n.confidence >= 0.5
+                })
             })
         {
             return true;
@@ -159,20 +178,32 @@ pub(crate) fn voice_released(t: &TrackAnalysis, sec: f32) -> bool {
         return true;
     }
     if let Some(stems) = &t.stems {
-        let ended = stems.notes.iter().any(|n| {
-            n.stem == mixless_protocol::StemKind::Vocals
-                && n.confidence >= 0.45
-                && n.end_sec > sec - 0.30
-                && n.end_sec < sec + 0.12
+        let ended = crate::level::evidence::with_vocal_index(t, |vi| {
+            vi.has_note_ending_in(sec - 0.30, sec + 0.12)
+        })
+        .unwrap_or_else(|| {
+            stems.notes.iter().any(|n| {
+                n.stem == mixless_protocol::StemKind::Vocals
+                    && n.confidence >= 0.45
+                    && n.end_sec > sec - 0.30
+                    && n.end_sec < sec + 0.12
+            })
         });
-        let continues = stems.notes.iter().any(|n| {
-            n.stem == mixless_protocol::StemKind::Vocals
-                && n.confidence >= 0.45
-                && n.start_sec < sec + 0.15
-                && n.end_sec > sec + 0.30
-        });
-        if ended && !continues && voice_active(t, sec + 0.15) < 0.35 {
-            return true;
+        if ended {
+            let continues = crate::level::evidence::with_vocal_index(t, |vi| {
+                vi.has_note_spanning(sec + 0.15, sec + 0.30)
+            })
+            .unwrap_or_else(|| {
+                stems.notes.iter().any(|n| {
+                    n.stem == mixless_protocol::StemKind::Vocals
+                        && n.confidence >= 0.45
+                        && n.start_sec < sec + 0.15
+                        && n.end_sec > sec + 0.30
+                })
+            });
+            if !continues && voice_active(t, sec + 0.15) < 0.35 {
+                return true;
+            }
         }
     }
     let mut mean = 0.;

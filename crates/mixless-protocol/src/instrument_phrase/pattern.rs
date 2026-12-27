@@ -1,11 +1,5 @@
-use super::{pulse, InstrumentBoundary, InstrumentBoundaryKind};
+use super::{pulse, pulse_with_hint, InstrumentBoundary, InstrumentBoundaryKind};
 use crate::{StemNote, TrackAnalysis};
-
-fn slice(notes: &[StemNote], start: f32, end: f32) -> &[StemNote] {
-    let lo = notes.partition_point(|n| n.start_sec < start);
-    let hi = notes.partition_point(|n| n.start_sec < end);
-    &notes[lo..hi]
-}
 
 // Match polyphonic notes one-to-one: duplicated harmonics cannot explain every
 // note in a different melody. Absolute pitches retain harmonic identity;
@@ -14,7 +8,14 @@ fn similarity(a: &[StemNote], b: &[StemNote], lag: f32, pulse: f32) -> f32 {
     if a.is_empty() || b.is_empty() {
         return 0.;
     }
-    let mut used = vec![false; b.len()];
+    let mut stack_used = [false; 64];
+    let mut heap_used = Vec::new();
+    let used: &mut [bool] = if b.len() <= stack_used.len() {
+        &mut stack_used[..b.len()]
+    } else {
+        heap_used.resize(b.len(), false);
+        &mut heap_used
+    };
     let mut matched = 0.;
     for n in a {
         let candidate = b
@@ -107,19 +108,44 @@ pub(super) fn supports_cycle(t: &TrackAnalysis, notes: &[StemNote], at: f32, per
         return false;
     };
     let tolerance = pulse * 0.15;
-    let a = slice(notes, at - 2. * period - tolerance, at - period - tolerance);
-    let b = slice(notes, at - period - tolerance, at - tolerance);
-    let c = slice(notes, at - tolerance, at + period - tolerance);
-    !a.is_empty()
-        && !b.is_empty()
-        && !c.is_empty()
-        && similarity(a, b, period, pulse).min(similarity(b, c, period, pulse)) >= 0.85
-        && !notes
-            .iter()
-            .any(|n| n.start_sec < at - tolerance && n.end_sec > at + pulse * 0.25)
+    let lo_a = notes.partition_point(|n| n.start_sec < at - 2. * period - tolerance);
+    let lo_b = notes.partition_point(|n| n.start_sec < at - period - tolerance);
+    let lo_c = notes.partition_point(|n| n.start_sec < at - tolerance);
+    let hi_c = notes.partition_point(|n| n.start_sec < at + period - tolerance);
+    if lo_a >= lo_b || lo_b >= lo_c || lo_c >= hi_c {
+        return false;
+    }
+    let a = &notes[lo_a..lo_b];
+    let b = &notes[lo_b..lo_c];
+    let c = &notes[lo_c..hi_c];
+    similarity(a, b, period, pulse) >= 0.85
+        && similarity(b, c, period, pulse) >= 0.85
+        && !notes[..lo_c].iter().any(|n| n.end_sec > at + pulse * 0.25)
 }
 
-pub(super) fn boundaries(t: &TrackAnalysis, notes: &[StemNote]) -> Vec<InstrumentBoundary> {
+pub(super) fn good_beat_prefix(t: &TrackAnalysis) -> Vec<u32> {
+    let s = &t.tempo;
+    let mut prefix = Vec::with_capacity(s.beats.len() + 1);
+    prefix.push(0);
+    let mut acc = 0u32;
+    for beat in 0..s.beats.len() {
+        let b = beat as f32;
+        let ok = s.segments.iter().enumerate().any(|(j, seg)| {
+            b >= seg.start_beat
+                && b < seg.end_beat
+                && s.pulse_confidence.get(j).copied().unwrap_or(seg.confidence) >= 0.65
+        });
+        acc += u32::from(ok);
+        prefix.push(acc);
+    }
+    prefix
+}
+
+pub(super) fn boundaries_with_beats(
+    t: &TrackAnalysis,
+    notes: &[StemNote],
+    good_beats: &[u32],
+) -> Vec<InstrumentBoundary> {
     // Each of the three disjoint cycles below needs at least three notes.
     // Most separated trajectories are short fragments, so reject them before
     // repeatedly walking the complete track clock for every fragment.
@@ -127,10 +153,13 @@ pub(super) fn boundaries(t: &TrackAnalysis, notes: &[StemNote]) -> Vec<Instrumen
         return vec![];
     }
     let mut result = vec![];
+    let mut beat_hint = 0usize;
     // Downbeats select the phase of a repeated motif. Recurrence alone is
     // equally true at every cyclic rotation and cannot locate its beginning.
     for (i, &at) in t.tempo.downbeats.iter().enumerate() {
-        let Some(pulse) = pulse(t, at) else { continue };
+        let Some(pulse) = pulse_with_hint(t, at, &mut beat_hint) else {
+            continue;
+        };
         for bars in [1, 2, 4, 8] {
             if i < bars * 2 || i + bars >= t.tempo.downbeats.len() {
                 continue;
@@ -148,44 +177,64 @@ pub(super) fn boundaries(t: &TrackAnalysis, notes: &[StemNote]) -> Vec<Instrumen
             {
                 continue;
             }
+            let tolerance = pulse * 0.15;
+            if notes[notes.len() - 3].start_sec < at - tolerance
+                || notes[2].start_sec >= b - tolerance
+            {
+                continue;
+            }
+            let lo_prev = notes.partition_point(|n| n.start_sec < a - tolerance);
+            let lo_mid = notes.partition_point(|n| n.start_sec < b - tolerance);
+            if lo_mid < lo_prev + 3 {
+                continue;
+            }
+            let lo_next = notes.partition_point(|n| n.start_sec < at - tolerance);
+            if lo_next < lo_mid + 3 {
+                continue;
+            }
+            let hi_next = notes.partition_point(|n| n.start_sec < c - tolerance);
+            if hi_next < lo_next + 3 {
+                continue;
+            }
             let s = &t.tempo;
             let first = s.beats.partition_point(|v| *v < a);
             let last = s.beats.partition_point(|v| *v < c);
             if first >= last
                 || last >= s.beats.len()
-                || !(first..last).all(|beat| {
-                    s.segments.iter().enumerate().any(|(j, seg)| {
-                        beat as f32 >= seg.start_beat
-                            && (beat as f32) < seg.end_beat
-                            && s.pulse_confidence.get(j).copied().unwrap_or(seg.confidence) >= 0.65
-                    })
-                })
+                || (good_beats[last] - good_beats[first]) as usize != last - first
             {
                 continue;
             }
-            let tolerance = pulse * 0.15;
-            let previous = slice(notes, a - tolerance, b - tolerance);
-            let middle = slice(notes, b - tolerance, at - tolerance);
-            let next = slice(notes, at - tolerance, c - tolerance);
-            if middle.len() < 3 || previous.len() < 3 || next.len() < 3 {
+            let previous = &notes[lo_prev..lo_mid];
+            let middle = &notes[lo_mid..lo_next];
+            let next = &notes[lo_next..hi_next];
+            let sim_ab = similarity(previous, middle, b - a, pulse);
+            if sim_ab < 0.85 {
                 continue;
             }
-            let similarity = similarity(previous, middle, b - a, pulse)
-                .min(similarity(middle, next, period, pulse));
-            let contour = contour_similarity(previous, middle, b - a, pulse)
-                .min(contour_similarity(middle, next, period, pulse));
-            if similarity < 0.85 || contour < 0.85 {
+            let sim_bc = similarity(middle, next, period, pulse);
+            if sim_bc < 0.85 {
                 continue;
             }
+            let con_ab = contour_similarity(previous, middle, b - a, pulse);
+            if con_ab < 0.85 {
+                continue;
+            }
+            let con_bc = contour_similarity(middle, next, period, pulse);
+            if con_bc < 0.85 {
+                continue;
+            }
+            let similarity = sim_ab.min(sim_bc);
+            let contour = con_ab.min(con_bc);
             // A new note group must actually begin on this cycle. Retain the
             // previous group's release separately, including its short tail.
             let attack = next[0].start_sec;
             let release = middle.iter().map(|n| n.end_sec).fold(0., f32::max);
             if (attack - at).abs() > tolerance
                 || release > attack + 0.25 * pulse
-                || notes
+                || notes[..lo_next]
                     .iter()
-                    .any(|n| n.start_sec < at - tolerance && n.end_sec > attack + 0.25 * pulse)
+                    .any(|n| n.end_sec > attack + 0.25 * pulse)
             {
                 continue;
             }

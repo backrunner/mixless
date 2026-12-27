@@ -294,25 +294,12 @@ fn reordered_queue_continues_from_the_armed_incoming_track() {
 #[test]
 #[ignore]
 fn audit_real_set_sequence() {
-    let db = std::env::var("MIXLESS_SET_AUDIT_DB").expect("SQLite backup path");
     let output = std::path::PathBuf::from(std::env::var("MIXLESS_SET_AUDIT_OUTPUT").unwrap());
     let playlist = std::env::var("MIXLESS_SET_AUDIT_PLAYLIST")
         .unwrap()
         .parse()
         .unwrap();
-    let (_dir, mut core, _) = super::super::tests::fixture();
-    let mutable = Arc::get_mut(&mut core).unwrap();
-    mutable.library = mixless_library::Library::open(
-        &std::fs::canonicalize(&db).expect("existing SQLite backup"),
-    )
-    .unwrap();
-    if let Ok(cache) = std::env::var("MIXLESS_SET_AUDIT_STEMS") {
-        mutable.stems = Some(mixless_stems::Processor::new(
-            output.join("models"),
-            cache.into(),
-            false,
-        ));
-    }
+    let (_dir, core) = replay::fixture();
     let tracks = core
         .library
         .playlist_tracks(mixless_protocol::PlaylistId(playlist))
@@ -412,19 +399,48 @@ fn audit_real_set_sequence() {
     );
     let analyses: Vec<_> = ids
         .iter()
-        .map(|id| crate::analysis::prepare(&core, *id).unwrap().analysis)
+        .map(|id| crate::analysis::prepare(&core, *id).unwrap())
         .collect();
-    let moves: Vec<_> = analyses.iter().zip(&plans).enumerate().map(|(i, (a, p))| {
-        let from = if i == 0 { 0. } else { plans[i-1].t_end_b };
-        let moves = mixless_mixplan::performance_moves(a, from, p.t_in_a, core.stems.is_some(), mixless_protocol::LiveMoves::Subtle);
-        serde_json::json!({"track": tracks[i].title, "moves": moves.iter().map(|m| serde_json::json!({"label":m.label,"start":m.start_sec,"end":m.end_sec,"nodes":m.curve.nodes})).collect::<Vec<_>>()})
-    }).collect();
+    let moves: Vec<_> = analyses
+        .iter()
+        .zip(&plans)
+        .enumerate()
+        .map(|(i, (track, p))| {
+            let from = if i == 0 { 0. } else { plans[i - 1].t_end_b };
+            let stems = if track.six {
+                stem_playback_ready(&core, track)
+            } else {
+                // Preserve the original four-stem audit fixture.
+                core.stems.is_some()
+            };
+            let moves = mixless_mixplan::performance_moves(
+                &track.analysis,
+                from,
+                p.t_in_a,
+                stems,
+                mixless_protocol::LiveMoves::Subtle,
+            );
+            let points = moves
+                .iter()
+                .map(|m| serde_json::json!({
+                    "label": m.label, "start": m.start_sec, "end": m.end_sec, "nodes": m.curve.nodes
+                }))
+                .collect::<Vec<_>>();
+            serde_json::json!({"track": tracks[i].title, "moves": points})
+        })
+        .collect();
     std::fs::create_dir_all(&output).unwrap();
     for (name, value) in [
         ("plans.json", serde_json::to_value(&plans).unwrap()),
         (
             "analyses.json",
-            serde_json::to_value(analyses.iter().map(|a| &**a).collect::<Vec<_>>()).unwrap(),
+            serde_json::to_value(
+                analyses
+                    .iter()
+                    .map(|a| a.analysis.as_ref())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ),
         (
             "paths.json",
@@ -435,6 +451,22 @@ fn audit_real_set_sequence() {
         std::fs::write(
             output.join(name),
             serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+    }
+    if replay::verify_audio() {
+        let renders: Vec<_> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, plan)| {
+                let result = replay::transition(&core, plan);
+                println!("Rendered transition {} of {}", i + 1, plans.len());
+                result
+            })
+            .collect();
+        std::fs::write(
+            output.join("renders.json"),
+            serde_json::to_vec_pretty(&renders).unwrap(),
         )
         .unwrap();
     }

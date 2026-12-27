@@ -245,6 +245,10 @@ pub struct MixPlan {
     /// Optional voice/drum/instrument envelopes; host uses these only with aligned PCM.
     #[serde(default)]
     pub stem_mix: Option<StemMix>,
+    /// Exclusive six-lane automation. Each envelope is an absolute mix
+    /// amount. Older plans keep their original four lanes and wire format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub six_stem_mix: Option<Box<SixStemMix>>,
     /// Human-readable stages corresponding to the actual control envelopes.
     #[serde(default)]
     pub stages: Vec<MixStage>,
@@ -391,6 +395,31 @@ pub struct StemMix {
     pub outgoing: [Polyline; 4],
     #[serde(deserialize_with = "crate::stems::four_lanes")]
     pub incoming: [Polyline; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SixStemMix {
+    pub outgoing: [Polyline; 6],
+    pub incoming: [Polyline; 6],
+}
+
+impl MixPlan {
+    pub fn stem_lines(&self, incoming: bool) -> Option<&[Polyline]> {
+        if let Some(mix) = &self.six_stem_mix {
+            return Some(if incoming {
+                &mix.incoming
+            } else {
+                &mix.outgoing
+            });
+        }
+        self.stem_mix.as_ref().map(|s| {
+            if incoming {
+                s.incoming.as_slice()
+            } else {
+                s.outgoing.as_slice()
+            }
+        })
+    }
 }
 
 /// Semitones a deck sounds away from its recording when it plays at `rate`

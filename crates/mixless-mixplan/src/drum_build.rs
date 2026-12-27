@@ -151,7 +151,9 @@ pub(crate) fn arrange(p: &mut MixPlan, ctx: &PlanContext<'_>, opts: &PlannerOpti
 }
 
 fn clear(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, start: f32, bars: f32) -> bool {
-    let (Some(m), Some(sa), Some(sb)) = (&p.stem_mix, &a.stems, &b.stems) else {
+    let (Some(outgoing), Some(incoming), Some(sa), Some(sb)) =
+        (p.stem_lines(false), p.stem_lines(true), &a.stems, &b.stems)
+    else {
         return false;
     };
     for j in 0..(bars * 32.) as usize {
@@ -163,15 +165,13 @@ fn clear(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, start: f32, bars: f3
             return false;
         };
         if p.lanes.xfader.sample(u) < -0.5
-            || m.incoming[1].sample(u) < 0.5
-            || x.vocal_activity * m.outgoing[0].sample(u) > 0.25
-            || y.vocal_activity * m.incoming[0].sample(u) > 0.25
+            || incoming[1].sample(u) < 0.5
+            || x.vocal_activity * outgoing[0].sample(u) > 0.25
+            || y.vocal_activity * incoming[0].sample(u) > 0.25
         {
             return false;
         }
-        if x.onset[1] * m.outgoing[1].sample(u) > 0.35
-            || y.onset[1] * m.incoming[1].sample(u) > 0.35
-        {
+        if x.onset[1] * outgoing[1].sample(u) > 0.35 || y.onset[1] * incoming[1].sample(u) > 0.35 {
             return false;
         }
     }
@@ -304,6 +304,24 @@ mod tests {
             },
         );
         p
+    }
+
+    #[test]
+    fn six_drum_fill_checks_the_active_vocal_and_drum_envelopes() {
+        let (a, mut b, mut p) = fixture(1.);
+        p.stem_mix = None;
+        p.six_stem_mix = Some(Box::new(crate::six::unity()));
+        assert!(clear(&p, &a, &b, 7., 0.5));
+        let m = p.six_stem_mix.as_mut().unwrap();
+        m.incoming[1] = Polyline::constant(0.);
+        assert!(!clear(&p, &a, &b, 7., 0.5));
+        p.six_stem_mix.as_mut().unwrap().incoming[1] = Polyline::constant(1.);
+        for f in &mut b.stems.as_mut().unwrap().frames {
+            f.vocal_activity = 1.;
+        }
+        assert!(!clear(&p, &a, &b, 7., 0.5));
+        p.six_stem_mix.as_mut().unwrap().incoming[0] = Polyline::constant(0.);
+        assert!(clear(&p, &a, &b, 7., 0.5));
     }
 
     #[test]

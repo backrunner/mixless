@@ -33,12 +33,17 @@ impl AppCore {
         use MidiTarget::*;
         let snapshot = self.engine.snapshot();
         let action = event.action;
+        if action.target.requires_six_stems() && !self.six_stems() {
+            return true;
+        }
+        if let Some((deck, stem)) = action.target.stem_lane()
+            && (!snapshot.deck(deck).stem_available(stem)
+                || self.controller_loading[deck.index()].load(Ordering::Acquire))
+        {
+            // Ignore unavailable performance input, never defer it until a track loads.
+            return true;
+        }
         match action.target {
-            Stem { deck, stem } if !snapshot.deck(deck).stem_available(stem) => {
-                // Consume disabled performance input instead of queuing it
-                // for the UI to replay after stems become ready.
-                return true;
-            }
             LoadSelected { deck } => {
                 self.controller_loading[deck.index()].store(true, Ordering::Release);
                 return false;
@@ -182,16 +187,11 @@ mod tests {
         let (_temp, core, _) = crate::automix::tests::fixture();
         for deck in [DeckId::A, DeckId::B] {
             let before = core.engine.snapshot().deck(deck).stem_gain;
-            for stem in [
-                mixless_protocol::StemKind::Vocals,
-                mixless_protocol::StemKind::Drums,
-                mixless_protocol::StemKind::Bass,
-                mixless_protocol::StemKind::Instruments,
-            ] {
-                assert!(core.apply_controller_event(event(
-                    MidiTarget::Stem { deck, stem },
-                    MidiValue::Normalized(0.)
-                )));
+            for target in MidiTarget::all()
+                .into_iter()
+                .filter(|target| target.stem_lane().is_some_and(|(d, _)| d == deck))
+            {
+                assert!(core.apply_controller_event(event(target, MidiValue::Normalized(0.))));
             }
             assert_eq!(core.engine.snapshot().deck(deck).stem_gain, before);
         }

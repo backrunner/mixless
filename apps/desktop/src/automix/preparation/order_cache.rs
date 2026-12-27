@@ -7,14 +7,23 @@ use sha2::{Digest, Sha256};
 pub(super) struct Stamp {
     content: u64,
     readiness: u64,
+    six: bool,
+    waiting_for_six: bool,
     live_moves: mixless_protocol::LiveMoves,
 }
 
 impl Stamp {
     pub(super) fn current(core: &AppCore) -> Self {
+        let six = core.six_stems();
         Self {
             content: core.analysis.content_revision.load(Ordering::Acquire),
-            readiness: core.analysis.revision.load(Ordering::Acquire),
+            readiness: if six {
+                core.analysis.readiness.load(Ordering::Acquire)
+            } else {
+                core.analysis.revision.load(Ordering::Acquire)
+            },
+            six,
+            waiting_for_six: six && core.settings.get().deep_analysis,
             live_moves: core.settings.get().live_moves,
         }
     }
@@ -87,16 +96,28 @@ fn fingerprint<'a>(
         earliest_outgoing_sec,
         outgoing_entry_sec,
         stem_playback,
+        six_stems,
         live_moves,
         recent_strategies: _,
         set_arc,
     } = options;
+    // Keep the legacy fingerprint byte-for-byte stable. Even a dry six-
+    // stem preview has its own namespace and version.
+    let (order_version, stem_version) = if *six_stems {
+        sink.0.update(b"mixless/six/");
+        (
+            mixless_mixplan::six::ORDER_VERSION,
+            mixless_stems::six::VERSION,
+        )
+    } else {
+        (order_version, mixless_stems::VERSION)
+    };
     serde_json::to_writer(
         &mut sink,
         &(
             analysis_version,
             order_version,
-            mixless_stems::VERSION,
+            stem_version,
             harmonic_key_shift,
             smooth,
             who_stretches,

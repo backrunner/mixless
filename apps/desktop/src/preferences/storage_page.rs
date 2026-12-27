@@ -27,12 +27,15 @@ impl Preferences {
     }
 
     fn clear_storage(&mut self, kind: ClearKind) {
+        let Some(model) = self.storage.as_ref().map(|r| r.model) else {
+            return;
+        };
         let core = self.core.clone();
         self.status = "Clearing...".into();
         self.error = false;
         self.start_job(move || {
             JobResult::StorageClear(
-                storage::clear(&core, kind)
+                storage::clear(&core, kind, model)
                     .and_then(|freed| storage::report(&core).map(|report| (freed, report))),
             )
         });
@@ -47,30 +50,36 @@ impl Preferences {
         self.error = false;
         self.confirm_clear = None;
         self.start_job(move || {
-            let result = core
-                .stems
-                .as_ref()
-                .ok_or_else(|| "Stem analysis is not available".to_string())
-                .and_then(|stems| {
-                    stems
-                        .prepare_models(
-                            &mut |progress| {
-                                if let mixless_stems::Progress::Downloading { model, percent } =
-                                    progress
-                                {
-                                    *progress_slot.lock().expect("model download progress") =
-                                        Some(format!("Downloading {model} ({percent}%)"));
-                                }
-                            },
-                            &|| {
-                                !core
-                                    .shutting_down
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                            },
-                        )
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|()| storage::report(&core));
+            let result = loop {
+                let Some(stems) = core.stem_processor() else {
+                    break Err("Stem analysis is not available".to_string());
+                };
+                let model = stems.model();
+                let result = stems.prepare_models(
+                    &mut |progress| {
+                        if let mixless_stems::Progress::Downloading { model, percent } = progress {
+                            *progress_slot.lock().expect("model download progress") =
+                                Some(format!("Downloading {model} ({percent}%)"));
+                        }
+                    },
+                    &|| {
+                        model == core.stem_model()
+                            && core.pending_stem_model().is_none()
+                            && !core
+                                .shutting_down
+                                .load(std::sync::atomic::Ordering::Acquire)
+                    },
+                );
+                match result {
+                    Err(mixless_stems::Error::Capacity(next))
+                        if core.lower_stem_model(model, next) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => break Err(error.to_string()),
+                    Ok(()) => break storage::report(&core),
+                }
+            };
             JobResult::ModelsDownload(result)
         });
     }
@@ -79,12 +88,15 @@ impl Preferences {
         let busy = self.job.is_some();
         let armed = self.confirm_clear == Some(ClearKind::Models);
         let supported = mixless_stems::inference_supported();
-        let bundled = self
-            .core
-            .stems
-            .as_ref()
-            .is_some_and(|s| s.has_bundled_models());
-        let ready = self.core.stems.as_ref().is_some_and(|s| s.models_ready());
+        let model = self.core.stem_model();
+        let processor = self.core.stems.as_ref().map(|p| p.select(model));
+        let bundled = processor.as_ref().is_some_and(|s| s.has_bundled_models());
+        let ready = processor.as_ref().is_some_and(|s| s.models_ready());
+        let title = if model.six() {
+            format!("{} and Basic Pitch", model.name())
+        } else {
+            "Analysis models".into()
+        };
         let downloading = self
             .model_download_progress
             .lock()
@@ -96,10 +108,17 @@ impl Preferences {
             "Separation requires Apple Silicon. Clear removes downloaded copies only.".into()
         } else if bundled {
             "Included in app. Clear removes downloaded copies only.".into()
+        } else if model.six() && (bytes > 0 || ready) {
+            if ready {
+                "Available offline. Clear removes all six-stem model downloads."
+            } else {
+                "Download this model or clear all six-stem model downloads."
+            }
+            .into()
         } else if ready {
             "Downloaded for offline use. Clear removes downloaded copies only.".into()
         } else {
-            "Not downloaded yet. Downloads on first stem analysis or on demand.".into()
+            "Download now or enable analysis in General.".into()
         };
         let can_download = supported && !bundled && !ready;
         div()
@@ -119,7 +138,15 @@ impl Preferences {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().child("Analysis models"))
+                    .child(div().child(title))
+                    .when(model.six(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::MUTED)
+                                .child("DeFormer is for noncommercial use only (CC BY-NC 4.0)."),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(11.))
@@ -287,7 +314,11 @@ impl Preferences {
                     self.storage_row(
                         "stems",
                         "Stem cache",
-                        "Separated vocals, drums and instruments",
+                        if self.core.six_stems() {
+                            "Six-stem audio"
+                        } else {
+                            "Four-stem audio"
+                        },
                         report.stems,
                         Some(ClearKind::Stems),
                         cx,
@@ -295,7 +326,11 @@ impl Preferences {
                     self.storage_row(
                         "analysis",
                         "Track analysis",
-                        "Beat grids, keys and song structure",
+                        if self.core.six_stems() {
+                            "Beat grids, keys and structure for six stems"
+                        } else {
+                            "Beat grids, keys and song structure"
+                        },
                         report.analysis,
                         Some(ClearKind::Analysis),
                         cx,

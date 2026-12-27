@@ -47,6 +47,10 @@ pub fn peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     relative::cached_peak_ranges(track, compute_peak_ranges)
 }
 
+pub fn with_peak_ranges<T>(track: &TrackAnalysis, f: impl FnOnce(&[(f32, f32)]) -> T) -> T {
+    relative::with_cached_peak_ranges(track, compute_peak_ranges, f)
+}
+
 fn compute_peak_ranges(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     let mut peaks: Vec<(f32, f32)> = Vec::new();
     if track.sections.len() < 2 {
@@ -266,6 +270,10 @@ pub fn peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     relative::cached_peak_units(track, compute_peak_units)
 }
 
+pub fn with_peak_units<T>(track: &TrackAnalysis, f: impl FnOnce(&[(f32, f32)]) -> T) -> T {
+    relative::with_cached_peak_units(track, compute_peak_units, f)
+}
+
 fn compute_peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     let bar = track.tempo.meter_num.max(1) as f32 * 60. / track.tempo.global_bpm.max(20.);
     let mut units = Vec::new();
@@ -296,6 +304,10 @@ fn compute_peak_units(track: &TrackAnalysis) -> Vec<(f32, f32)> {
 /// moment the track is waiting for.
 pub fn major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {
     relative::cached_major_peaks(track, compute_major_peaks)
+}
+
+pub fn with_major_peaks<T>(track: &TrackAnalysis, f: impl FnOnce(&[(f32, f32)]) -> T) -> T {
+    relative::with_cached_major_peaks(track, compute_major_peaks, f)
 }
 
 fn compute_major_peaks(track: &TrackAnalysis) -> Vec<(f32, f32)> {

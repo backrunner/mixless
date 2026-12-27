@@ -137,7 +137,8 @@ impl UiState {
         let core = self.core.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<_, String> {
-                let stems = core.stems.as_ref().ok_or("Stem cache unavailable")?;
+                let selected = core.stem_processor().ok_or("Stem cache unavailable")?;
+                let stems = &selected;
                 let active = || {
                     !cancel.load(Ordering::Acquire) && !core.shutting_down.load(Ordering::Acquire)
                 };

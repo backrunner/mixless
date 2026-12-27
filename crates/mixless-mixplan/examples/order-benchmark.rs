@@ -23,6 +23,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         &PlannerOptions {
             harmonic_key_shift: true,
             stem_playback: args.iter().any(|a| a == "--stems"),
+            six_stems: tracks
+                .first()
+                .and_then(|t| t.stems.as_ref())
+                .is_some_and(|s| s.six_lanes()),
             ..Default::default()
         },
         |done, _| {

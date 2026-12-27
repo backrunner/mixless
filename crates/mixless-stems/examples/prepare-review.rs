@@ -2,6 +2,8 @@
 //! prepare-review ANALYSES.json PATHS.json MODEL_DIR CACHE_DIR
 #[cfg(stems_ort)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first operation in main, before any worker threads.
+    unsafe { mixless_stems::disable_inference_telemetry() };
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 4 {
         return Err("Expected ANALYSES.json PATHS.json MODEL_DIR CACHE_DIR".into());

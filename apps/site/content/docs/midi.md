@@ -34,6 +34,8 @@ HID presets specify VID/PID, interface and Usage, report ID, field offset/width,
 
 Feedback rules write MIDI or HID output/feature reports from current application state. Repeated updates are deduplicated and sent at at most 30 Hz per rule. Reconnecting initializes the device and refreshes feedback. Disconnecting releases held controls. Audio performance controls run outside the display loop; library browsing and loading wake the application event loop in order.
 
+In the development build, select **6 stems** in General to map the rack. **Switch FX / Stems** changes only the assigned deck. Each stem has separate mix, mute and three-band EQ targets. A previous four-stem **OTHER** mapping controls Other, Keys and SFX together. Use **Other / Mix** for the remaining instruments alone. Returning to four stems keeps six-stem assignments saved and inactive.
+
 ## Community presets
 
 Import a community preset through **Manage → Import…**. The preview shows its author, version, license and device requirements. An adapter also lists its allowed output and feature reports. Import saves a separate copy; applying it to a device is a separate action. New versions do not replace an active preset automatically. Keep the previous copy to switch back.

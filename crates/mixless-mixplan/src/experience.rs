@@ -1,5 +1,5 @@
 //! Playback residence follows audible envelopes, not a muted deck's playhead.
-use mixless_protocol::MixPlan;
+use mixless_protocol::{MixPlan, TrackAnalysis};
 mod continuity;
 mod entry;
 pub(crate) use entry::ArrivalFloor;
@@ -14,19 +14,137 @@ pub(crate) use signal::Scope;
 #[path = "experience/tests.rs"]
 mod content_tests;
 
+#[derive(Clone, Copy, Default)]
+struct PlanEvalMemo {
+    identity: [usize; 3],
+    continuity: Option<Option<continuity::Continuity>>,
+    terminal_handoff: Option<bool>,
+    needs_repair: Option<bool>,
+    tonal_measure_4: Option<Option<(f32, f32, f32)>>,
+}
+
+thread_local! {
+    static CURRENT_EVAL: std::cell::Cell<Option<PlanEvalMemo>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn eval_identity(p: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis) -> [usize; 3] {
+    [
+        p as *const _ as usize,
+        a as *const _ as usize,
+        b as *const _ as usize,
+    ]
+}
+
+/// Share immutable post-plan measurements (`continuity`, `terminal_handoff`,
+/// `needs_repair`, quarter-bar tonal overlap, and `level::routed::Cache`) while
+/// `p`, `a`, and `b` are immutably borrowed.
+pub(crate) fn with_plan_eval<R>(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    f: impl FnOnce() -> R,
+) -> R {
+    let id = eval_identity(p, a, b);
+    if CURRENT_EVAL.with(|c| c.get().is_some_and(|m| m.identity == id)) {
+        return f();
+    }
+    struct EvalGuard(
+        Option<PlanEvalMemo>,
+        std::marker::PhantomData<(&'static (), std::rc::Rc<()>)>,
+    );
+    impl Drop for EvalGuard {
+        fn drop(&mut self) {
+            CURRENT_EVAL.with(|c| c.set(self.0.take()));
+        }
+    }
+    let prev = CURRENT_EVAL.with(|c| {
+        c.replace(Some(PlanEvalMemo {
+            identity: id,
+            ..Default::default()
+        }))
+    });
+    let _guard = EvalGuard(prev, std::marker::PhantomData);
+    crate::level::routed::with_plan_sources(p, a, b, None, f)
+}
+
+#[inline]
+fn cached_continuity(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+) -> Option<continuity::Continuity> {
+    let id = eval_identity(p, a, b);
+    if let Some(hit) = CURRENT_EVAL.with(|c| {
+        c.get()
+            .filter(|m| m.identity == id)
+            .and_then(|m| m.continuity)
+    }) {
+        return hit;
+    }
+    let computed = continuity(p, a, b);
+    CURRENT_EVAL.with(|c| {
+        if let Some(mut m) = c.get().filter(|m| m.identity == id) {
+            m.continuity = Some(computed);
+            c.set(Some(m));
+        }
+    });
+    computed
+}
+
+pub(crate) fn cached_tonal_measure_4(
+    p: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    compute: impl FnOnce() -> Option<(f32, f32, f32)>,
+) -> Option<(f32, f32, f32)> {
+    let id = eval_identity(p, a, b);
+    if let Some(hit) = CURRENT_EVAL.with(|c| {
+        c.get()
+            .filter(|m| m.identity == id)
+            .and_then(|m| m.tonal_measure_4)
+    }) {
+        return hit;
+    }
+    let computed = compute();
+    CURRENT_EVAL.with(|c| {
+        if let Some(mut m) = c.get().filter(|m| m.identity == id) {
+            m.tonal_measure_4 = Some(computed);
+            c.set(Some(m));
+        }
+    });
+    computed
+}
+
 pub(crate) fn terminal_handoff(
     p: &MixPlan,
     a: &mixless_protocol::TrackAnalysis,
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
-    let (exit, overlap, sung_takeover) = continuity(p, a, b).map_or_else(
+    let id = eval_identity(p, a, b);
+    if let Some(hit) = CURRENT_EVAL.with(|c| {
+        c.get()
+            .filter(|m| m.identity == id)
+            .and_then(|m| m.terminal_handoff)
+    }) {
+        return hit;
+    }
+    let (exit, overlap, sung_takeover) = cached_continuity(p, a, b).map_or_else(
         || (p.t_out_a, overlap_bars(p, a, b), false),
         |c| (c.last_out_sec, c.overlap_bars, c.sung_takeover),
     );
     let audible_end = crate::regime::audible_end_and_usual(a)
         .0
         .min(a.duration_sec);
-    !sung_takeover && exit >= (audible_end * 0.92).min(audible_end - 8.) && overlap < 4.
+    let result =
+        !sung_takeover && exit >= (audible_end * 0.92).min(audible_end - 8.) && overlap < 4.;
+    CURRENT_EVAL.with(|c| {
+        if let Some(mut m) = c.get().filter(|m| m.identity == id) {
+            m.terminal_handoff = Some(result);
+            c.set(Some(m));
+        }
+    });
+    result
 }
 
 /// The outgoing record has already faded away by the end of the plan: nothing
@@ -50,36 +168,41 @@ pub(crate) fn needs_repair(
     a: &mixless_protocol::TrackAnalysis,
     b: &mixless_protocol::TrackAnalysis,
 ) -> bool {
-    terminal_handoff(p, a, b)
+    let id = eval_identity(p, a, b);
+    if let Some(hit) = CURRENT_EVAL.with(|c| {
+        c.get()
+            .filter(|m| m.identity == id)
+            .and_then(|m| m.needs_repair)
+    }) {
+        return hit;
+    }
+    let result = terminal_handoff(p, a, b)
         || p.summary.as_ref().is_some_and(|s| {
             (s.length_bars as f32 - p.incoming_start_bar) < 2.
                 && s.strategy == mixless_protocol::StrategyId::DryCut
         })
-        || continuity(p, a, b).is_some_and(|c| {
+        || cached_continuity(p, a, b).is_some_and(|c| {
             c.longest_foreground_gap_bars >= 1.
                 || (c.foreground_gap_bars >= 1.
                     && minimum_bar_foreground_retention(p, a, b).is_some_and(|r| r < 0.25))
-        })
+        });
+    CURRENT_EVAL.with(|c| {
+        if let Some(mut m) = c.get().filter(|m| m.identity == id) {
+            m.needs_repair = Some(result);
+            c.set(Some(m));
+        }
+    });
+    result
 }
 
-fn gain(p: &MixPlan, incoming: bool, part: usize, u: f32) -> f32 {
+fn channel_gain(p: &MixPlan, incoming: bool, u: f32) -> f32 {
     let x = (p.lanes.xfader.sample(u) + 1.) * 0.5;
-    let (fader, level, stem) = if incoming {
-        (
-            x,
-            &p.lanes.gain_b,
-            p.stem_mix.as_ref().map(|s| &s.incoming[part]),
-        )
+    let (fader, level) = if incoming {
+        (x, &p.lanes.gain_b)
     } else {
-        (
-            1. - x,
-            &p.lanes.gain_a,
-            p.stem_mix.as_ref().map(|s| &s.outgoing[part]),
-        )
+        (1. - x, &p.lanes.gain_a)
     };
-    fader.clamp(0., 1.).sqrt()
-        * 10f32.powf(level.sample(u) / 20.)
-        * stem.map_or(1., |s| s.sample(u))
+    fader.clamp(0., 1.).sqrt() * 10f32.powf(level.sample(u) / 20.)
 }
 
 /// The same current-transition cost belongs in pruning, shortlists and order.
@@ -124,9 +247,13 @@ fn control_entry(p: &MixPlan) -> f32 {
     let count = (n * 16.).ceil() as usize;
     let last_hidden = (0..count).rev().find(|i| {
         let u = *i as f32 / 16.;
-        [0, 1, 2, 3]
-            .into_iter()
-            .any(|s| gain(p, true, s, u) < reference * 0.9)
+        let gain = channel_gain(p, true, u);
+        let hidden = |stem| gain * stem < reference * 0.9;
+        // Without source evidence we cannot discard an apparently idle lane.
+        p.stem_lines(true).map_or_else(
+            || hidden(1.),
+            |lines| lines.iter().any(|line| hidden(line.sample(u))),
+        )
     });
     last_hidden
         .map_or(p.t_in_b, |i| {
@@ -137,15 +264,34 @@ fn control_entry(p: &MixPlan) -> f32 {
 
 /// When the outgoing melodic foreground starts leaving, even if a residual
 /// voice or drum stem keeps the nominal transition running much longer.
-pub(crate) fn foreground_exit(p: &MixPlan) -> f32 {
+pub(crate) fn foreground_exit(p: &MixPlan, a: &TrackAnalysis) -> f32 {
+    use crate::cursor::PolylineCursor;
     let n = p.summary.as_ref().map_or(0., |s| s.length_bars as f32);
     if n < 1. {
         return p.t_out_a;
     }
-    let reference = gain(p, false, 2, 0.);
+    let mut xf_c = PolylineCursor::new(&p.lanes.xfader);
+    let mut ga_c = PolylineCursor::new(&p.lanes.gain_a);
+    let mut inst_c = p
+        .stem_lines(false)
+        .map(|lines| PolylineCursor::new(&lines[2]));
+    let mut backing_c = crate::six::signal::BackingCursor::new(p, false);
+    let mut gain = |u: f32| {
+        let x = (xf_c.sample(u) + 1.) * 0.5;
+        let ch = (1. - x).clamp(0., 1.).sqrt() * 10f32.powf(ga_c.sample(u) / 20.);
+        let backing = match inst_c.as_mut() {
+            Some(c) => {
+                let s = c.sample(u);
+                backing_c.sample(a, u, s)
+            }
+            None => 1.,
+        };
+        ch * backing
+    };
+    let reference = gain(0.);
     (0..=(n * 16.) as usize)
         .map(|i| i as f32 / 16.)
-        .find(|u| gain(p, false, 2, *u) < reference * 0.7)
+        .find(|u| gain(*u) < reference * 0.7)
         .map_or(p.t_out_a, |u| p.source_seconds_at(false, u))
 }
 
@@ -204,23 +350,34 @@ pub(crate) fn participation(
     let mut present = 0.;
     // A deck has exactly zero power on the flat, fully closed part of
     // the fader curve. Retain both interpolation brackets at its edges.
-    let span = &p.lanes.xfader.nodes;
     let mut first = 0;
     let mut last = (n * 8.) as usize;
-    if span.len() >= 2 {
-        if span[0].1 == -1. {
-            let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+    if let Some((neg1_end, pos1_start)) =
+        crate::level::routed::projection(p).and_then(|g| g.xf_flat_edges())
+    {
+        if let Some(edge) = neg1_end {
             first = (edge * 8.).floor() as usize;
         }
-        if span[span.len() - 1].1 == 1. {
-            let edge = span
-                .iter()
-                .rev()
-                .take_while(|v| v.1 == 1.)
-                .last()
-                .unwrap()
-                .0;
+        if let Some(edge) = pos1_start {
             last = last.min((edge * 8.).ceil() as usize);
+        }
+    } else {
+        let span = &p.lanes.xfader.nodes;
+        if span.len() >= 2 {
+            if span[0].1 == -1. {
+                let edge = span.iter().take_while(|v| v.1 == -1.).last().unwrap().0;
+                first = (edge * 8.).floor() as usize;
+            }
+            if span[span.len() - 1].1 == 1. {
+                let edge = span
+                    .iter()
+                    .rev()
+                    .take_while(|v| v.1 == 1.)
+                    .last()
+                    .unwrap()
+                    .0;
+                last = last.min((edge * 8.).ceil() as usize);
+            }
         }
     }
     for i in first..last {
@@ -282,8 +439,8 @@ pub(crate) fn genuine(p: &MixPlan, ctx: &crate::PlanContext<'_>) -> bool {
         return true;
     }
     let (sa, sb) = (p.outgoing_source.sample(u), p.incoming_source.sample(u));
-    let voice = p.stem_mix.as_ref().map_or(1., |s| {
-        s.outgoing[mixless_protocol::StemKind::Vocals.index()].sample(u)
+    let voice = p.stem_lines(false).map_or(1., |s| {
+        s[mixless_protocol::StemKind::Vocals.index()].sample(u)
     });
     (voice < 0.1 || crate::continuity::voice_released(a, sa))
         && !crate::drops::inside_peak(a, sa)
@@ -321,7 +478,16 @@ mod tests {
         };
         p.lanes.rate_a = Polyline::constant(1.);
         p.lanes.rate_b = Polyline::constant(1.);
-        assert!(foreground_exit(&p) > 121.);
+        let a = crate::tests::track(
+            1,
+            120.,
+            "8A",
+            mixless_protocol::SectionLabel::Outro,
+            64,
+            0.8,
+            0.2,
+        );
+        assert!(foreground_exit(&p, &a) > 121.);
         assert!(control_entry(&p) > 13.);
     }
 

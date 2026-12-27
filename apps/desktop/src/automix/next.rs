@@ -84,8 +84,8 @@ pub(super) fn stage(
                     }
                     let now = d.frame as f32 / d.src_sample_rate.max(1) as f32;
                     let lead = ((a.analysis.duration_sec - now) * 0.1).clamp(0.005, 0.75);
-                    let stem_playback = core.engine.four_stems_ready(outgoing)
-                        && core.engine.four_stems_ready(incoming);
+                    let stem_playback =
+                        a.deck_stems_ready(d) && b.deck_stems_ready(snap.deck(incoming));
                     let plan = pair::scheduled_pair(
                         core,
                         &a,

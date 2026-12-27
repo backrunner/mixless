@@ -21,6 +21,11 @@ metadata. Old float WAV manifests remain supported. A compressed package require
 a receiving version with compressed-cache support; older versions do not gain
 codec support merely by receiving a new package.
 
+## Six-stem verification
+
+See [DeFormer and six-stem verification](DEFORMER.md) for model selection,
+four-stem regressions, native inference and the deck and AutoMix measurements.
+
 ## Regression coverage
 
 - Exact frame counts, distinct stereo channels, headroom restoration and impulse

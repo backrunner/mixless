@@ -311,6 +311,7 @@ pub(super) fn rescue(ctx: &PlanContext<'_>, options: &PlannerOptions) -> Option<
                 let mut plan = MixPlan {
                     source_sample_rates: [a.sample_rate, b.sample_rate],
                     stem_mix: None,
+                    six_stem_mix: None,
                     stages,
                     summary: Some(MixPlanSummary {
                         pair: (a.track_id, b.track_id),

@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PortableTrack {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub six_stems: bool,
     pub track: Track,
     pub cues: Vec<Cue>,
     pub cue_version: Option<u32>,
@@ -94,47 +96,53 @@ impl Library {
     /// A single track's derived records are captured together, with a revision
     /// guard against edits after the membership snapshot.
     pub fn portable_track(&self, expected: &Track) -> Result<PortableTrack, LibraryError> {
+        self.portable_track_for(expected, false)
+    }
+
+    pub fn portable_track_for(
+        &self,
+        expected: &Track,
+        six: bool,
+    ) -> Result<PortableTrack, LibraryError> {
         let conn = self.conn.lock().expect("library mutex");
-        let track = conn.query_row("SELECT id,path,artwork_path,title,artist,album,duration_ms,isrc,bpm,key,camelot,analyzed,content_hash FROM tracks WHERE id=?1",
+        let mut track = conn.query_row("SELECT id,path,artwork_path,title,artist,album,duration_ms,isrc,bpm,key,camelot,analyzed,content_hash FROM tracks WHERE id=?1",
             [expected.id.0], row_to_track)?;
         if track.content_hash != expected.content_hash || track.path != expected.path {
             return Err(LibraryError::SourceChanged);
         }
         let analysis: Option<(u32, String)> = conn
             .query_row(
-                "SELECT version,payload FROM track_analysis WHERE track_id=?1 AND content_hash=?2",
+                if six{"SELECT version,payload FROM track_analysis_six WHERE track_id=?1 AND content_hash=?2"}else{"SELECT version,payload FROM track_analysis WHERE track_id=?1 AND content_hash=?2"},
                 params![track.id.0, track.content_hash],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let analysis = analysis
-            .map(|(version, payload)| serde_json::from_str(&payload).map(|a| (version, a)))
+            .map(|(version, payload)| super::six::decode(&payload, six).map(|a| (version, a)))
             .transpose()?;
+        if six {
+            if let Some((_, analysis)) = &analysis {
+                track.project_analysis(analysis);
+            } else {
+                track.analyzed = false;
+            }
+        }
         let waveform = conn.query_row("SELECT version,duration,payload FROM track_waveforms WHERE track_id=?1 AND content_hash=?2",
             params![track.id.0,track.content_hash], |r| Ok(PortableWaveform { version:r.get(0)?,duration:r.get(1)?,payload:r.get(2)? })).optional()?;
         let cue_version = conn
             .query_row(
-                "SELECT version FROM cue_versions WHERE track_id=?1",
+                if six {
+                    "SELECT version FROM cue_versions_six WHERE track_id=?1"
+                } else {
+                    "SELECT version FROM cue_versions WHERE track_id=?1"
+                },
                 [track.id.0],
                 |r| r.get(0),
             )
             .optional()?;
-        let cues = conn
-            .prepare("SELECT idx,frame,kind,user_set FROM cues WHERE track_id=?1 ORDER BY idx")?
-            .query_map([track.id.0], |r| {
-                Ok(Cue {
-                    index: r.get(0)?,
-                    frame: r.get::<_, i64>(1)? as u64,
-                    kind: match r.get::<_, String>(2)?.as_str() {
-                        "in" => CueKind::In,
-                        "out" => CueKind::Out,
-                        _ => CueKind::Hot,
-                    },
-                    user_set: r.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let cues = cues::read(&conn, track.id, six)?;
         Ok(PortableTrack {
+            six_stems: six,
             track,
             cues,
             cue_version,
@@ -177,18 +185,62 @@ impl Library {
                     )?;
                     id
                 };
-                tx.execute("UPDATE tracks SET path=?2,artwork_path=?3,title=?4,artist=?5,album=?6,duration_ms=?7,isrc=?8,bpm=?9,key=?10,camelot=?11,analyzed=?12,content_hash=?13,mtime=0 WHERE id=?1",
+                let six = record.six_stems;
+                let changed: bool = tx.query_row(
+                    "SELECT content_hash!=?2 FROM tracks WHERE id=?1",
+                    params![id, t.content_hash],
+                    |r| r.get(0),
+                )?;
+                if six {
+                    // An imported six-stem package may refer to a source
+                    // already prepared by four. Never replace that analysis.
+                    tx.execute("UPDATE tracks SET path=?2,artwork_path=?3,title=?4,artist=?5,album=?6,duration_ms=?7,isrc=?8,
+                        bpm=CASE WHEN NOT ?9 THEN bpm END,key=CASE WHEN NOT ?9 THEN key END,
+                        camelot=CASE WHEN NOT ?9 THEN camelot END,analyzed=analyzed AND NOT ?9,
+                        content_hash=?10,mtime=0 WHERE id=?1",
+                        params![id,t.path,t.artwork_path.as_deref().unwrap_or(""),t.title,t.artist,t.album,t.duration_ms,t.isrc,changed,t.content_hash])?;
+                } else {
+                    tx.execute("UPDATE tracks SET path=?2,artwork_path=?3,title=?4,artist=?5,album=?6,duration_ms=?7,isrc=?8,bpm=?9,key=?10,camelot=?11,analyzed=?12,content_hash=?13,mtime=0 WHERE id=?1",
                 params![id,t.path,t.artwork_path.as_deref().unwrap_or(""),t.title,t.artist,t.album,t.duration_ms,t.isrc,t.bpm,t.key,t.camelot,record.analysis.is_some(),t.content_hash])?;
-                for table in ["track_analysis", "track_waveforms", "cues", "cue_versions"] {
+                }
+                let (table, other) = if six {
+                    ("track_analysis_six", "track_analysis")
+                } else {
+                    ("track_analysis", "track_analysis_six")
+                };
+                tx.execute(
+                    &format!("DELETE FROM {other} WHERE track_id=?1 AND content_hash!=?2"),
+                    params![id, t.content_hash],
+                )?;
+                if !six || changed {
+                    tx.execute("DELETE FROM cue_versions WHERE track_id=?1", [id])?;
+                    tx.execute("DELETE FROM cues WHERE track_id=?1", [id])?;
+                } else {
+                    tx.execute("DELETE FROM cues WHERE track_id=?1 AND user_set=1", [id])?;
+                }
+                if six || changed {
+                    tx.execute("DELETE FROM cue_versions_six WHERE track_id=?1", [id])?;
+                }
+                for table in [table, "track_waveforms"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE track_id=?1"), [id])?;
                 }
                 if let Some((version, analysis)) = &mut record.analysis {
                     analysis.track_id = TrackId(id);
                     analysis.waveform_path = None;
-                    tx.execute("INSERT INTO track_analysis(track_id,content_hash,version,payload) VALUES(?1,?2,?3,?4)", params![id,t.content_hash,*version,serde_json::to_string(analysis)?])?;
+                    tx.execute(&format!("INSERT INTO {table}(track_id,content_hash,version,payload) VALUES(?1,?2,?3,?4)"), params![id,t.content_hash,*version,super::six::encode(analysis, six)?])?;
                 }
                 if let Some(w) = record.waveform {
                     tx.execute("INSERT INTO track_waveforms(track_id,content_hash,version,duration,payload) VALUES(?1,?2,?3,?4,?5)", params![id,t.content_hash,w.version,w.duration,w.payload])?;
+                }
+                if let Some(v) = record.cue_version {
+                    tx.execute(
+                        if six {
+                            "INSERT INTO cue_versions_six(track_id,version) VALUES(?1,?2)"
+                        } else {
+                            "INSERT INTO cue_versions(track_id,version) VALUES(?1,?2)"
+                        },
+                        params![id, v],
+                    )?;
                 }
                 for c in record.cues {
                     if c.index >= 8 || c.frame > i64::MAX as u64 {
@@ -199,16 +251,17 @@ impl Library {
                         CueKind::In => "in",
                         CueKind::Out => "out",
                     };
-                    tx.execute(
-                        "INSERT INTO cues(track_id,idx,frame,kind,user_set) VALUES(?1,?2,?3,?4,?5)",
-                        params![id, c.index, c.frame as i64, kind, c.user_set],
-                    )?;
-                }
-                if let Some(v) = record.cue_version {
-                    tx.execute(
-                        "INSERT INTO cue_versions(track_id,version) VALUES(?1,?2)",
-                        params![id, v],
-                    )?;
+                    if six && !c.user_set {
+                        if record.cue_version.is_some() {
+                            tx.execute(
+                                "INSERT INTO cues_six(track_id,idx,frame,kind) VALUES(?1,?2,?3,?4)",
+                                params![id, c.index, c.frame as i64, kind],
+                            )?;
+                        }
+                    } else {
+                        tx.execute("INSERT OR REPLACE INTO cues(track_id,idx,frame,kind,user_set) VALUES(?1,?2,?3,?4,?5)",
+                            params![id,c.index,c.frame as i64,kind,c.user_set])?;
+                    }
                 }
                 ids.insert(source_id, TrackId(id));
             }

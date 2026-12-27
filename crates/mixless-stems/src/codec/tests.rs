@@ -7,21 +7,17 @@ use std::path::Path;
 fn generate_portable_fixtures() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mixless-pack/src/fixtures");
     std::fs::create_dir_all(&dir).unwrap();
-    for format in [StorageFormat::Flac, StorageFormat::Mp3] {
-        write(
-            &dir.join(format!("stem.{}", format.extension())),
-            &vec![0.05; 8820],
-            format,
-            &|| true,
-        )
-        .unwrap();
+    for (name, format) in [
+        ("stem.flac", StorageFormat::Flac),
+        ("stem.mp3", StorageFormat::Mp3),
+    ] {
+        write(&dir.join(name), &vec![0.05; 8820], format, &|| true).unwrap();
     }
 }
 
 #[test]
 fn formats_preserve_frames_channels_headroom_and_transient_positions() {
     let root = tempfile::tempdir().unwrap();
-    // Non-MP3-block-aligned length, distinct channels and impulses near both ends.
     let frames = 44100 * 2 + 317;
     let mut pcm = vec![0.; frames * 2];
     let positions = [101, 43109, frames - 151];
@@ -32,10 +28,6 @@ fn formats_preserve_frames_channels_headroom_and_transient_positions() {
     for format in [StorageFormat::Wav, StorageFormat::Flac, StorageFormat::Mp3] {
         let path = root.path().join(format!("test.{}", format.extension()));
         let gain = write(&path, &pcm, format, &|| true).unwrap();
-        if let Some(dir) = std::env::var_os("MIXLESS_CODEC_FIXTURE") {
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::copy(&path, Path::new(&dir).join(path.file_name().unwrap())).unwrap();
-        }
         let decoded = read(&path, format, frames as u64, gain, &|| true)
             .unwrap_or_else(|e| panic!("{format:?}: {e}"));
         assert_eq!(decoded.len(), pcm.len());
@@ -58,10 +50,30 @@ fn formats_preserve_frames_channels_headroom_and_transient_positions() {
             );
         }
     }
+
+    // Solid QuaAudio bank preserves exact headroom, transients and representable samples.
+    let bank = root.path().join("stems.qaab");
+    let sources = [("vocals", pcm.as_slice()), ("drums", pcm.as_slice())];
+    let (gains, bytes, hash) =
+        quaaudio::write_bank(&bank, &sources, frames as u64, &|| true).unwrap();
+    quaaudio::probe_bank(&bank, &["vocals", "drums"], frames as u64).unwrap();
+    let decoded = quaaudio::read_bank(
+        &bank,
+        &["vocals", "drums"],
+        frames as u64,
+        &gains,
+        bytes,
+        &hash,
+        false,
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(decoded[0], pcm);
+    assert_eq!(decoded[1], pcm);
 }
 
 #[test]
-fn flac_rounding_is_bounded_and_mp3_retains_signal_at_320_kbps() {
+fn lossless_24bit_rounding_is_bounded_and_mp3_retains_signal_at_320_kbps() {
     let root = tempfile::tempdir().unwrap();
     let frames = 44100 * 3 + 991;
     let pcm: Vec<_> = (0..frames)
@@ -103,6 +115,32 @@ fn flac_rounding_is_bounded_and_mp3_retains_signal_at_320_kbps() {
             );
         }
     }
+
+    let bank_path = root.path().join("stems.qaab");
+    let (gains, bytes, hash) = quaaudio::write_bank(
+        &bank_path,
+        &[("vocals", pcm.as_slice())],
+        frames as u64,
+        &|| true,
+    )
+    .unwrap();
+    let qaab_decoded = quaaudio::read_bank_one(
+        &bank_path,
+        "vocals",
+        frames as u64,
+        gains[0],
+        bytes,
+        &hash,
+        false,
+        &|| true,
+    )
+    .unwrap();
+    let qaab_peak = pcm
+        .iter()
+        .zip(&qaab_decoded)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(qaab_peak <= gains[0] / 16777216.);
 }
 
 #[test]
@@ -120,6 +158,46 @@ fn silence_short_final_blocks_and_cancellation_are_supported() {
                 Err(Error::Cancelled)
             ));
         }
+    }
+    for frames in [1, 47, 1152, 1153, 4096, 8192] {
+        let bank = root.path().join("silence.qaab");
+        let silence = vec![0.; frames * 2];
+        let (gains, bytes, hash) = quaaudio::write_bank(
+            &bank,
+            &[
+                ("vocals", silence.as_slice()),
+                ("drums", silence.as_slice()),
+            ],
+            frames as u64,
+            &|| true,
+        )
+        .unwrap();
+        let decoded = quaaudio::read_bank(
+            &bank,
+            &["vocals", "drums"],
+            frames as u64,
+            &gains,
+            bytes,
+            &hash,
+            false,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(decoded[0], silence);
+        assert_eq!(decoded[1], silence);
+        assert!(matches!(
+            quaaudio::read_bank(
+                &bank,
+                &["vocals", "drums"],
+                frames as u64,
+                &gains,
+                bytes,
+                &hash,
+                false,
+                &|| false,
+            ),
+            Err(Error::Cancelled)
+        ));
     }
 }
 

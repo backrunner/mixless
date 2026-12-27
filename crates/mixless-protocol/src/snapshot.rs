@@ -24,6 +24,24 @@ pub struct DeckSnapshot {
         deserialize_with = "crate::stems::four_lanes"
     )]
     pub stem_gain: [f32; 4],
+    /// Keys and SFX are separate so the original wire format and the
+    /// four-stem controls always have the same four gains.
+    #[serde(
+        default = "default_extra_gain",
+        skip_serializing_if = "extra_gain_is_unity"
+    )]
+    pub extra_stem_gain: [f32; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub six_stems_ready: bool,
+    /// The source actually attached to the deck, independent of what the
+    /// current machine could separate next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub six_stem_model: Option<crate::StemModel>,
+    #[serde(default, skip_serializing_if = "no_stem_mutes")]
+    pub stem_muted: [bool; 6],
+    /// Per-source low, mid and high, in dB.
+    #[serde(default, skip_serializing_if = "flat_stem_eq")]
+    pub stem_eq_db: [[f32; 3]; 6],
     pub track_id: Option<TrackId>,
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -108,10 +126,31 @@ pub struct DeckSnapshot {
 }
 
 impl DeckSnapshot {
+    pub fn stem_levels(&self) -> [f32; 6] {
+        let [v, d, o, b] = self.stem_gain;
+        let [k, s] = self.extra_stem_gain;
+        [v, d, o, b, k, s]
+    }
+
+    pub fn all_stems_closed(&self) -> bool {
+        if !self.six_stems_ready {
+            return self.stems_ready && self.stem_gain.iter().all(|gain| *gain <= 0.001);
+        }
+        self.stem_levels()
+            .iter()
+            .zip(self.stem_muted)
+            .all(|(&gain, muted)| muted || gain <= 0.001)
+    }
+
     /// A stem gain is usable only after its playback audio has been attached.
     /// Legacy three-lane caches do not provide an independent bass stem.
     pub fn stem_available(&self, stem: StemKind) -> bool {
-        self.stems_ready && (stem != StemKind::Bass || self.bass_ready)
+        self.stems_ready
+            && match stem {
+                StemKind::Bass => self.bass_ready,
+                StemKind::Keys | StemKind::Sfx => self.six_stems_ready,
+                _ => true,
+            }
     }
 
     /// Current deck GAIN target, including temporary AutoMix compensation.
@@ -139,6 +178,11 @@ impl Default for DeckSnapshot {
             stems_ready: false,
             bass_ready: false,
             stem_gain: [1.; 4],
+            extra_stem_gain: default_extra_gain(),
+            six_stems_ready: false,
+            six_stem_model: None,
+            stem_muted: [false; 6],
+            stem_eq_db: [[0.; 3]; 6],
             track_id: None,
             title: None,
             artist: None,
@@ -197,6 +241,22 @@ impl Default for DeckSnapshot {
 
 fn default_stem_gain() -> [f32; 4] {
     [1.; 4]
+}
+
+fn default_extra_gain() -> [f32; 2] {
+    [1.; 2]
+}
+
+fn extra_gain_is_unity(gains: &[f32; 2]) -> bool {
+    *gains == default_extra_gain()
+}
+
+fn no_stem_mutes(mutes: &[bool; 6]) -> bool {
+    !mutes.iter().any(|v| *v)
+}
+
+fn flat_stem_eq(eq: &[[f32; 3]; 6]) -> bool {
+    *eq == [[0.; 3]; 6]
 }
 
 fn default_cue_kinds() -> [CueKind; 8] {
@@ -322,6 +382,42 @@ fn default_resonance_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_stem_wire_and_mute_detection_do_not_depend_on_extra_controls() {
+        let mut deck = DeckSnapshot {
+            stems_ready: true,
+            bass_ready: true,
+            stem_gain: [0.; 4],
+            ..DeckSnapshot::default()
+        };
+        assert!(deck.all_stems_closed());
+        let mut wire = serde_json::to_value(&deck).unwrap();
+        assert_eq!(wire["stem_gain"], serde_json::json!([0.0, 0.0, 0.0, 0.0]));
+        for key in [
+            "extra_stem_gain",
+            "six_stems_ready",
+            "six_stem_model",
+            "stem_eq_db",
+            "stem_muted",
+        ] {
+            assert!(wire.get(key).is_none(), "{key}");
+        }
+        wire["stem_gain"] = serde_json::json!([0.5, 0., 0.25]);
+        let legacy: DeckSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(legacy.stem_gain, [0.5, 0., 0.25, 0.25]);
+        deck.six_stems_ready = true;
+        assert!(!deck.all_stems_closed());
+        deck.extra_stem_gain = [0., 0.5];
+        deck.stem_muted[5] = true;
+        deck.stem_eq_db[4][2] = -2.;
+        assert!(deck.all_stems_closed());
+        let decoded: DeckSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&deck).unwrap()).unwrap();
+        assert!(decoded.all_stems_closed());
+        assert_eq!(decoded.stem_levels(), [0., 0., 0., 0., 0., 0.5]);
+        assert_eq!(decoded.stem_eq_db[4][2], -2.);
+    }
 
     #[test]
     fn effective_deck_gain_combines_manual_and_auto_with_the_audio_limit() {

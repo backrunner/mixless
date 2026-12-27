@@ -2,13 +2,13 @@
 //! departures. A new merit floor still evaluates them in the original order.
 use super::CURRENT;
 use crate::{
-    composition::{Schedules, SourceWindow},
+    composition::{FxHashMap, FxHashSet, FxHasher, Schedules, SourceWindow},
     PlanContext,
 };
 use mixless_protocol::MixPlan;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::VecDeque,
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
 };
 
@@ -18,7 +18,7 @@ type GridKey = (usize, [u32; 4]);
 
 #[derive(Default)]
 struct SourceWindows {
-    entries: HashMap<GridKey, Entry>,
+    entries: FxHashMap<GridKey, Entry>,
     fifo: VecDeque<GridKey>,
     bytes: usize,
 }
@@ -106,8 +106,8 @@ pub(super) struct Cache {
 
 #[derive(Default)]
 struct Shard {
-    entries: HashMap<Blend, Schedules>,
-    impossible: HashSet<Geometry>,
+    entries: FxHashMap<Blend, Schedules>,
+    impossible: FxHashSet<Geometry>,
     fifo: VecDeque<Blend>,
     bytes: usize,
 }
@@ -133,7 +133,7 @@ impl Shard {
 
 impl Cache {
     fn shard(&self, key: &Blend) -> &Mutex<Shard> {
-        let mut hash = DefaultHasher::new();
+        let mut hash = FxHasher::default();
         key.geometry.hash(&mut hash);
         &self.shards[hash.finish() as usize % self.shards.len()]
     }
@@ -200,7 +200,7 @@ impl Blend {
             let get = |track: usize, grid: [u32; 4], analysis, source| {
                 shared.tracks.get(&track)?;
                 let key = (track, grid);
-                let mut hash = DefaultHasher::new();
+                let mut hash = FxHasher::default();
                 key.hash(&mut hash);
                 let shard = &shared.blends.windows[hash.finish() as usize % WINDOW_SHARDS];
                 Some(shard.lock().unwrap().get(key, budget, || {
@@ -222,6 +222,47 @@ impl Blend {
                     &plan.incoming_source,
                 )?,
             ])
+        })
+    }
+
+    /// Fast pre-integration check for geometries already proven to have no
+    /// feasible part schedule (independent of playback rate / clock).
+    pub(crate) fn is_impossible(
+        ctx: &PlanContext<'_>,
+        grid: [f32; 5],
+        handoff: f32,
+        tonality: crate::score::Tonality,
+        incoming_varispeed: bool,
+        has_loops: bool,
+        incoming_start_bar: f32,
+    ) -> bool {
+        if cfg!(feature = "trace")
+            || ctx.cues_out.iter().chain(ctx.cues_in).any(|c| c.user_set)
+            || incoming_varispeed
+            || has_loops
+            || incoming_start_bar != 0.
+        {
+            return false;
+        }
+        let geometry = Geometry {
+            tracks: [
+                ctx.outgoing as *const _ as usize,
+                ctx.incoming as *const _ as usize,
+            ],
+            grid: grid.map(f32::to_bits),
+            handoff: handoff.to_bits(),
+            tonality: tonality as u8,
+        };
+        let mut hash = FxHasher::default();
+        geometry.hash(&mut hash);
+        CURRENT.with(|c| {
+            let active = c.borrow();
+            let Some(shared) = active.as_ref() else {
+                return false;
+            };
+            let shard = &shared.blends.shards[hash.finish() as usize % shared.blends.shards.len()];
+            let found = shard.lock().unwrap().impossible.contains(&geometry);
+            found
         })
     }
 

@@ -41,7 +41,7 @@ fn collision(p: &MixPlan, ctx: &PlanContext<'_>, n: f32) -> Option<f32> {
         notes
             .iter()
             .filter(|note| {
-                note.stem == kind
+                note.stem.tonal_part() == kind
                     && note.confidence >= 0.42
                     && (kind != StemKind::Instruments || note.midi >= 60)
                     && note.start_sec < end

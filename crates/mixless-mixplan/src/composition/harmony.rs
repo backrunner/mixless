@@ -130,9 +130,12 @@ fn sounding(notes: &mut &[StemNote], sec: f32, pc: usize) -> [bool; 4] {
         if n.end_sec > sec
             && n.confidence >= 0.45
             && n.midi as usize % 12 == pc
-            && matches!(n.stem, StemKind::Instruments | StemKind::Vocals)
+            && matches!(
+                n.stem.tonal_part(),
+                StemKind::Instruments | StemKind::Vocals
+            )
         {
-            active[n.stem.index()] = true;
+            active[n.stem.tonal_part().index()] = true;
         }
     }
     active

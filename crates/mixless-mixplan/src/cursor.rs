@@ -2,6 +2,24 @@
 //! interpolation bits while replacing repeated binary searches with O(1) scans.
 use mixless_protocol::Polyline;
 
+#[inline(always)]
+pub(crate) fn exp_ln_20() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 20.0f32.ln().exp())
+}
+
+#[inline(always)]
+pub(crate) fn exp_ln_250() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 250.0f32.ln().exp())
+}
+
+#[inline(always)]
+pub(crate) fn exp_ln_20k() -> f32 {
+    static VAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| 20000.0f32.ln().exp())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PolylineCursor<'a> {
     nodes: &'a [(f32, f32)],
@@ -39,20 +57,23 @@ impl<'a> PolylineCursor<'a> {
         self.next
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sample(&mut self, bar: f32) -> f32 {
         let len = self.nodes.len();
         if len == 0 {
             return 0.0;
         }
         let (first, value) = self.nodes[0];
-        if len == 1 || bar <= first {
+        if len == 1 || bar <= first || (len == 2 && value.to_bits() == self.nodes[1].1.to_bits()) {
             return value;
         }
         let next = self.locate(bar);
         if next > 0 && next < len {
             let (a, x) = self.nodes[next - 1];
             let (b, y) = self.nodes[next];
+            if x.to_bits() == y.to_bits() || (bar == a && x != 0.0 && a < b) {
+                return x;
+            }
             let t = ((bar - a) / (b - a)).clamp(0.0, 1.0);
             return x + t * (y - x);
         }
@@ -74,12 +95,13 @@ impl<'a> PolylineCursor<'a> {
             let (a, x) = self.nodes[next - 1];
             let (b, y) = self.nodes[next];
             if x == 20.0 && y == 20.0 {
-                static EXP_LN_20: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-                return *EXP_LN_20.get_or_init(|| 20.0f32.ln().exp());
+                return exp_ln_20();
             }
             if x == 20000.0 && y == 20000.0 {
-                static EXP_LN_20K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-                return *EXP_LN_20K.get_or_init(|| 20000.0f32.ln().exp());
+                return exp_ln_20k();
+            }
+            if x == 250.0 && y == 250.0 {
+                return exp_ln_250();
             }
             let t = ((bar - a) / (b - a)).clamp(0.0, 1.0);
             return (x.max(1.0).ln() + t * (y.max(1.0).ln() - x.max(1.0).ln())).exp();
@@ -210,6 +232,56 @@ pub(crate) fn sample_shared(
         }
     }
     sample_with_hint(line, hint, bar)
+}
+
+#[inline]
+pub(crate) fn source_seconds_with_cursor(
+    p: &mixless_protocol::MixPlan,
+    incoming: bool,
+    u: f32,
+    cursor: &mut PolylineCursor<'_>,
+) -> f32 {
+    let (source, op) = if incoming {
+        (&p.incoming_source, &p.lanes.loop_b)
+    } else {
+        (&p.outgoing_source, &p.lanes.loop_a)
+    };
+    let sr = p.source_sample_rates[usize::from(incoming)];
+    if let Some(&(last, _)) = source.nodes.last() {
+        if u <= last
+            && !op
+                .as_ref()
+                .is_some_and(|o| sr > 0 && o.length_src_frames > 0)
+        {
+            return cursor.sample(u);
+        }
+    }
+    p.source_seconds_at(incoming, u)
+}
+
+#[inline]
+pub(crate) fn source_seconds_with_hint(
+    p: &mixless_protocol::MixPlan,
+    incoming: bool,
+    u: f32,
+    hint: &mut usize,
+) -> f32 {
+    let (source, op) = if incoming {
+        (&p.incoming_source, &p.lanes.loop_b)
+    } else {
+        (&p.outgoing_source, &p.lanes.loop_a)
+    };
+    let sr = p.source_sample_rates[usize::from(incoming)];
+    if let Some(&(last, _)) = source.nodes.last() {
+        if u <= last
+            && !op
+                .as_ref()
+                .is_some_and(|o| sr > 0 && o.length_src_frames > 0)
+        {
+            return sample_with_hint(source, hint, u);
+        }
+    }
+    p.source_seconds_at(incoming, u)
 }
 
 #[cfg(test)]

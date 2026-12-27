@@ -2,6 +2,9 @@
 
 pub(crate) mod activity;
 mod bar;
+pub(crate) mod rack;
+mod stems;
+pub(crate) use stems::name as stem_name;
 mod editor;
 mod params;
 

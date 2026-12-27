@@ -23,7 +23,7 @@ impl EnginePerformanceLane {
         match self {
             Self::Filter => 1 << 0,
             Self::Stem(stem) => 1 << (1 + stem.index()),
-            Self::Eq(band) => 1 << (5 + band.index()),
+            Self::Eq(band) => 1 << (7 + band.index()),
         }
     }
 
@@ -42,9 +42,11 @@ impl EnginePerformanceLane {
             2 => Some(Self::Stem(StemKind::Drums)),
             3 => Some(Self::Stem(StemKind::Instruments)),
             4 => Some(Self::Stem(StemKind::Bass)),
-            5 => Some(Self::Eq(EqBand::Low)),
-            6 => Some(Self::Eq(EqBand::Mid)),
-            7 => Some(Self::Eq(EqBand::High)),
+            5 => Some(Self::Stem(StemKind::Keys)),
+            6 => Some(Self::Stem(StemKind::Sfx)),
+            7 => Some(Self::Eq(EqBand::Low)),
+            8 => Some(Self::Eq(EqBand::Mid)),
+            9 => Some(Self::Eq(EqBand::High)),
             _ => None,
         }
     }
@@ -91,7 +93,13 @@ impl PerfShared {
             Command::SetChannelFilter { deck, .. } | Command::SetFilter { deck, .. } => {
                 (deck, EnginePerformanceLane::Filter.bit())
             }
-            Command::SetStemGain { deck, stem, .. } => {
+            Command::SetStemBacking { deck, .. } => (
+                deck,
+                [StemKind::Instruments, StemKind::Keys, StemKind::Sfx]
+                    .into_iter()
+                    .fold(0, |m, s| m | EnginePerformanceLane::Stem(s).bit()),
+            ),
+            Command::SetStemGain { deck, stem, .. } | Command::SetStemMuted { deck, stem, .. } => {
                 (deck, EnginePerformanceLane::Stem(stem).bit())
             }
             Command::SetEq { deck, band, .. } | Command::SetEqKill { deck, band, .. } => {
@@ -130,7 +138,7 @@ fn write_lane(slot: &DeckSlot, lane: EnginePerformanceLane, value: f32) {
 }
 
 fn restore_lanes(slot: &DeckSlot, mask: u32) {
-    for bit_index in 0..8 {
+    for bit_index in 0..10 {
         if mask & (1 << bit_index) != 0 {
             if let Some(lane) = EnginePerformanceLane::from_bit(bit_index) {
                 write_lane(slot, lane, lane.neutral());

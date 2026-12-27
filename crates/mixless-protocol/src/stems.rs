@@ -21,18 +21,51 @@ where
 pub enum StemKind {
     Vocals,
     Drums,
+    /// Legacy Instruments. With six independent sources this is Other.
     Instruments,
     Bass,
+    Keys,
+    Sfx,
 }
 impl StemKind {
-    pub fn index(self) -> usize {
+    /// Mixer faceplate order. Persisted indices never follow visual order.
+    pub const MIXER: [Self; 6] = [
+        Self::Vocals,
+        Self::Drums,
+        Self::Bass,
+        Self::Keys,
+        Self::Sfx,
+        Self::Instruments,
+    ];
+    /// For shared harmonic and phrasing checks only. Keys contribute to
+    /// the backing even when the mixer gives them a separate envelope.
+    pub const fn tonal_part(self) -> Self {
+        match self {
+            Self::Keys => Self::Instruments,
+            other => other,
+        }
+    }
+
+    pub const fn index(self) -> usize {
         match self {
             Self::Vocals => 0,
             Self::Drums => 1,
             Self::Instruments => 2,
             Self::Bass => 3,
+            Self::Keys => 4,
+            Self::Sfx => 5,
         }
     }
+}
+
+/// Position shared by the rack and controller pickup. The center detent
+/// is flat, leaving more range for cuts than for boosts.
+pub fn stem_eq_db(position: f32) -> f32 {
+    let x = position.clamp(0., 1.) - 0.5;
+    x * if x < 0. { 24. } else { 6. }
+}
+pub fn stem_eq_position(db: f32) -> f32 {
+    (0.5 + db / if db < 0. { 24. } else { 6. }).clamp(0., 1.)
 }
 
 #[cfg(test)]
@@ -83,6 +116,9 @@ pub struct StemFrame {
     /// Independent 4th-stem bass 3-band power (dB) when extracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bass_band_db: Option<[f32; 3]>,
+    /// v3 adds the independently controllable six-lane mix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<Box<crate::StemPower>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +132,13 @@ pub struct StemAnalysis {
     pub notes: Vec<StemNote>,
 }
 impl StemAnalysis {
+    /// First analysis format with a complete six-source power matrix.
+    pub const SIX_VERSION: u32 = 3;
+
+    pub const fn six_lanes(&self) -> bool {
+        self.version == Self::SIX_VERSION
+    }
+
     pub fn frame_at(&self, sec: f32) -> Option<&StemFrame> {
         self.frames
             .get(self.frames.partition_point(|f| f.end_sec <= sec))
@@ -104,7 +147,11 @@ impl StemAnalysis {
     pub fn note_crossing(&self, sec: f32, stem: StemKind) -> bool {
         self.notes[..self.notes.partition_point(|n| n.start_sec < sec - 0.04)]
             .iter()
-            .any(|n| n.stem == stem && n.end_sec > sec + 0.04 && n.confidence >= 0.45)
+            .any(|n| {
+                (n.stem == stem || n.stem.tonal_part() == stem)
+                    && n.end_sec > sec + 0.04
+                    && n.confidence >= 0.45
+            })
     }
     pub fn valid(&self, duration: f32) -> bool {
         duration.is_finite()
@@ -129,6 +176,8 @@ impl StemAnalysis {
                     && f.bass_rms.is_none_or(|v| v.is_finite() && v >= 0.)
                     && f.bass_band_db
                         .is_none_or(|b| b.iter().all(|v| v.is_finite()))
+                    && f.power.is_some() == self.six_lanes()
+                    && f.power.as_ref().is_none_or(|p| p.valid())
                     && f.onset
                         .iter()
                         .chain(&f.note_chroma)
@@ -145,6 +194,7 @@ impl StemAnalysis {
                     && n.start_sec >= 0.
                     && n.end_sec > n.start_sec
                     && n.end_sec <= duration + 0.02
+                    && (self.six_lanes() || n.stem.index() < 4)
                     && n.midi <= 127
                     && n.confidence.is_finite()
                     && (0. ..=1.).contains(&n.confidence)

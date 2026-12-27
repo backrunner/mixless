@@ -149,6 +149,23 @@ pub enum MidiTarget {
         deck: DeckId,
         stem: StemKind,
     },
+    /// The old Stem(Instruments) binding is a group on six-stem tracks.
+    /// This target covers the independent residual on the new faceplate.
+    StemOther {
+        deck: DeckId,
+    },
+    StemMute {
+        deck: DeckId,
+        stem: StemKind,
+    },
+    StemEq {
+        deck: DeckId,
+        stem: StemKind,
+        band: EqBand,
+    },
+    RackToggle {
+        deck: DeckId,
+    },
     FxMix {
         deck: DeckId,
         slot: u8,
@@ -194,6 +211,38 @@ impl MidiTarget {
             _ => self == other,
         }
     }
+    pub fn requires_six_stems(&self) -> bool {
+        matches!(
+            self,
+            Self::RackToggle { .. }
+                | Self::StemEq { .. }
+                | Self::StemMute { .. }
+                | Self::StemOther { .. }
+                | Self::Stem {
+                    stem: StemKind::Keys | StemKind::Sfx,
+                    ..
+                }
+        )
+    }
+
+    pub fn stem_mix(deck: DeckId, stem: StemKind) -> Self {
+        if stem == StemKind::Instruments {
+            Self::StemOther { deck }
+        } else {
+            Self::Stem { deck, stem }
+        }
+    }
+
+    pub fn stem_lane(&self) -> Option<(DeckId, StemKind)> {
+        match *self {
+            Self::Stem { deck, stem }
+            | Self::StemEq { deck, stem, .. }
+            | Self::StemMute { deck, stem } => Some((deck, stem)),
+            Self::StemOther { deck } => Some((deck, StemKind::Instruments)),
+            _ => None,
+        }
+    }
+
     pub fn all() -> Vec<Self> {
         let mut targets = vec![
             Self::Xfader,
@@ -242,15 +291,18 @@ impl MidiTarget {
             for band in [EqBand::High, EqBand::Mid, EqBand::Low] {
                 targets.extend([Self::Eq { deck, band }, Self::EqKill { deck, band }]);
             }
-            targets.extend(
-                [
-                    StemKind::Vocals,
-                    StemKind::Drums,
-                    StemKind::Bass,
-                    StemKind::Instruments,
-                ]
-                .map(|stem| Self::Stem { deck, stem }),
-            );
+            targets.push(Self::RackToggle { deck });
+            for stem in StemKind::MIXER {
+                targets.push(Self::stem_mix(deck, stem));
+                targets.push(Self::StemMute { deck, stem });
+                for band in [EqBand::High, EqBand::Mid, EqBand::Low] {
+                    targets.push(Self::StemEq { deck, stem, band });
+                }
+            }
+            targets.push(Self::Stem {
+                deck,
+                stem: StemKind::Instruments,
+            });
             for index in 0..8 {
                 targets.extend([Self::Cue { deck, index }, Self::ClearCue { deck, index }]);
             }
@@ -313,6 +365,10 @@ impl MidiTarget {
             | LoopDouble { deck }
             | BeatBack { deck }
             | BeatForward { deck }
+            | RackToggle { deck }
+            | StemEq { deck, .. }
+            | StemOther { deck }
+            | StemMute { deck, .. }
             | Stem { deck, .. }
             | FxMix { deck, .. }
             | FxOn { deck, .. }
@@ -365,6 +421,8 @@ impl MidiTarget {
             | Tempo { .. }
             | Pitch { .. }
             | Position { .. }
+            | StemOther { .. }
+            | StemEq { .. }
             | Stem { .. }
             | FxMix { .. }
             | FxSend { .. } => ControlKind::Continuous,
@@ -417,15 +475,15 @@ impl MidiTarget {
             LoopDouble { .. } => "Loop size × 2".into(),
             BeatBack { .. } => "Beat jump −1 bar".into(),
             BeatForward { .. } => "Beat jump +1 bar".into(),
-            Stem { stem, .. } => format!(
-                "Stem / {}",
-                match stem {
-                    StemKind::Vocals => "Vocal",
-                    StemKind::Drums => "Drums",
-                    StemKind::Bass => "Bass",
-                    StemKind::Instruments => "Other",
-                }
-            ),
+            RackToggle { .. } => "Switch FX / Stems".into(),
+            Stem {
+                stem: StemKind::Instruments,
+                ..
+            } => "Backing / Other + Keys + SFX".into(),
+            StemOther { .. } => "Other / Mix".into(),
+            Stem { stem, .. } => format!("{} / Mix", stem_label(*stem)),
+            StemMute { stem, .. } => format!("{} / Mute", stem_label(*stem)),
+            StemEq { stem, band, .. } => format!("{} / EQ {band:?}", stem_label(*stem)),
             FxMix { slot, .. } => format!("FX {} / Mix", slot + 1),
             FxOn { slot, .. } => format!("FX {} / On", slot + 1),
             FxPrevious { slot, .. } => format!("FX {} / Previous effect", slot + 1),
@@ -443,15 +501,36 @@ impl MidiTarget {
         }
     }
     pub fn availability_hint(&self) -> Option<&'static str> {
+        self.availability_hint_for(false)
+    }
+
+    pub fn availability_hint_for(&self, six: bool) -> Option<&'static str> {
+        if !six {
+            match self {
+                Self::Stem {
+                    stem: StemKind::Bass,
+                    ..
+                } => return Some("Available when this deck's bass stem is ready."),
+                Self::Stem { .. } => return Some("Available when this deck's stems are ready."),
+                _ => {}
+            }
+        }
         match self {
             Self::Stem {
-                stem: StemKind::Bass,
+                stem: StemKind::Instruments,
                 ..
-            } => Some("Available when this deck's bass stem is ready."),
-            Self::Stem { .. } => Some("Available when this deck's stems are ready."),
+            } => Some("Controls Other, Keys and SFX together on six-stem tracks."),
+            t if t.stem_lane().is_some() => Some("Available when this stem is ready on the deck."),
             _ => None,
         }
     }
+    pub fn label_for(&self, six: bool) -> String {
+        if let (false, Self::Stem { stem, .. }) = (six, self) {
+            return format!("{} / Stem / {}", self.group().label(), stem_label(*stem));
+        }
+        self.label()
+    }
+
     pub fn label(&self) -> String {
         match self.group() {
             MidiGroup::DeckA | MidiGroup::DeckB => {
@@ -459,5 +538,16 @@ impl MidiTarget {
             }
             _ => self.short_label(),
         }
+    }
+}
+
+fn stem_label(stem: StemKind) -> &'static str {
+    match stem {
+        StemKind::Vocals => "Vocal",
+        StemKind::Drums => "Drums",
+        StemKind::Bass => "Bass",
+        StemKind::Instruments => "Other",
+        StemKind::Keys => "Keys",
+        StemKind::Sfx => "SFX",
     }
 }

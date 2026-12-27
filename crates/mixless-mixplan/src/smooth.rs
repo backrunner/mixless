@@ -25,7 +25,7 @@ mod preparation;
 mod ranking;
 mod search;
 mod shortlist;
-mod timing;
+pub(crate) mod timing;
 use lanes::{ease, neutral};
 
 pub(crate) const MAX_LOG_TEMPO_PER_SEC: f32 = 0.0035;
@@ -54,7 +54,12 @@ pub(crate) struct GridCache {
     // `bad_prefix[i]` is the number of beats in `0..i` whose segment failed
     // reliability checks or had no covering segment.
     bad_prefix: Vec<u32>,
-    beat_errors: Vec<f32>,
+    // Prefix counts of beats in `0..i` with `!(err <= threshold)` for the
+    // three fixed thresholds of `grid_reliable`, turning O(N log N) sorting
+    // into O(1) exact integer comparisons.
+    gt_035_prefix: Vec<u32>,
+    gt_100_prefix: Vec<u32>,
+    gt_200_prefix: Vec<u32>,
 }
 
 fn globally_steady_clock(t: &TrackAnalysis) -> bool {
@@ -108,7 +113,9 @@ impl GridCache {
             return Self {
                 valid_track: false,
                 bad_prefix: Vec::new(),
-                beat_errors: Vec::new(),
+                gt_035_prefix: Vec::new(),
+                gt_100_prefix: Vec::new(),
+                gt_200_prefix: Vec::new(),
             };
         }
         let grid = Grid(t);
@@ -160,9 +167,14 @@ impl GridCache {
         }
         let n = t.tempo.beats.len() - 1;
         let mut bad_prefix = Vec::with_capacity(n + 1);
-        let mut beat_errors = Vec::with_capacity(n);
-        let mut bad = 0u32;
+        let mut gt_035_prefix = Vec::with_capacity(n + 1);
+        let mut gt_100_prefix = Vec::with_capacity(n + 1);
+        let mut gt_200_prefix = Vec::with_capacity(n + 1);
+        let (mut bad, mut gt_035, mut gt_100, mut gt_200) = (0u32, 0u32, 0u32, 0u32);
         bad_prefix.push(0);
+        gt_035_prefix.push(0);
+        gt_100_prefix.push(0);
+        gt_200_prefix.push(0);
         for i in 0..n {
             let seg = segments
                 .iter()
@@ -179,17 +191,29 @@ impl GridCache {
                         err = err.min((dt / neighbor - 1.).abs());
                     }
                 }
-                beat_errors.push(err);
+                if !(err <= 0.035) {
+                    gt_035 += 1;
+                    if !(err <= 0.10) {
+                        gt_100 += 1;
+                        if !(err <= 0.20) {
+                            gt_200 += 1;
+                        }
+                    }
+                }
             } else {
                 bad += 1;
-                beat_errors.push(0.);
             }
             bad_prefix.push(bad);
+            gt_035_prefix.push(gt_035);
+            gt_100_prefix.push(gt_100);
+            gt_200_prefix.push(gt_200);
         }
         Self {
             valid_track: true,
             bad_prefix,
-            beat_errors,
+            gt_035_prefix,
+            gt_100_prefix,
+            gt_200_prefix,
         }
     }
 }
@@ -208,21 +232,17 @@ pub(super) fn grid_reliable(t: &TrackAnalysis, start: f32, end: f32) -> bool {
         if !cache.valid_track || cache.bad_prefix[last] != cache.bad_prefix[first] {
             return false;
         }
-        let slice = &cache.beat_errors[first..last];
-        let len = slice.len();
-        let mut stack = [0f32; 256];
-        let mut heap = Vec::new();
-        let errors: &mut [f32] = if len <= stack.len() {
-            stack[..len].copy_from_slice(slice);
-            &mut stack[..len]
-        } else {
-            heap.extend_from_slice(slice);
-            &mut heap
-        };
-        errors.sort_by(f32::total_cmp);
-        return errors[len / 2] <= 0.035
-            && errors[(len - 1) * 95 / 100] <= 0.10
-            && errors[len - 1] <= 0.20;
+        let len = last - first;
+        let gt_200 = (cache.gt_200_prefix[last] - cache.gt_200_prefix[first]) as usize;
+        if gt_200 != 0 {
+            return false;
+        }
+        let gt_100 = (cache.gt_100_prefix[last] - cache.gt_100_prefix[first]) as usize;
+        if gt_100 > (len - 1) - (len - 1) * 95 / 100 {
+            return false;
+        }
+        let gt_035 = (cache.gt_035_prefix[last] - cache.gt_035_prefix[first]) as usize;
+        return gt_035 <= len - 1 - len / 2;
     }
     let segments = &t.tempo.segments;
     let confidence = |index: usize| {

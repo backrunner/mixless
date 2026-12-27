@@ -21,6 +21,17 @@ impl UiState {
         // event, including several encoder ticks in the same display frame.
         self.fx = snapshot.decks.each_ref().map(|d| d.fx);
         match action.target {
+            RackToggle { deck } if self.core.six_stems() && action.value != MidiValue::Release => {
+                let open = self.show_fx;
+                if !open {
+                    if let Err(e) = self.core.settings.update(|p| p.show_fx = true) {
+                        self.error = e.to_string().into();
+                        return;
+                    }
+                    self.show_fx = true;
+                }
+                self.set_rack_page(deck, !open || !self.racks[deck.index()].stems);
+            }
             Play { deck } => self.play_pause(deck),
             Sync { deck } => self.sync(deck),
             Cue { deck, .. } | TemporaryCue { deck } if action.value == MidiValue::Release => {

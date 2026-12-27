@@ -25,12 +25,10 @@ fn fixture_plan(
     fixture_audio(stems, quiet, enabled, outgoing, configure, |_, _| {})
 }
 
-fn fixture_audio(
+fn fixture_sources(
     stems: bool,
     quiet: Option<f32>,
-    enabled: bool,
     outgoing: DeckId,
-    configure: impl FnOnce(&mut MixPlan),
     source: impl Fn(usize, &mut AudioBuffer),
 ) -> Engine {
     let engine = test_engine(SR);
@@ -72,7 +70,11 @@ fn fixture_audio(
             assert!(engine.attach_stems(deck, id, &buffer, separated).unwrap());
         }
     }
-    let mut plan = MixPlan {
+    engine
+}
+
+fn blend_plan() -> MixPlan {
+    MixPlan {
         summary: Some(MixPlanSummary {
             pair: (TrackId(1), TrackId(2)),
             strategy: StrategyId::PhraseBlend,
@@ -120,7 +122,19 @@ fn fixture_audio(
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+fn fixture_audio(
+    stems: bool,
+    quiet: Option<f32>,
+    enabled: bool,
+    outgoing: DeckId,
+    configure: impl FnOnce(&mut MixPlan),
+    source: impl Fn(usize, &mut AudioBuffer),
+) -> Engine {
+    let engine = fixture_sources(stems, quiet, outgoing, source);
+    let mut plan = blend_plan();
     if stems {
         plan.stem_mix = Some(StemMix {
             outgoing: std::array::from_fn(|_| Polyline::constant(1.)),

@@ -21,19 +21,24 @@ pub fn reanalyze(core: &Arc<AppCore>, id: TrackId, clear_cues: bool) -> Result<(
     let _track = lock.lock().map_err(|_| "Analysis lock poisoned")?;
     // Locate the source before invalidating useful cached analysis and cues.
     playback::current_track(core, id)?;
-    if let Some(stems) = &core.stems {
+    let six = core.six_stems();
+    if let Some(stems) = core.stem_processor() {
         stems.retry();
     }
     // Serialize with an existing analysis so old cues cannot arrive after reset.
     core.library
-        .reset_analysis(id, clear_cues)
+        .reset_analysis_for(id, clear_cues, six)
         .map_err(|e| e.to_string())?;
     core.analysis.forget(id);
     core.analysis
         .content_revision
         .fetch_add(1, Ordering::AcqRel);
     core.analysis.set(id, Status::Analyzing);
-    let result = prepare_inner(core, id);
+    let result = prepare_inner(core, id, six);
+    let publish = core.analysis.layout.publish.lock().expect("stem layout");
+    if six != core.six_stems() {
+        return Ok(());
+    }
     let prepared = match result {
         Ok(p) => p,
         Err(error) => {
@@ -53,6 +58,7 @@ pub fn reanalyze(core: &Arc<AppCore>, id: TrackId, clear_cues: bool) -> Result<(
         .insert(id, prepared.track.clone());
     core.analysis
         .set(id, Status::Ready(prepared.track.content_hash.clone()));
+    drop(publish);
     update_loaded(core, &prepared, true)?;
     super::deep::schedule(core, id);
     Ok(())
@@ -66,11 +72,17 @@ pub(super) fn update_loaded(
     refresh_grid: bool,
 ) -> Result<(), String> {
     let id = prepared.track.id;
-    let cues = core.library.cues(id).map_err(|e| e.to_string())?;
+    let cues = core
+        .library
+        .cues_for(id, prepared.six)
+        .map_err(|e| e.to_string())?;
     let _commit = core
         .automix_commit
         .lock()
         .map_err(|_| "Deck load lock poisoned")?;
+    if prepared.six != core.six_stems() {
+        return Ok(());
+    }
     for deck in [DeckId::A, DeckId::B] {
         if core.engine.snapshot().deck(deck).track_id != Some(id) {
             continue;

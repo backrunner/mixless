@@ -36,6 +36,12 @@ impl BackgroundWorkers {
         hardware().1.acquire(threads, active)
     }
 
+    /// Borrow a spare worker for a deck load without waiting behind an
+    /// analysis job. Keep one slot for the thread doing the load itself.
+    pub fn try_acquire_helper() -> Option<BackgroundCpuPermit<'static>> {
+        hardware().1.try_helper()
+    }
+
     pub fn for_cpus(cpus: usize) -> Self {
         Self::for_resources(cpus, None)
     }
@@ -116,6 +122,18 @@ impl CpuBudget {
             available: Mutex::new(capacity),
             wake: Condvar::new(),
         }
+    }
+
+    fn try_helper(&self) -> Option<BackgroundCpuPermit<'_>> {
+        let mut available = self.available.try_lock().ok()?;
+        if *available < 2 {
+            return None;
+        }
+        *available -= 1;
+        Some(BackgroundCpuPermit {
+            budget: self,
+            threads: 1,
+        })
     }
 
     fn acquire(
@@ -202,6 +220,21 @@ mod tests {
                 inference_threads: 2,
             }
         );
+    }
+
+    #[test]
+    fn deck_loading_only_borrows_spare_workers_and_never_waits_for_them() {
+        let budget = CpuBudget::new(4);
+        let busy = budget.acquire(2, || true).unwrap();
+        let helper = budget.try_helper().unwrap();
+        assert!(budget.try_helper().is_none());
+        drop(helper);
+        drop(busy);
+        let lock = budget.available.lock().unwrap();
+        assert_eq!(*lock, 4);
+        assert!(budget.try_helper().is_none());
+        drop(lock);
+        assert!(budget.try_helper().is_some());
     }
 
     #[test]

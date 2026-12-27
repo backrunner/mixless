@@ -645,9 +645,10 @@ pub(super) fn direct(
     // actually follows the source clock, including individual beat offsets.
     let unlocked = unlocked
         .filter(|m| {
+            let sb_nodes = source_b.to_vec(b);
             m.clock_fits(
                 &clock,
-                &source_b,
+                &sb_nodes,
                 &lanes.rate_b,
                 ctx.offset_b.pitch_semitones,
             )
@@ -663,11 +664,17 @@ pub(super) fn direct(
     // The bed must carry the voice for the whole window, and the incoming
     // voice must be able to come in on a breath where the line has gone.
     let ride = if carry {
+        let poly_a = Polyline {
+            nodes: source_a.to_vec(a),
+        };
+        let poly_b = Polyline {
+            nodes: source_b.to_vec(b),
+        };
         let fit = crate::ride::fit(
             a,
             b,
-            &source_a,
-            &source_b,
+            &poly_a,
+            &poly_b,
             n,
             harmonic,
             ctx.offset_a.pitch_semitones,
@@ -677,12 +684,12 @@ pub(super) fn direct(
         let mut shape = crate::ride::shape(
             a,
             b,
-            &source_a,
-            &source_b,
+            &poly_a,
+            &poly_b,
             n,
             ((outgoing_bpm * factor) / incoming_bpm - 1.).abs() <= 0.08,
         );
-        shape.voice_end = crate::composition::voice_release_after(a, &source_a, n, shape.voice_end)
+        shape.voice_end = crate::composition::voice_release_after(a, &poly_a, n, shape.voice_end)
             .or_else(|| miss!())?;
         // A vocal ride must leave actual room AFTER the sung word. A long
         // reverb or filter sweep cannot substitute for completing that word.
@@ -690,14 +697,14 @@ pub(super) fn direct(
             return miss!();
         }
         // The incoming voice comes back on a measured breath.
-        let back = source_b.sample(shape.voice_end.min(n));
+        let back = source_b.sample(b, shape.voice_end.min(n));
         if !crate::vocals::safe_entry(b, back) {
             return miss!();
         }
         if !crate::drops::allows(
             a,
             start,
-            source_a.sample(shape.leave),
+            source_a.sample(a, shape.leave),
             options.outgoing_entry_sec,
             false,
         ) {
@@ -796,7 +803,7 @@ pub(super) fn direct(
         && feature(a, start + 0.01).is_some_and(|f| f.kick_salience >= 0.5)
         // The midpoint hands the floor to B; stripping a driving outgoing
         // loop must not reveal an empty incoming low end.
-        && feature(b, source_b.sample(n / 2.) + 0.01)
+        && feature(b, source_b.sample(b, n / 2.) + 0.01)
             .is_some_and(|f| f.kick_salience >= 0.35)
         && (stem_pair
             || a.bars
@@ -929,7 +936,7 @@ pub(super) fn direct(
                 let repeated = if u < op.off_bar {
                     ((tb - bin) / length + 0.0001).floor()
                 } else {
-                    ((source_b.sample(op.off_bar) - bin) / length).round() - 1.
+                    ((source_b.sample(b, op.off_bar) - bin) / length).round() - 1.
                 };
                 tb -= repeated * length;
             }
@@ -1242,7 +1249,8 @@ pub(super) fn direct(
         .flatten()
         .filter(|u| {
             *u >= 2.
-                && feature(b, source_b.sample(*u) + 0.01).is_some_and(|f| f.kick_salience >= 0.35)
+                && feature(b, source_b.sample(b, *u) + 0.01)
+                    .is_some_and(|f| f.kick_salience >= 0.35)
         });
     let bass_anchor = blend
         .then(|| bass_handoff(a, b, &source_a, &source_b, n))
@@ -1276,18 +1284,18 @@ pub(super) fn direct(
         && !carry
         && !part_exchange
         && !explicit_out
-        && (crate::drops::inside_peak(a, source_a.sample(handoff))
+        && (crate::drops::inside_peak(a, source_a.sample(a, handoff))
             || crate::drops::peaks(a)
                 .iter()
-                .any(|p| p.0 > source_a.sample(handoff) + 0.05 && p.0 < end - 0.05))
+                .any(|p| p.0 > source_a.sample(a, handoff) + 0.05 && p.0 < end - 0.05))
     {
         return miss!();
     }
     let rms_a = if blend {
         average_rms(
             a,
-            source_a.sample((handoff - 2.).max(0.)),
-            source_a.sample((handoff + 2.).min(n)),
+            source_a.sample(a, (handoff - 2.).max(0.)),
+            source_a.sample(a, (handoff + 2.).min(n)),
         )
     } else {
         average_rms(
@@ -1299,8 +1307,8 @@ pub(super) fn direct(
     let rms_b = if blend {
         average_rms(
             b,
-            source_b.sample((handoff - 2.).max(0.)),
-            source_b.sample((handoff + 2.).min(n)),
+            source_b.sample(b, (handoff - 2.).max(0.)),
+            source_b.sample(b, (handoff + 2.).min(n)),
         )
     } else {
         average_rms(
@@ -1365,7 +1373,7 @@ pub(super) fn direct(
         - if stem_layer {
             0.035
         } else if blend && !filtered {
-            crate::progression::tension(
+            crate::progression::tension_grid(
                 a,
                 b,
                 &source_a,
@@ -1383,23 +1391,115 @@ pub(super) fn direct(
     if score <= minimum_score {
         return miss!();
     }
+    // Pre-check cached impossible geometries and arrival-loss budget bounds
+    // before integrating 2,049 clock/rate nodes and materializing source Vecs.
+    let pre_tonality = composition_candidate.then(|| {
+        crate::score::tonality(
+            harmonic,
+            key_reliable,
+            (!harmonic && !key_reliable)
+                .then(|| {
+                    crate::score::overlap_dissonance(
+                        a,
+                        b,
+                        (start, end),
+                        (bin, incoming_end.min(b.duration_sec)),
+                        ctx.offset_a.pitch_semitones,
+                        ctx.offset_b.pitch_semitones + key_shift,
+                    )
+                })
+                .flatten(),
+        )
+    });
+    let mut pre_legacy: Option<bool> = None;
+    if composition_candidate && pending.is_some() {
+        let legacy_ok = || -> bool {
+            if needs_phrase_fit || needs_bass_fit || (!explicit_out && !carry && needs_peak_fit) {
+                return false;
+            }
+            if !crate::vocals::safe_entry(b, bin)
+                || ((!detailed || (!blend && !loop_roll))
+                    && !fade_out_exit
+                    && !crate::vocals::safe_exit(a, end))
+            {
+                return false;
+            }
+            if needs_energy_fit || (stem_layer && n > 32. && !loop_out) {
+                return false;
+            }
+            if layer_entry && boundary_quality(b, bin) < 0.5 {
+                return false;
+            }
+            if !carry
+                && !explicit_out
+                && ((part_release && !crate::phrasing::exit_boundary(a, end))
+                    || (part_exchange && crate::drops::inside_peak(a, source_a.sample(a, handoff))))
+            {
+                return false;
+            }
+            if !carry
+                && blend
+                && !explicit_in
+                && crate::drops::peaks(b)
+                    .iter()
+                    .any(|p0| p0.0 >= bin - 0.05 && p0.0 < b_end - 0.05)
+            {
+                return false;
+            }
+            true
+        };
+        let legacy_ok_val = *pre_legacy.get_or_insert_with(legacy_ok);
+        let legacy_impossible = minimum_score.is_finite()
+            && (score - clash_allowance <= minimum_score || !legacy_ok_val);
+        if (legacy_impossible || !legacy_ok_val)
+            && crate::memo::Blend::is_impossible(
+                ctx,
+                [start_beat, out, input, n, factor],
+                handoff,
+                pre_tonality.unwrap(),
+                unlocked.is_some(),
+                lanes.loop_a.is_some() || lanes.loop_b.is_some(),
+                start_b,
+            )
+        {
+            return miss!();
+        }
+        if minimum_score.is_finite() && !explicit_in && !explicit_out && legacy_impossible {
+            let Some((ra, rb)) =
+                crate::level::reference_power(a).zip(crate::level::reference_power(b))
+            else {
+                return miss!();
+            };
+            let arrival_loss = crate::energy::arrival_loss_cost_at(
+                a,
+                b,
+                source_a.sample(a, n),
+                source_b.sample(b, n),
+                [ra, rb],
+            );
+            if arrival_loss >= (score - minimum_score) + 2e-4 {
+                return miss!();
+            }
+        }
+    }
     // No score above consumed the playback clock of a locked blend.
     // Integrate at full resolution and run every rate and slope guard
     // before this window can be considered a valid transition.
-    let (clock, master) = if let Some(playback) = pending {
-        let (clock, master, _) = playback.integrate(ctx, &mut lanes, &source_a, &source_b)?;
-        (clock, master)
+    let (clock, master, deferred_rates, prebuilt_out_source) = if let Some(playback) = pending {
+        let (clock, master, _, deferred, out_nodes) =
+            playback.integrate_deferred(ctx, &mut lanes, &source_a, &source_b)?;
+        (clock, master, deferred, out_nodes)
     } else {
-        (clock, master)
+        (clock, master, None, None)
     };
     // Every decoded source has its own gated loudness trim. Pair-relative RMS
     // boosts would undo it, amplify quiet intros and accumulate across a set.
     let trim_b = 0.;
     let rhythmic_handoff = loop_roll
         || blend
-            && (feature(a, source_a.sample(handoff) - 0.01)
+            && (feature(a, source_a.sample(a, handoff) - 0.01)
                 .is_some_and(|f| f.kick_salience >= 0.5)
-                || feature(b, source_b.sample(handoff) + 0.01)
+                || feature(b, source_b.sample(b, handoff) + 0.01)
                     .is_some_and(|f| f.kick_salience >= 0.5));
     // A fitted stem arrangement replaces every whole-track level, EQ,
     // filter, send and stage. Build those curves only if we actually use
@@ -1448,7 +1548,7 @@ pub(super) fn direct(
     if scratch_cut {
         let on_bar = (n - 0.5).max(0.0);
         let peak_bar = (n - 0.25).max(on_bar + 0.0625);
-        let start_src_frame = (source_a.sample(on_bar) * a.sample_rate as f32)
+        let start_src_frame = (source_a.sample(a, on_bar) * a.sample_rate as f32)
             .round()
             .max(0.0) as u64;
         let delta = (0.5 * a.sample_rate as f32 * 60. / outgoing_bpm).round() as i64;
@@ -1466,7 +1566,7 @@ pub(super) fn direct(
         // The spin pulls the last half bar of A backwards, releasing exactly
         // onto B's downbeat. Cap the pull below the engine's 2 s bound.
         let on_bar = (n - 0.5).max(0.);
-        let start_src_frame = (source_a.sample(on_bar) * a.sample_rate as f32)
+        let start_src_frame = (source_a.sample(a, on_bar) * a.sample_rate as f32)
             .round()
             .max(0.) as u64;
         let pull = ((1.5 * ga.meter() * 60. / outgoing_bpm).min(1.9) * a.sample_rate as f32).round()
@@ -1489,8 +1589,8 @@ pub(super) fn direct(
         // B's downbeat; braking from unity covers half the normal distance.
         let on_bar = (n - 0.5).max(0.);
         let peak_bar = n - 0.02;
-        let start = source_a.sample(on_bar);
-        let travel = 0.5 * (source_a.sample(peak_bar) - start) * a.sample_rate as f32;
+        let start = source_a.sample(a, on_bar);
+        let travel = 0.5 * (source_a.sample(a, peak_bar) - start) * a.sample_rate as f32;
         if travel <= 0. {
             return miss!();
         }
@@ -1506,11 +1606,15 @@ pub(super) fn direct(
     }
     // A never jumps on the first sample; B's pitch is set while inaudible and
     // held thereafter. A key change is made by handing over musical material.
+    let rate_b_n = deferred_rates
+        .as_ref()
+        .and_then(timing::DeferredRates::rb_end)
+        .unwrap_or_else(|| lanes.rate_b.sample(n));
     let ending = mixless_protocol::PerformanceOffset {
-        rate: lanes.rate_b.sample(n),
+        rate: rate_b_n,
         pitch_semitones: ctx.offset_b.pitch_semitones
             + if unlocked.is_some() {
-                mixless_protocol::varispeed_semitones(lanes.rate_b.sample(n))
+                mixless_protocol::varispeed_semitones(rate_b_n)
             } else {
                 key_shift
             },
@@ -1518,6 +1622,7 @@ pub(super) fn direct(
     let mut plan = MixPlan {
         source_sample_rates: [a.sample_rate, b.sample_rate],
         stem_mix: None,
+        six_stem_mix: None,
         stages,
         summary: Some(MixPlanSummary {
             pair: (a.track_id, b.track_id),
@@ -1566,8 +1671,12 @@ pub(super) fn direct(
         t_in_b: bin,
         t_end_b: b_end,
         clock,
-        incoming_source: source_b,
-        outgoing_source: source_a,
+        incoming_source: Polyline {
+            nodes: source_b.to_vec(b),
+        },
+        outgoing_source: Polyline {
+            nodes: prebuilt_out_source.unwrap_or_else(|| source_a.to_vec(a)),
+        },
         incoming_start_bar: start_b,
         transition_mode: Some(mode),
         master_bpm: master,
@@ -1728,24 +1837,26 @@ pub(super) fn direct(
         true
     };
     let mut composed_metrics = None;
-    let mut legacy = None;
+    let mut legacy = pre_legacy;
     if composed {
-        let tonality = crate::score::tonality(
-            harmonic,
-            key_reliable,
-            (!harmonic && !key_reliable)
-                .then(|| {
-                    crate::score::overlap_dissonance(
-                        a,
-                        b,
-                        (start, end),
-                        (bin, incoming_end.min(b.duration_sec)),
-                        ctx.offset_a.pitch_semitones,
-                        ctx.offset_b.pitch_semitones + key_shift,
-                    )
-                })
-                .flatten(),
-        );
+        let tonality = pre_tonality.unwrap_or_else(|| {
+            crate::score::tonality(
+                harmonic,
+                key_reliable,
+                (!harmonic && !key_reliable)
+                    .then(|| {
+                        crate::score::overlap_dissonance(
+                            a,
+                            b,
+                            (start, end),
+                            (bin, incoming_end.min(b.duration_sec)),
+                            ctx.offset_a.pitch_semitones,
+                            ctx.offset_b.pitch_semitones + key_shift,
+                        )
+                    })
+                    .flatten(),
+            )
+        });
         let raw_score = plan.summary.as_ref()?.score;
         let budget = if minimum_score.is_finite() {
             let legacy_impossible = raw_score - clash_allowance <= minimum_score
@@ -1876,7 +1987,7 @@ pub(super) fn direct(
         crate::stem_mix::separate_tonal(&mut plan).or_else(|| miss!())?;
     }
     if stem_pair && !composed {
-        crate::stem_mix::arrange(ctx, &mut plan, true);
+        options.arrange_stems(ctx, &mut plan);
     }
     if composition_candidate && !composed && crate::level::worst_dip(&plan, a, b) > 9. {
         return miss!();
@@ -1922,7 +2033,7 @@ pub(super) fn direct(
         }
         // The stem that identifies the track may leave well before the last
         // residual lane. Charge that lost residence, not just nominal time.
-        let heard_exit = crate::experience::foreground_exit(&plan);
+        let heard_exit = crate::experience::foreground_exit(&plan, a);
         let lost = crate::drops::brief(a, heard_exit, options.outgoing_entry_sec)
             - crate::drops::brief(a, end, options.outgoing_entry_sec);
         if let Some(summary) = &mut plan.summary {
@@ -1956,6 +2067,9 @@ pub(super) fn direct(
                 && plan.lanes.loop_b.is_none()
         })
         .map(|m| m.overlap);
+    if let Some(d) = deferred_rates {
+        d.materialize(&mut plan.master_bpm, &mut plan.lanes);
+    }
     let nat_cost =
         crate::naturalness::discontinuity_cost_with_known(&plan, a, b, known_groove, known_overlap);
     if let Some(summary) = &mut plan.summary {
@@ -1971,7 +2085,7 @@ pub(super) fn direct(
 /// inside comes to its end.
 fn peak_end_bar(
     a: &TrackAnalysis,
-    source_a: &Polyline,
+    source_a: &timing::SourceGrid,
     start: f32,
     end: f32,
     n: f32,
@@ -1981,5 +2095,5 @@ fn peak_end_bar(
         .find(|p| p.0 < start - 0.05 && p.1 > start + 0.05 && p.1 <= end + 0.08)?;
     (1..=n as usize)
         .map(|bar| bar as f32)
-        .find(|u| (source_a.sample(*u) - peak_end).abs() < 0.08)
+        .find(|u| (source_a.sample(a, *u) - peak_end).abs() < 0.08)
 }

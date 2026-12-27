@@ -406,7 +406,7 @@ impl Watch {
                     offset(d),
                     PerformanceOffset::identity(),
                     Some(following),
-                    core.engine.four_stems_ready(outgoing) && ready.four_stems_ready(),
+                    a.deck_stems_ready(d) && ready.plan_stems_ready(),
                 )
                 .ok()?
                 .plan;

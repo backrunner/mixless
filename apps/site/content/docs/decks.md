@@ -56,7 +56,7 @@ Choose waveform placement and visibility in General preferences. Artwork appears
 
 ## Stem controls
 
-Prepared stems expose **VOCAL**, **DRUMS**, **BASS**, and **OTHER** gain in a 2×2 control grid. They share the deck's transport. With all voices at unity, the original audio is preserved. Preparation happens locally and can continue while you play.
+The default four-stem mixer has a 2×2 grid of **VOCAL**, **DRUMS**, **BASS** and **OTHER** knobs. All four stems follow the deck’s playhead. With all four knobs up, you hear the original recording. Preparation runs locally and can continue while you play.
 
 <figure class="compact">
   <a href="/images/guide/stems.webp" data-sveltekit-reload><img src="/images/guide/stems.webp" width="188" height="188" alt="Vocal, drums, bass and other stem knobs" loading="lazy" decoding="async"></a>
@@ -64,6 +64,23 @@ Prepared stems expose **VOCAL**, **DRUMS**, **BASS**, and **OTHER** gain in a 2�
 </figure>
 
 All four knobs stay visible but disabled until the deck's stem audio is ready. Mute clicks and MIDI adjustments are also ignored while unavailable. If a cache has no independent bass stem, **BASS** remains disabled. MIDI mappings can still be learned in Preferences.
+
+### Six stems in the development build
+
+Choose **Preferences → General → Library → Stem mixer → 6 stems** to use the six-stem mixer. The switch takes effect once both decks and AutoMix have stopped. Your loaded tracks stay at the same position. Select **4 stems** to return to the original deck controls and four-stem AutoMix plans.
+
+<figure>
+  <a href="/images/stem-rack.webp" data-sveltekit-reload><img src="/images/stem-rack-detail.webp" width="1420" height="136" alt="Six mix knobs and three bands of EQ for Keys on deck A" loading="lazy" decoding="async"></a>
+  <figcaption>Deck A shows the keyboard EQ. Deck B can keep showing effects.</figcaption>
+</figure>
+
+If the rack is hidden, click **FX** in the toolbar. Choose **STEMS** beside the FX slots on either deck. Switching pages preserves the mix and any latched effects. A momentary hold ends when its control leaves the screen.
+
+- Drag a knob to set its mix from silence to the original level. Click the stem name to mute or unmute without losing the knob position.
+- Press a mix knob to select its **HI**, **MID** and **LOW** controls in the same rack. Each stem remembers its own EQ. Hold Shift for fine adjustments. Double-click a knob to reset it.
+- **KEYS** combines piano and keyboards. **SFX** separates effects from the musical parts. **OTHER** carries the rest, including guitars. Some songs have little or no signal on a particular stem.
+
+With all six mix knobs up, EQ flat and no mutes, the deck uses the original recording. If you see **ANALYSIS OFF**, enable **Stem & note analysis** in General. You can play the original while separation runs. See [model requirements and offline use](/docs/storage).
 
 ## Effects
 

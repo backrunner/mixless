@@ -56,7 +56,9 @@ fn stem_pitch_chroma_hint(
             continue;
         }
         let bass = f.bass_rms.unwrap_or(0.);
-        let pitched = f.rms[0] + f.rms[2] + bass;
+        let pitched = f.power.as_ref().map_or(f.rms[0] + f.rms[2] + bass, |p| {
+            p.rms[0] + p.rms[2] + p.rms[3] + p.rms[4]
+        });
         pitched_energy += pitched * w;
         drum_energy += f.rms[1] * w;
         dur_sum += w;
@@ -86,9 +88,9 @@ fn stem_pitch_chroma_hint(
         }
         let role_weight = match note.stem {
             StemKind::Bass => 1.35,
-            StemKind::Instruments => 1.0,
+            StemKind::Instruments | StemKind::Keys => 1.0,
             StemKind::Vocals => 0.75,
-            StemKind::Drums => 0.0,
+            StemKind::Drums | StemKind::Sfx => 0.0,
         };
         chroma[note.midi as usize % 12] += note.confidence * ovl * role_weight * 0.25;
     }

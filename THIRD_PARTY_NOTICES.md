@@ -32,17 +32,20 @@ build materials when redistributing the statically linked application.
 Service access remains governed by each service's terms, and imported audio
 remains subject to its own rights.
 
-Stem cache encoding uses [libflac-sys](https://github.com/mgeier/libflac-sys)
-0.3.4 with its bundled libFLAC 1.5.0 (BSD-3-Clause) and [mp3lame-encoder](https://github.com/DoumanAsh/mp3lame-encoder)
-0.2.5 with [mp3lame-sys](https://github.com/DoumanAsh/mp3lame-sys) 0.1.11
+Stem cache encoding uses [QuaAudio](https://github.com/QuaDevTeam/QuaAudio)
+0.1.0 (Apache-2.0, cleanroom zero-dependency Rust codec in `third-party/rust/quaaudio`),
+[libflac-sys](https://github.com/mgeier/libflac-sys) 0.3.4 with its bundled
+libFLAC 1.5.0 (BSD-3-Clause), and [mp3lame-encoder](https://github.com/DoumanAsh/mp3lame-encoder)
+0.3.0 with [mp3lame-sys](https://github.com/DoumanAsh/mp3lame-sys) 0.2.1
 (LGPL-3.0), which statically links its unmodified LAME 3.100 sources
-(LGPL-2.0-or-later). Decoding uses Symphonia (MPL-2.0). Codec license texts
-are preserved in `third-party/` and copied into the app bundle. The exact
-Rust packages and bundled LAME sources are available through `cargo vendor
---locked`; build instructions are in CONTRIBUTING.md. To rebuild with modified
-codec sources, use Cargo's `[patch.crates-io]` path overrides and rebuild the
-application. Preserve these notices and the corresponding sources/rebuild
-materials when distributing a binary containing these libraries.
+(LGPL-2.0-or-later). WAV, FLAC and MP3 decoding use Symphonia (MPL-2.0).
+Codec license texts are preserved in `third-party/` and copied into the app
+bundle. The exact Rust packages and bundled LAME sources are available through
+`cargo vendor --locked`; build instructions are in CONTRIBUTING.md. To rebuild
+with modified codec sources, edit the vendored sources or use Cargo's
+`[patch.crates-io]` path overrides and rebuild the application. Preserve these
+notices and the corresponding sources/rebuild materials when distributing a
+binary containing these libraries.
 
 Native model inference uses [ort](https://github.com/pykeio/ort) (MIT/Apache-2.0)
 and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), linked into
@@ -68,6 +71,15 @@ third-party notices are retained in `third-party/` and copied into the local app
 bundle by `mixless-tools`. Pinned artifacts and inference boundaries are recorded
 in `.agents/reference/native-inference.md`. The old Python evaluation environment
 is not a runtime or build dependency.
+
+The optional six-stem mixer downloads the unmodified [DeFormer-M or DeFormer-S
+checkpoint](https://huggingface.co/facebook/DeFormer/tree/5e8783ca563f997dc697bc10c0241a1e42d63ee7)
+from Meta. The weights are licensed under [Creative Commons
+Attribution-NonCommercial 4.0 International](https://creativecommons.org/licenses/by-nc/4.0/).
+They are separate from the application license and both installers.
+The native inference implementation uses a fixed tensor layout for those
+checkpoints. It combines piano with keyboards and reconstructs the residual
+from the original audio. See the [upstream project](https://github.com/facebookresearch/DeFormer).
 
 Controller profiles in `crates/mixless-controllers` are independently authored
 from manufacturer protocol specifications. Source URLs, document versions,

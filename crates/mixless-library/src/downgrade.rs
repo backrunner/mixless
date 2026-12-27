@@ -253,11 +253,14 @@ fn rebuild_schema(
         if !keep_derived
             && [
                 "track_analysis",
+                "track_analysis_six",
                 "track_loudness",
                 "track_waveforms",
                 "best_orders",
                 "pair_costs",
                 "cue_versions",
+                "cue_versions_six",
+                "cues_six",
                 "file_verification",
                 "stem_identities",
             ]

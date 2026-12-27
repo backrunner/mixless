@@ -17,12 +17,18 @@ use super::LibraryError;
 /// default — makes older builds fail [`check_compatible`] and refuse the
 /// file with [`LibraryError::NewerSchema`]. The app must obtain consent
 /// and back up the file before converting it for an older build.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// Every column this build's statements name, per table. Extend the list
 /// when a query starts using a new column so downgrades keep detecting
 /// non-additive changes.
 pub(super) const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
+    ("cue_versions_six", &["track_id", "version"]),
+    ("cues_six", &["track_id", "idx", "frame", "kind"]),
+    (
+        "track_analysis_six",
+        &["track_id", "content_hash", "version", "payload"],
+    ),
     ("stem_identities", &["file_hash", "audio_hash"]),
     (
         "track_loudness",

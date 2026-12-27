@@ -18,6 +18,8 @@ fn lin(db: f32) -> f32 {
         0.
     } else if db == 0. {
         1.
+    } else if db == crate::part_routing::gain_db_two() {
+        crate::part_routing::lin_gain_two()
     } else {
         10f32.powf(db / 20.)
     }
@@ -49,17 +51,62 @@ const NEUTRAL_FILTER_GAIN: [f32; 3] = [
     f32::from_bits(0x3f7f8060),
 ];
 
+struct FilterGainTable {
+    exp20: f32,
+    exp250: f32,
+    exp20k: f32,
+    lp_exp20k: [f32; 3],
+    hp_exp20: [f32; 3],
+    hp_exp250: [f32; 3],
+    fg_20k_exp20: [f32; 3],
+    fg_20k_exp250: [f32; 3],
+    fg_exp20k_exp20: [f32; 3],
+    fg_exp20k_exp250: [f32; 3],
+}
+
+#[inline(always)]
+fn filter_gain_table() -> &'static FilterGainTable {
+    static TABLE: std::sync::OnceLock<FilterGainTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let exp20 = crate::cursor::exp_ln_20();
+        let exp250 = crate::cursor::exp_ln_250();
+        let exp20k = crate::cursor::exp_ln_20k();
+        let lp_exp20k = CENTRES.map(|hz| 1. / (1. + (hz / exp20k.max(1.)).powi(4)).sqrt());
+        let hp_exp20 = CENTRES.map(|hz| 1. / (1. + (exp20.max(1.) / hz).powi(4)).sqrt());
+        let hp_exp250 = CENTRES.map(|hz| 1. / (1. + (exp250.max(1.) / hz).powi(4)).sqrt());
+        FilterGainTable {
+            exp20,
+            exp250,
+            exp20k,
+            lp_exp20k,
+            hp_exp20,
+            hp_exp250,
+            fg_20k_exp20: std::array::from_fn(|b| NEUTRAL_LP[b] * hp_exp20[b]),
+            fg_20k_exp250: std::array::from_fn(|b| NEUTRAL_LP[b] * hp_exp250[b]),
+            fg_exp20k_exp20: std::array::from_fn(|b| lp_exp20k[b] * hp_exp20[b]),
+            fg_exp20k_exp250: std::array::from_fn(|b| lp_exp20k[b] * hp_exp250[b]),
+        }
+    })
+}
+
 /// Second-order magnitude of the channel filters at `CENTRES[band]`.
 #[inline]
-fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
+pub(super) fn filter_gain_band(lp: f32, hp: f32, band: usize) -> f32 {
+    let ft = filter_gain_table();
     let hz = CENTRES[band];
     let low = if lp == 20000. {
         NEUTRAL_LP[band]
+    } else if lp == ft.exp20k {
+        ft.lp_exp20k[band]
     } else {
         1. / (1. + (hz / lp.max(1.)).powi(4)).sqrt()
     };
-    let high = if hp == 20. {
+    let high = if hp == ft.exp20 {
+        ft.hp_exp20[band]
+    } else if hp == 20. {
         NEUTRAL_HP[band]
+    } else if hp == ft.exp250 {
+        ft.hp_exp250[band]
     } else {
         1. / (1. + (hp.max(1.) / hz).powi(4)).sqrt()
     };
@@ -163,9 +210,120 @@ pub(crate) fn at(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -
     10. * total.max(1e-12).log10()
 }
 
+pub(crate) struct ForegroundSession<'a>(routed::Session<'a>);
+
+impl ForegroundSession<'_> {
+    #[inline]
+    pub(crate) fn foreground_at_slot(
+        &mut self,
+        plan: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+    ) -> Option<([f32; 2], [f32; 2])> {
+        a.stems.as_ref()?;
+        b.stems.as_ref()?;
+        if plan.six_stem_mix.is_some() {
+            return Some(self.0.eval_six_foreground_slot(plan, a, b, slot, u));
+        }
+        Some(self.0.eval_foreground_slot(
+            plan,
+            slot,
+            u,
+            |hints, pre_sources| compute_controls(plan, a, b, u, hints, pre_sources),
+            |controls, pre_raw, powers| {
+                let mask = [1., 0., 1., 0.];
+                let raw = pre_raw.unwrap_or_else(|| {
+                    let tracks = [a, b];
+                    std::array::from_fn(|d| {
+                        let p = controls[d]
+                            .and_then(|c| {
+                                if c.nearby_count == 0 {
+                                    None
+                                } else if let Some(tp) = powers.and_then(|ps| ps[d].as_ref()) {
+                                    Some(tp.bands_from_indices_raw(
+                                        &c.nearby_idx,
+                                        c.nearby_count,
+                                        mask,
+                                    ))
+                                } else {
+                                    evidence::bands_from_indices(
+                                        tracks[d],
+                                        &c.nearby_idx,
+                                        c.nearby_count,
+                                        Some(mask),
+                                    )
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                let src = if d == 0 {
+                                    plan.outgoing_source.sample(u)
+                                } else {
+                                    plan.incoming_source.sample(u)
+                                };
+                                bands(tracks[d], src, Some(mask))
+                            });
+                        p[0] + p[1] + p[2]
+                    })
+                });
+                let heard = apply_controls_with_powers(controls, a, b, mask, powers);
+                (raw, heard)
+            },
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn peak_at_slot(
+        &mut self,
+        plan: &MixPlan,
+        a: &TrackAnalysis,
+        b: &TrackAnalysis,
+        slot: usize,
+        u: f32,
+        sec_a: f32,
+    ) -> (f32, f32) {
+        let reference = self
+            .0
+            .unmixed_a_at_slot(slot)
+            .unwrap_or_else(|| 10f32.powf(unmixed(a, sec_a) / 10.));
+        let full = if plan.six_stem_mix.is_some() {
+            self.0.eval_six_full_slot(plan, a, b, slot, u)
+        } else {
+            self.0.eval_full_slot(
+                plan,
+                slot,
+                u,
+                |hints, pre_sources| compute_controls(plan, a, b, u, hints, pre_sources),
+                |controls, powers| apply_controls_with_powers(controls, a, b, [1.; 4], powers),
+            )
+        };
+        let heard = full.iter().sum::<f32>().max(1e-12);
+        (reference, heard)
+    }
+}
+
+pub(crate) fn with_foreground_session<T>(
+    plan: &MixPlan,
+    a: &TrackAnalysis,
+    b: &TrackAnalysis,
+    f: impl FnOnce(Option<&mut ForegroundSession<'_>>) -> T,
+) -> T {
+    routed::with_session(plan, a, b, |session| match session {
+        Some(s) => {
+            let mut fg = ForegroundSession(s);
+            f(Some(&mut fg))
+        }
+        None => f(None),
+    })
+}
+
 /// Separate routed powers so musical comparisons can remove each recording's
 /// mastering gain without changing any playback controls.
 pub(crate) fn deck_power(plan: &MixPlan, a: &TrackAnalysis, b: &TrackAnalysis, u: f32) -> [f32; 2] {
+    if plan.six_stem_mix.is_some() {
+        return routed::eval_six_full(plan, a, b, u);
+    }
     routed::eval_full(
         plan,
         a,
@@ -186,6 +344,9 @@ pub(crate) fn foreground_power(
 ) -> Option<([f32; 2], [f32; 2])> {
     a.stems.as_ref()?;
     b.stems.as_ref()?;
+    if plan.six_stem_mix.is_some() {
+        return Some(routed::eval_six_foreground(plan, a, b, u));
+    }
     Some(routed::eval_foreground(
         plan,
         a,
@@ -315,27 +476,53 @@ fn deck_controls(
     lp: f32,
     hp: f32,
 ) -> routed::Deck {
-    let eq0 = lin(db0);
-    let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
-    let eq2 = if db2 == db1 {
-        eq1
-    } else if db2 == db0 {
-        eq0
+    let [eq0, eq1, eq2] = if db0 == 0. && db1 == 0. && db2 == 0. {
+        [1., 1., 1.]
     } else {
-        lin(db2)
+        let eq0 = lin(db0);
+        let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+        let eq2 = if db2 == db1 {
+            eq1
+        } else if db2 == db0 {
+            eq0
+        } else {
+            lin(db2)
+        };
+        [eq0, eq1, eq2]
     };
-    let (fg0, fg1, fg2) = if lp == 20000. && hp == 20. {
-        (
-            NEUTRAL_FILTER_GAIN[0],
-            NEUTRAL_FILTER_GAIN[1],
-            NEUTRAL_FILTER_GAIN[2],
-        )
+    let ft = filter_gain_table();
+    let [fg0, fg1, fg2] = if lp == 20000. {
+        if hp == ft.exp20 {
+            ft.fg_20k_exp20
+        } else if hp == 20. {
+            NEUTRAL_FILTER_GAIN
+        } else if hp == ft.exp250 {
+            ft.fg_20k_exp250
+        } else {
+            [
+                filter_gain_band(lp, hp, 0),
+                filter_gain_band(lp, hp, 1),
+                filter_gain_band(lp, hp, 2),
+            ]
+        }
+    } else if lp == ft.exp20k {
+        if hp == ft.exp20 {
+            ft.fg_exp20k_exp20
+        } else if hp == ft.exp250 {
+            ft.fg_exp20k_exp250
+        } else {
+            [
+                filter_gain_band(lp, hp, 0),
+                filter_gain_band(lp, hp, 1),
+                filter_gain_band(lp, hp, 2),
+            ]
+        }
     } else {
-        (
+        [
             filter_gain_band(lp, hp, 0),
             filter_gain_band(lp, hp, 1),
             filter_gain_band(lp, hp, 2),
-        )
+        ]
     };
     routed::Deck {
         source: src,
@@ -355,33 +542,74 @@ fn projected_controls(
     p: &MixPlan,
     u: f32,
     row: &routed::Knot,
+    is_interior: bool,
     src: [routed::SourceDeck; 2],
 ) -> routed::Controls {
     let x = (row.route.crossfader.clamp(-1., 1.) + 1.) * 0.5;
-    std::array::from_fn(|d| {
-        let (power, db) = if d == 0 {
-            if p.outgoing_source.nodes.is_empty() {
-                return None;
-            }
-            (1. - x, row.gain_a)
+    let ft = filter_gain_table();
+    let build = |d: usize, power: f32, db: f32| -> routed::Deck {
+        let g = power.sqrt() * lin(db);
+        let [db0, db1, db2] = row.eq[d];
+        let [eq0, eq1, eq2] = if db0 == 0. && db1 == 0. && db2 == 0. {
+            [1., 1., 1.]
         } else {
-            if p.incoming_source.nodes.is_empty() || u + 0.0001 < p.incoming_start_bar {
-                return None;
-            }
-            (x, row.route.gain_db)
+            let eq0 = lin(db0);
+            let eq1 = if db1 == db0 { eq0 } else { lin(db1) };
+            let eq2 = if db2 == db1 {
+                eq1
+            } else if db2 == db0 {
+                eq0
+            } else {
+                lin(db2)
+            };
+            [eq0, eq1, eq2]
         };
-        if power <= 0. {
-            return None;
+        let hz = row.hp[d];
+        let [fg0, fg1, fg2] = if hz == 20. {
+            if is_interior {
+                ft.fg_20k_exp20
+            } else {
+                NEUTRAL_FILTER_GAIN
+            }
+        } else if hz == 250. && is_interior {
+            ft.fg_20k_exp250
+        } else {
+            let hp = if is_interior {
+                hz.max(1.).ln().exp()
+            } else {
+                hz
+            };
+            [
+                filter_gain_band(20000., hp, 0),
+                filter_gain_band(20000., hp, 1),
+                filter_gain_band(20000., hp, 2),
+            ]
+        };
+        let (source, nearby_idx, nearby_count) = src[d];
+        routed::Deck {
+            source,
+            selected: row.route.stems[d].map(|v| v.clamp(0., 1.)),
+            multiplier: [
+                (g * eq0 * fg0).powi(2),
+                (g * eq1 * fg1).powi(2),
+                (g * eq2 * fg2).powi(2),
+            ],
+            nearby_idx,
+            nearby_count,
         }
-        Some(deck_controls(
-            src[d],
-            row.route.stems[d].map(|v| v.clamp(0., 1.)),
-            power.sqrt() * lin(db),
-            row.eq[d],
-            20000.,
-            row.cutoff(d),
-        ))
-    })
+    };
+    let d0 = if !p.outgoing_source.nodes.is_empty() && (1. - x) > 0. {
+        Some(build(0, 1. - x, row.gain_a))
+    } else {
+        None
+    };
+    let d1 = if !p.incoming_source.nodes.is_empty() && u + 0.0001 >= p.incoming_start_bar && x > 0.
+    {
+        Some(build(1, x, row.route.gain_db))
+    } else {
+        None
+    };
+    [d0, d1]
 }
 
 #[inline]
@@ -572,6 +800,11 @@ pub(crate) fn sanitize(plan: &mut MixPlan) {
     ] {
         clamp(line, 20., 20000.);
     }
+    if let Some(stems) = &mut plan.six_stem_mix {
+        for line in stems.outgoing.iter_mut().chain(stems.incoming.iter_mut()) {
+            clamp(line, 0., 1.);
+        }
+    }
     if let Some(stems) = &mut plan.stem_mix {
         for line in stems.outgoing.iter_mut().chain(stems.incoming.iter_mut()) {
             clamp(line, 0., 1.);
@@ -611,5 +844,184 @@ mod tests {
         assert_eq!(power, deck_power(&plan, &a, &a, 1.)[0]);
         plan.lanes.filter_a.lp_hz = Polyline::constant(1010.);
         assert!(power < deck_power(&plan, &a, &a, 1.)[0]);
+    }
+
+    #[test]
+    fn six_stem_routed_cache_matches_stateless_measure_bit_for_bit() {
+        use mixless_protocol::{MixPlanSummary, SectionLabel, SixStemMix, StemPower, StrategyId};
+        let make = |id: i64, phase: f32| {
+            let mut t = crate::stem_regressions::with_stems(crate::tests::track(
+                id,
+                126.,
+                "8A",
+                SectionLabel::Drop,
+                16,
+                0.85,
+                0.22,
+            ));
+            let stems = t.stems.as_mut().unwrap();
+            stems.version = 3;
+            for (k, f) in stems.frames.iter_mut().enumerate() {
+                let s = k as f32 * 0.09 + phase;
+                let amps = [
+                    0.22 + 0.10 * s.sin().abs(),
+                    0.30 + 0.11 * (s * 1.3).cos().abs(),
+                    0.18 + 0.08 * (s * 0.7).sin().abs(),
+                    0.26 + 0.09 * (s * 1.1).cos().abs(),
+                    0.16 + 0.07 * (s * 1.7).sin().abs(),
+                    0.09 + 0.04 * (s * 2.1).cos().abs(),
+                ];
+                let bands = std::array::from_fn(|bnd| {
+                    let scale = [0.45, 0.35, 0.20][bnd];
+                    let mut m = [0.0f32; 21];
+                    for i in 0..6 {
+                        m[i] = scale * amps[i] * amps[i];
+                    }
+                    let mut next = 6;
+                    for i in 0..6 {
+                        for j in i + 1..6 {
+                            m[next] = scale * amps[i] * amps[j] * 0.12 * ((i + j) as f32).cos();
+                            next += 1;
+                        }
+                    }
+                    m
+                });
+                f.power = Some(Box::new(StemPower { rms: amps, bands }));
+            }
+            t
+        };
+        let a = make(1, 0.1);
+        let b = make(2, 0.8);
+        let mut plan = MixPlan {
+            summary: Some(MixPlanSummary {
+                pair: (a.track_id, b.track_id),
+                strategy: StrategyId::StemSwap,
+                score: 0.82,
+                used_fallback: false,
+                length_bars: 8,
+            }),
+            incoming_start_bar: 1.0,
+            outgoing_source: Polyline {
+                nodes: vec![(0., 2.), (8., 18.)],
+            },
+            incoming_source: Polyline {
+                nodes: vec![(0., 0.), (8., 16.)],
+            },
+            six_stem_mix: Some(Box::new(SixStemMix {
+                outgoing: std::array::from_fn(|i| Polyline {
+                    nodes: vec![(0., 1.), (4. + i as f32 * 0.25, 0.5), (8., 0.)],
+                }),
+                incoming: std::array::from_fn(|i| Polyline {
+                    nodes: vec![(0., 0.), (2. + i as f32 * 0.25, 0.6), (8., 1.)],
+                }),
+            })),
+            ..Default::default()
+        };
+        plan.lanes.xfader = Polyline {
+            nodes: vec![(0., -1.), (4., 0.), (8., 1.)],
+        };
+        plan.lanes.gain_a = Polyline {
+            nodes: vec![(0., 0.), (8., -3.)],
+        };
+        plan.lanes.gain_b = Polyline {
+            nodes: vec![(0., -2.), (8., 0.)],
+        };
+        plan.lanes.eq_a.low = Polyline {
+            nodes: vec![(0., 0.), (8., -12.)],
+        };
+        plan.lanes.eq_b.low = Polyline {
+            nodes: vec![(0., -12.), (8., 0.)],
+        };
+        plan.lanes.filter_a.lp_hz = Polyline {
+            nodes: vec![(0., 20000.), (8., 2500.)],
+        };
+        plan.lanes.filter_b.hp_hz = Polyline {
+            nodes: vec![(0., 250.), (8., 20.)],
+        };
+
+        let ev = evidence::Evidence::new(&a, &b);
+        let _ev_scope = ev.enter();
+        let grid = routed::SourceGrid::new(&plan, &a, &b);
+        routed::with_plan_sources(&plan, &a, &b, Some(grid), || {
+            with_foreground_session(&plan, &a, &b, |mut session| {
+                let s = session
+                    .as_deref_mut()
+                    .expect("six-stem foreground session active");
+                for slot in 0..=128 {
+                    let u = slot as f32 / 16.;
+                    let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                    let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                    let expected_full = [ref_a.total.to_bits(), ref_b.total.to_bits()];
+                    let expected_fg = (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    );
+                    let fg = s.foreground_at_slot(&plan, &a, &b, slot, u).unwrap();
+                    assert_eq!(
+                        (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                        expected_fg
+                    );
+                    let (_, heard) =
+                        s.peak_at_slot(&plan, &a, &b, slot, u, plan.outgoing_source.sample(u));
+                    assert_eq!(
+                        heard.to_bits(),
+                        (ref_a.total + ref_b.total).max(1e-12).to_bits()
+                    );
+                    let _ = expected_full;
+                }
+            });
+            for slot in 0..=128 {
+                let u = slot as f32 / 16.;
+                let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                assert_eq!(
+                    deck_power(&plan, &a, &b, u).map(f32::to_bits),
+                    [ref_a.total.to_bits(), ref_b.total.to_bits()]
+                );
+                let fg = foreground_power(&plan, &a, &b, u).unwrap();
+                assert_eq!(
+                    (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                    (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    )
+                );
+            }
+            // Non-1/16 off-grid point via `cache.extra`
+            for u in [0.13, 2.71, 5.39, 7.83] {
+                let ref_a = crate::six::signal::measure(&plan, &a, 0, u);
+                let ref_b = crate::six::signal::measure(&plan, &b, 1, u);
+                assert_eq!(
+                    deck_power(&plan, &a, &b, u).map(f32::to_bits),
+                    [ref_a.total.to_bits(), ref_b.total.to_bits()]
+                );
+                let fg = foreground_power(&plan, &a, &b, u).unwrap();
+                assert_eq!(
+                    (fg.0.map(f32::to_bits), fg.1.map(f32::to_bits)),
+                    (
+                        [
+                            (ref_a.dry[0] + ref_a.dry[2]).to_bits(),
+                            (ref_b.dry[0] + ref_b.dry[2]).to_bits(),
+                        ],
+                        [
+                            (ref_a.heard[0] + ref_a.heard[2]).to_bits(),
+                            (ref_b.heard[0] + ref_b.heard[2]).to_bits(),
+                        ],
+                    )
+                );
+            }
+        });
     }
 }

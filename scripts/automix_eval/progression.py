@@ -156,7 +156,7 @@ def _peak_handoff(plan, pair, a, b, arrival):
     return a.edge(tonal['source_seconds'], True)
 
 
-def measure(plan, pair, arrangements, *, source_aware=False):
+def measure(plan, pair, arrangements, *, source_aware=False, landing_fit=None):
     h = pair['handoff']
     first, last = h.get('incoming_first_heard'), h.get('outgoing_last_heard')
     if h.get('status') != 'observed' or not first or not last:
@@ -185,6 +185,11 @@ def measure(plan, pair, arrangements, *, source_aware=False):
     lost_build = exit_edge['section'] == 'build_up' and landing not in (*PEAKS, 'build_up')
     section = max(interruption, float(lost_build))
     movement = max(join, overlap or 0.)
+    if landing_fit:
+        if landing_fit['status'] != 'observed':
+            return {'status': 'missing_drop_landing', 'score': None}
+        # Charge a weak drop once within the existing movement axis.
+        movement = max(movement, min(1., max(0., (landing_fit['deficit'] - 3.) / 6.)))
     return {
         'status': 'observed',
         'score': round(100 * (1 - (.30 * phrase + .35 * section + .35 * movement)), 2),

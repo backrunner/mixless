@@ -60,12 +60,24 @@ fn delayed_clock_has_the_same_rates_knots_and_rejections() {
                         .map(|(u, t)| (u.to_bits(), t.to_bits()))
                         .collect::<Vec<_>>()
                 };
+                let grid_bits = |g: &SourceGrid, t: &TrackAnalysis| {
+                    g.to_vec(t)
+                        .into_iter()
+                        .map(|(u, sec)| (u.to_bits(), sec.to_bits()))
+                        .collect::<Vec<_>>()
+                };
                 assert_eq!(bits(early.clock), bits(clock));
                 assert_eq!(bits(early.master), bits(master));
                 assert_eq!(bits(early.lanes.rate_a), bits(late.lanes.rate_a));
                 assert_eq!(bits(early.lanes.rate_b), bits(late.lanes.rate_b));
-                assert_eq!(bits(early.source_a), bits(late.source_a));
-                assert_eq!(bits(early.source_b), bits(late.source_b));
+                assert_eq!(
+                    grid_bits(&early.source_a, &a),
+                    grid_bits(&late.source_a, &a)
+                );
+                assert_eq!(
+                    grid_bits(&early.source_b, &b),
+                    grid_bits(&late.source_b, &b)
+                );
             }
             _ => panic!("timing result changed for {bpm} BPM"),
         }
@@ -87,7 +99,8 @@ fn voice_cursor_matches_original_queries_with_grid_rounding_gaps_and_wraps() {
                 .map(|i| (i as f32 / 64., Grid(&t).sec(4.5 + i as f32 / 16.)))
                 .collect(),
         };
-        let mut cursor = VoiceCursor::new(&t, &source);
+        let grid = SourceGrid::Explicit(source.nodes.clone());
+        let mut cursor = VoiceCursor::new(&t, &grid);
         for meter in [3, 4, 7] {
             let samples = n * meter * 4;
             for j in 0..samples {

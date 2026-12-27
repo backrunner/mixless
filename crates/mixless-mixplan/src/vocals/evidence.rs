@@ -82,6 +82,7 @@ pub(crate) fn note_supported(t: &TrackAnalysis, note: &StemNote) -> bool {
 struct VocalNote {
     start_sec: f32,
     end_sec: f32,
+    confidence: f32,
     supported: bool,
 }
 
@@ -97,11 +98,18 @@ struct ActiveFrame {
 pub(crate) struct VocalIndex {
     monotonic_ends: bool,
     monotonic_notes: bool,
+    notes_valid_spans: bool,
     notes: Vec<VocalNote>,
     prefix_max_end: Vec<f32>,
     prefix_max_supported_end: Vec<f32>,
     active_frames: Vec<ActiveFrame>,
     rms0_sq: Vec<f32>,
+    // `next_active_idx[i]` is the first `j >= i` with `vocal_activity >= 0.2 && !negligible`.
+    next_active_idx: Vec<u32>,
+    // `next_non_neg_idx[i]` is the first `j >= i` with `!negligible`.
+    next_non_neg_idx: Vec<u32>,
+    // `gap_prefix[i]` counts adjacent pairs `j < i` with `!(frames[j].end_sec >= frames[j + 1].start_sec)`.
+    gap_prefix: Vec<u32>,
     replies: cache::Replies,
     patterns: OnceLock<Box<[OnceLock<Option<VocalPattern>>]>>,
 }
@@ -112,11 +120,15 @@ impl VocalIndex {
             return Self {
                 monotonic_ends: true,
                 monotonic_notes: true,
+                notes_valid_spans: true,
                 notes: Vec::new(),
                 prefix_max_end: Vec::new(),
                 prefix_max_supported_end: Vec::new(),
                 active_frames: Vec::new(),
                 rms0_sq: Vec::new(),
+                next_active_idx: vec![0],
+                next_non_neg_idx: vec![0],
+                gap_prefix: vec![0],
                 replies: cache::Replies::default(),
                 patterns: OnceLock::new(),
             };
@@ -127,11 +139,16 @@ impl VocalIndex {
                 && w[0].start_sec <= w[1].start_sec
         });
         let mut notes = Vec::new();
+        let mut notes_valid_spans = true;
         for n in &stems.notes {
             if n.stem == StemKind::Vocals && n.confidence >= 0.45 {
+                if !n.start_sec.is_finite() || !n.end_sec.is_finite() || n.start_sec > n.end_sec {
+                    notes_valid_spans = false;
+                }
                 notes.push(VocalNote {
                     start_sec: n.start_sec,
                     end_sec: n.end_sec,
+                    confidence: n.confidence,
                     supported: note_supported(t, n),
                 });
             }
@@ -184,17 +201,179 @@ impl VocalIndex {
                 });
             }
         }
+        let frame_count = stems.frames.len();
+        let mut next_active_idx = vec![frame_count as u32; frame_count + 1];
+        let mut next_non_neg_idx = vec![frame_count as u32; frame_count + 1];
+        let mut cur_active = frame_count as u32;
+        let mut cur_non_neg = frame_count as u32;
+        for i in (0..frame_count).rev() {
+            let f = &stems.frames[i];
+            let neg = f.rms[0].powi(2) <= (f.rms[1].powi(2) + f.rms[2].powi(2)) * 0.0001;
+            if !neg {
+                cur_non_neg = i as u32;
+                if f.vocal_activity >= 0.2 {
+                    cur_active = i as u32;
+                }
+            }
+            next_active_idx[i] = cur_active;
+            next_non_neg_idx[i] = cur_non_neg;
+        }
+        let mut gap_prefix = Vec::with_capacity(frame_count + 1);
+        gap_prefix.push(0u32);
+        let mut gaps = 0u32;
+        for i in 0..frame_count {
+            if i + 1 < frame_count && !(stems.frames[i].end_sec >= stems.frames[i + 1].start_sec) {
+                gaps += 1;
+            }
+            gap_prefix.push(gaps);
+        }
         Self {
             monotonic_ends,
             monotonic_notes,
+            notes_valid_spans,
             notes,
             prefix_max_end,
             prefix_max_supported_end,
             active_frames,
             rms0_sq,
+            next_active_idx,
+            next_non_neg_idx,
+            gap_prefix,
             replies: cache::Replies::default(),
             patterns: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn notes_len(&self) -> usize {
+        self.notes.len()
+    }
+
+    #[inline]
+    pub(crate) fn monotonic_ends(&self) -> bool {
+        self.monotonic_ends
+    }
+
+    #[inline]
+    pub(crate) fn has_any_pattern_near(&self, lo: f32, hi: f32) -> bool {
+        if self.notes.len() < 6 {
+            return false;
+        }
+        if !self.monotonic_notes || !lo.is_finite() || !hi.is_finite() {
+            return true;
+        }
+        let max_start = hi + 6.01;
+        let min_end = lo - 6.01;
+        let upper = self.notes.partition_point(|n| n.start_sec < max_start);
+        if upper < 6 || self.prefix_max_end[upper - 1] <= min_end {
+            return false;
+        }
+        let mut count = 0usize;
+        for k in (0..upper).rev() {
+            if self.prefix_max_end[k] <= min_end {
+                break;
+            }
+            if self.notes[k].end_sec > min_end {
+                count += 1;
+                if count >= 6 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self, idx: usize) -> bool {
+        self.next_active_idx[idx] == idx as u32
+    }
+
+    #[inline]
+    pub(crate) fn any_active_in(&self, first: usize, last: usize) -> bool {
+        self.next_active_idx[first] < last as u32
+    }
+
+    #[inline]
+    pub(crate) fn all_negligible_in(&self, first: usize, last: usize) -> bool {
+        self.next_non_neg_idx[first] >= last as u32
+    }
+
+    #[inline]
+    pub(crate) fn contiguous_in(&self, first: usize, last: usize) -> bool {
+        last <= first + 1 || self.gap_prefix[last - 1] == self.gap_prefix[first]
+    }
+
+    #[inline]
+    pub(crate) fn has_supported_note(&self, start: f32, end: f32) -> Option<bool> {
+        if !self.monotonic_notes {
+            return None;
+        }
+        let hi = self.notes.partition_point(|n| n.start_sec < end);
+        Some(hi > 0 && self.prefix_max_supported_end[hi - 1] > start)
+    }
+
+    /// True iff any vocal note (`confidence >= 0.45`) satisfies `lo < end_sec < hi`.
+    #[inline]
+    pub(crate) fn has_note_ending_in(&self, lo: f32, hi: f32) -> Option<bool> {
+        if !self.monotonic_notes || !self.notes_valid_spans || !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        let upper = self.notes.partition_point(|n| n.start_sec < hi);
+        if upper == 0 || self.prefix_max_end[upper - 1] <= lo {
+            return Some(false);
+        }
+        for k in (0..upper).rev() {
+            if self.prefix_max_end[k] <= lo {
+                break;
+            }
+            let e = self.notes[k].end_sec;
+            if e > lo && e < hi {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// True iff any vocal note (`confidence >= 0.45`) has `start_sec < max_start && end_sec > min_end`.
+    #[inline]
+    pub(crate) fn has_note_spanning(&self, max_start: f32, min_end: f32) -> Option<bool> {
+        if !self.monotonic_notes || !max_start.is_finite() || !min_end.is_finite() {
+            return None;
+        }
+        let upper = self.notes.partition_point(|n| n.start_sec < max_start);
+        Some(upper > 0 && self.prefix_max_end[upper - 1] > min_end)
+    }
+
+    /// True iff any vocal note (`confidence >= min_conf`) has `(start_sec - sec).abs() < tol`.
+    #[inline]
+    pub(crate) fn has_note_starting_near(&self, sec: f32, tol: f32, min_conf: f32) -> Option<bool> {
+        if !self.monotonic_notes || !sec.is_finite() {
+            return None;
+        }
+        let lo = self.notes.partition_point(|n| n.start_sec <= sec - tol);
+        for n in &self.notes[lo..] {
+            if n.start_sec >= sec + tol {
+                break;
+            }
+            if (n.start_sec - sec).abs() < tol && n.confidence >= min_conf {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    #[inline]
+    pub(crate) fn continues_cached(&self, t: &TrackAnalysis, sec: f32) -> bool {
+        if t.stems.is_none() || sec <= 0.001 || sec >= t.duration_sec - 0.001 {
+            return false;
+        }
+        let cont = if cfg!(feature = "trace") {
+            self.continuation(t, sec)
+        } else {
+            self.replies.get(sec, || self.continuation(t, sec))
+        }
+        .unwrap_or_else(|| measure_continuation(t, sec));
+        cont == Continuation::Continuing
     }
 
     pub(crate) fn pattern_at(
@@ -242,7 +421,7 @@ impl VocalIndex {
         }
     }
 
-    fn held_note(&self, sec: f32) -> Option<bool> {
+    pub(crate) fn held_note(&self, sec: f32) -> Option<bool> {
         if !self.monotonic_notes {
             return None;
         }

@@ -363,6 +363,35 @@ pub(super) fn expand(
 /// introduce the incoming drums only after the outgoing kit has completely
 /// exited so unsynchronized rhythms never collide.
 pub(super) fn vocal_rest_at(track: &mixless_protocol::TrackAnalysis, sec: f32) -> bool {
+    if let Some(stems) = &track.stems {
+        if let Some(result) = crate::level::evidence::with_track_vocal(track, |power, vi| {
+            let i = power.frame_index_at(sec);
+            let Some(f) = stems.frames.get(i).filter(|f| f.start_sec <= sec) else {
+                return Some(false);
+            };
+            if vi
+                .pattern_at(track, i, (f.start_sec + f.end_sec) * 0.5)
+                .is_some()
+            {
+                return Some(true);
+            }
+            // Reject active frames and held notes before paying for continuation.
+            if vi.is_active(i) {
+                return Some(false);
+            }
+            let audible = !vi.all_negligible_in(i, i + 1);
+            if audible
+                && vi
+                    .held_note(sec)
+                    .unwrap_or_else(|| crate::vocals::held_note(track, sec))
+            {
+                return Some(false);
+            }
+            Some(!vi.continues_cached(track, sec))
+        }) {
+            return result;
+        }
+    }
     if crate::vocals::pattern::at(track, sec).is_some() {
         return true;
     }

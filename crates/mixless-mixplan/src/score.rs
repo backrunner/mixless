@@ -336,6 +336,19 @@ pub(crate) fn score(
             / 0.13)
             .clamp(0.0, 1.0)
     };
+    let drop_cost = if c.strategy == Id::DropCut {
+        // The catalogue fade crosses at 13/16 of the overlap, unlike
+        // the smooth planner's boundary cut, where B launches at exit.
+        let cross = 0.8125;
+        crate::energy::drop::cost(
+            a,
+            b,
+            c.start_sec + cross * (c.out_sec - c.start_sec),
+            c.in_sec + cross * (c.end_sec - c.in_sec),
+        )?
+    } else {
+        0.
+    };
     let result = ScoreComponents {
         phrase_align: (phrase + hot_bonus).min(1.0),
         section_compat: structure,
@@ -351,6 +364,7 @@ pub(crate) fn score(
             / c.strategy.default_bars() as f32,
     }
     .normalized();
+    let result = (result - drop_cost).max(0.);
     if sa == S::Drop && sb == S::Drop && result < 0.75 {
         None
     } else {

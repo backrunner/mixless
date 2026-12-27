@@ -58,13 +58,66 @@ pub const STEM_NOTES: ModelArtifact = ModelArtifact {
 };
 pub const STEM_MODELS: [ModelArtifact; 2] = [STEM_SEPARATOR, STEM_NOTES];
 
+/// Opt-in downloads only. The distributable STEM_MODELS set remains
+/// unchanged. The fixed tensor readers are tied to these exact revisions.
+pub const DEFORMER_M: ModelArtifact = ModelArtifact {
+    name: "deformer_m.pt",
+    url: "https://huggingface.co/facebook/DeFormer/resolve/5e8783ca563f997dc697bc10c0241a1e42d63ee7/deformer_m.pt",
+    mirrors: &[
+        "https://hf-mirror.com/facebook/DeFormer/resolve/5e8783ca563f997dc697bc10c0241a1e42d63ee7/deformer_m.pt",
+    ],
+    sha256: "71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae",
+    max_size: 610_106_807,
+};
+pub const DEFORMER_S: ModelArtifact = ModelArtifact {
+    name: "deformer_s.pt",
+    url: "https://huggingface.co/facebook/DeFormer/resolve/5e8783ca563f997dc697bc10c0241a1e42d63ee7/deformer_s.pt",
+    mirrors: &[
+        "https://hf-mirror.com/facebook/DeFormer/resolve/5e8783ca563f997dc697bc10c0241a1e42d63ee7/deformer_s.pt",
+    ],
+    sha256: "b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718",
+    max_size: 184_163_829,
+};
+
+/// Identity of a complete inference pipeline. Both DeFormer checkpoints
+/// produce the same six controls, with distinct disk and evidence keys.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum StemModel {
+    #[default]
+    Four,
+    DeFormerM,
+    DeFormerS,
+}
+
+impl StemModel {
+    pub const fn artifact(self) -> ModelArtifact {
+        match self {
+            Self::Four => STEM_SEPARATOR,
+            Self::DeFormerM => DEFORMER_M,
+            Self::DeFormerS => DEFORMER_S,
+        }
+    }
+    pub const fn six(self) -> bool {
+        !matches!(self, Self::Four)
+    }
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Four => "BS-RoFormer",
+            Self::DeFormerM => "DeFormer-M",
+            Self::DeFormerS => "DeFormer-S",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn model_candidates_include_verified_mirrors_and_honor_base_override() {
-        for model in &STEM_MODELS {
+        for model in STEM_MODELS.iter().chain([&DEFORMER_M, &DEFORMER_S]) {
             let defaults = model.resolve_urls(None);
             assert!(
                 defaults.len() >= 2,

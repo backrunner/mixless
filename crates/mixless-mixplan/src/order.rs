@@ -4,7 +4,7 @@
 //! playlist, then played round and round in that order.
 /// Bump when ordering, pair scoring, or planner behavior can change Best order.
 /// Persisted orders also fingerprint the actual analyses and all planner options.
-pub const ORDER_VERSION: u32 = 50;
+pub const ORDER_VERSION: u32 = 51;
 
 pub use crate::scheduling::OrderPriority;
 pub use mixless_protocol::SetArc;
@@ -59,12 +59,15 @@ fn planned_cost(
         )
         .remove(0);
     let _scope = crate::level::evidence::Evidence::new(a, b).enter();
-    let mut cost = audible_cost(&plan, a, b, rough, energy);
-    // Apply the same repair surcharge in the initial matrix. Otherwise
-    // each round can choose a new predecessor for the same damaged line.
-    if crate::experience::vocal_fragment(&plan, b) {
-        cost += 1.;
-    }
+    let cost = crate::experience::with_plan_eval(&plan, a, b, || {
+        let mut c = audible_cost(&plan, a, b, rough, energy);
+        // Apply the same repair surcharge in the initial matrix. Otherwise
+        // each round can choose a new predecessor for the same damaged line.
+        if crate::experience::vocal_fragment(&plan, b) {
+            c += 1.;
+        }
+        c
+    });
     #[cfg(feature = "audit")]
     audit::write(
         &format!("pair-{}-{}", a.track_id.0, b.track_id.0),
@@ -83,13 +86,15 @@ pub(crate) fn audible_cost(
     let rough = 0.15 * rough;
     match &plan.summary {
         Some(_) if plan.failure_reason.is_none() && !same_recording(a, b) => {
-            // Reaching A's last stretch with no real overlap plays it out:
-            // a pair that can only do that is a worse neighbour than its
-            // score alone says.
-            (1. - crate::experience::merit(plan, a, b)).max(0.)
-                + rough
-                + energy
-                + audible_tonal_clash_cost(plan, a, b)
+            crate::experience::with_plan_eval(plan, a, b, || {
+                // Reaching A's last stretch with no real overlap plays it out:
+                // a pair that can only do that is a worse neighbour than its
+                // score alone says.
+                (1. - crate::experience::merit(plan, a, b)).max(0.)
+                    + rough
+                    + energy
+                    + audible_tonal_clash_cost(plan, a, b)
+            })
         }
         _ => 1.5 + rough,
     }
@@ -160,6 +165,11 @@ pub fn best_cycle_while_scheduled(
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cache = if cfg!(feature = "trace") { None } else { cache };
     active()?;
+    // Retain the queue and leave the pair cache untouched during a switch.
+    if tracks.iter().any(|track| !options.accepts(track)) {
+        progress(1, 1);
+        return Some((0..tracks.len()).collect());
+    }
     let session = crate::memo::Session::new(tracks);
     let _scope = session.enter();
     let n = tracks.len();

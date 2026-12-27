@@ -139,3 +139,47 @@ fn a_late_fade_can_remove_the_only_section_that_supported_a_shift() {
     b.stems.as_mut().unwrap().notes[0].confidence = 0.2;
     assert_eq!(decision(&p, &a, &b), Tuning::Planned);
 }
+
+#[test]
+fn keys_guard_the_planned_pitch_only_when_a_second_backing_is_audible() {
+    let (mut p, mut a, mut b) = exchange();
+    p.stem_mix = None;
+    let mut mix = crate::six::unity();
+    mix.incoming[0] = Polyline::constant(0.);
+    p.six_stem_mix = Some(Box::new(mix));
+    for (track, rms) in [
+        (&mut a, [0.1, 0.1, 0., 0., 0.2, 0.1]),
+        (&mut b, [0., 0.1, 0.2, 0., 0., 0.1]),
+    ] {
+        let s = track.stems.as_mut().unwrap();
+        s.version = mixless_protocol::StemAnalysis::SIX_VERSION;
+        for f in &mut s.frames {
+            f.power = Some(Box::new(mixless_protocol::StemPower {
+                rms,
+                ..Default::default()
+            }));
+        }
+    }
+    // A has Keys under its vocal, even without a transcribed keyboard note.
+    // Its vocal alone cannot override the tuning of both backing tracks.
+    let keys = StemKind::Keys.index();
+    assert_eq!(decision(&p, &a, &b), Tuning::Planned);
+    p.six_stem_mix.as_mut().unwrap().outgoing[keys] = Polyline::constant(0.);
+    assert_eq!(decision(&p, &a, &b), Tuning::Original);
+    p.six_stem_mix.as_mut().unwrap().outgoing[keys] = Polyline::constant(1.);
+    for f in &mut a.stems.as_mut().unwrap().frames {
+        f.power.as_mut().unwrap().rms[keys] = 0.;
+    }
+    // An open, silent keyboard and sounding SFX do not count as accompaniment.
+    assert_eq!(decision(&p, &a, &b), Tuning::Original);
+    let s = b.stems.as_mut().unwrap();
+    s.notes[0].stem = StemKind::Keys;
+    for f in &mut s.frames {
+        f.power
+            .as_mut()
+            .unwrap()
+            .rms
+            .swap(keys, StemKind::Instruments.index());
+    }
+    assert_eq!(decision(&p, &a, &b), Tuning::Original);
+}

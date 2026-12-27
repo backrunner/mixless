@@ -51,7 +51,7 @@ struct RoutingRow {
     playing: [bool; 2],
     faders: [f32; 2],
     gain_db: [f32; 2],
-    stems: [[f32; 4]; 2],
+    stems: [[f32; 6]; 2],
     eq: [[f32; 3]; 2],
     limiter_gr_db: f32,
     compressor_gr_db: f32,
@@ -95,11 +95,11 @@ fn parse_audit(v: &Value) -> Result<AuditFile, Box<dyn Error>> {
 }
 
 fn parse_routing(v: &Value) -> RoutingRow {
-    let mut stems = [[1.0f32; 4]; 2];
+    let mut stems = [[1.0f32; 6]; 2];
     if let Some(arr) = v["stems"].as_array() {
         for (d, deck) in arr.iter().take(2).enumerate() {
             if let Some(vals) = deck.as_array() {
-                for (s, val) in vals.iter().take(4).enumerate() {
+                for (s, val) in vals.iter().take(6).enumerate() {
                     stems[d][s] = val.as_f64().unwrap_or(1.0) as f32;
                 }
             }
@@ -462,12 +462,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         let line = line?;
         if !line.trim().is_empty() {
             let v: Value = serde_json::from_str(&line)?;
+            if audit_val["six_stems"] == true
+                && !v["stems"].as_array().is_some_and(|decks| {
+                    decks.len() == 2
+                        && decks.iter().all(|d| {
+                            d.as_array()
+                                .is_some_and(|g| g.len() == 6 && g.iter().all(Value::is_number))
+                        })
+                })
+            {
+                return Err("Expected six gains per deck in routing log".into());
+            }
             routing.push(parse_routing(&v));
         }
     }
     let analysis_bytes = std::fs::read(&args[3])?;
     let analyses_sha256 = sha256(&analysis_bytes);
     let analyses: Vec<TrackAnalysis> = serde_json::from_slice(&analysis_bytes)?;
+    if analyses.iter().any(|a| {
+        a.stems.as_ref().is_some_and(|s| s.six_lanes()) != (audit_val["six_stems"] == true)
+    }) {
+        return Err("Rendered layout and analyses differ".into());
+    }
     drop(analysis_bytes);
     let plan_bytes = std::fs::read(&args[4])?;
     let plans_sha256 = sha256(&plan_bytes);

@@ -3,6 +3,7 @@ use super::*;
 use ebur128::{EbuR128, Mode};
 
 #[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Metric {
     // K-weighted stereo power, then phase-aligned low/mid/high powers.
     pub power: [f64; 4],

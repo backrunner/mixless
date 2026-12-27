@@ -20,4 +20,5 @@ zstd = "0.14"
 [dev-dependencies]
 mixless-analyze.workspace = true
 mixless-engine.workspace = true
+quaaudio.workspace = true
 hound = "3"

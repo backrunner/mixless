@@ -231,10 +231,46 @@ impl MidiAction {
             LoopDouble { deck } => Command::LoopDouble { deck },
             BeatBack { deck } => Command::BeatJump { deck, bars: -1 },
             BeatForward { deck } => Command::BeatJump { deck, bars: 1 },
+            Stem {
+                deck,
+                stem: mixless_protocol::StemKind::Instruments,
+            } if d?.six_stems_ready && d?.stems_ready => Command::SetStemBacking {
+                deck,
+                value: range(d?.stem_gain[2], 0., 1.),
+            },
+            StemOther { deck } if d?.six_stems_ready && d?.stems_ready => Command::SetStemGain {
+                deck,
+                stem: mixless_protocol::StemKind::Instruments,
+                value: range(d?.stem_gain[2], 0., 1.),
+            },
+            StemMute { deck, stem } if pressed && d?.six_stems_ready && d?.stem_available(stem) => {
+                Command::SetStemMuted {
+                    deck,
+                    stem,
+                    muted: !d?.stem_muted[stem.index()],
+                }
+            }
+            StemEq { deck, stem, band } if d?.six_stems_ready && d?.stem_available(stem) => {
+                let current =
+                    mixless_protocol::stem_eq_position(d?.stem_eq_db[stem.index()][band.index()]);
+                let pos = range(current, 0., 1.);
+                // The neutral detent on 7-bit controllers is usually 64.
+                let db = if matches!(self.value, MidiValue::Absolute(64)) {
+                    0.
+                } else {
+                    mixless_protocol::stem_eq_db(pos)
+                };
+                Command::SetStemEq {
+                    deck,
+                    stem,
+                    band,
+                    db,
+                }
+            }
             Stem { deck, stem } if d?.stem_available(stem) => Command::SetStemGain {
                 deck,
                 stem,
-                value: range(d?.stem_gain[stem.index()], 0., 1.),
+                value: range(d?.stem_levels()[stem.index()], 0., 1.),
             },
             FxOn { deck, slot } => Command::SetFxBypass {
                 deck,

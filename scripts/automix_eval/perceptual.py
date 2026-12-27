@@ -1,7 +1,7 @@
 """Natural-listening perceptual & Live-DJ craft benchmark built atop automix_eval.
 
 Combines:
-1. Existing observer v9 + realism v4 metrics. The fault score keeps its realism v3
+1. Observer v10 and realism v4 metrics. The fault score keeps its realism v3
    meaning and anchors musical integrity; the mixing score is a separate axis.
 2. Rendered-PCM psychoacoustic measurements produced by `perceptual-bench`
    (K-weighted momentary/short-term LUFS continuity, 7-band spectral balance &

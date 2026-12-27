@@ -32,7 +32,7 @@ fn keys_cover_all_options_cues_offsets_and_shortlist_mode() {
     let original = Key::new(&ctx, &options, false);
     assert_ne!(original, Key::new(&ctx, &options, true));
     let mut variants = Vec::new();
-    for i in 0..9 {
+    for i in 0..10 {
         let mut o = options.clone();
         match i {
             0 => o.harmonic_key_shift = true,
@@ -43,6 +43,7 @@ fn keys_cover_all_options_cues_offsets_and_shortlist_mode() {
             5 => o.earliest_outgoing_sec = f32::from_bits(1),
             6 => o.outgoing_entry_sec = -0.,
             7 => o.stem_playback = true,
+            8 => o.six_stems = true,
             _ => o.live_moves = LiveMoves::Active,
         }
         variants.push(o);
@@ -367,4 +368,76 @@ fn groove_evidence_is_bound_to_the_exact_interval_and_session() {
     let session = Session::new(&[&t]);
     let _scope = session.enter();
     assert_eq!(groove(&t, range, |_, _, _| None), None);
+}
+
+#[test]
+#[cfg(not(feature = "trace"))]
+fn plan_session_reuses_set_evidence_and_preserves_exact_sequence_plans() {
+    use crate::{established_entry, PlanContext, PlanSession, Planner, PlannerOptions};
+    use mixless_protocol::{PerformanceOffset, SectionLabel};
+    let tracks: Vec<_> = [
+        (1, 124., "8A"),
+        (2, 126., "9A"),
+        (3, 128., "9A"),
+        (4, 125., "8A"),
+    ]
+    .into_iter()
+    .map(|(id, bpm, key)| {
+        crate::stem_regressions::with_stems(crate::tests::track(
+            id,
+            bpm,
+            key,
+            SectionLabel::Drop,
+            32,
+            0.85,
+            0.22,
+        ))
+    })
+    .collect();
+
+    let run_sequence = |use_session: bool| -> Vec<String> {
+        let refs: Vec<_> = tracks.iter().collect();
+        let session = use_session.then(|| PlanSession::new(&refs));
+        let _scope = session.as_ref().map(PlanSession::enter);
+        let mut offset = PerformanceOffset::identity();
+        let mut entry = 0.0f32;
+        let mut earliest = 0.0f32;
+        let mut out = Vec::new();
+        for i in 0..tracks.len() - 1 {
+            let ctx = PlanContext {
+                outgoing: &tracks[i],
+                incoming: &tracks[i + 1],
+                cues_out: &[],
+                cues_in: &[],
+                offset_a: offset,
+                offset_b: PerformanceOffset::identity(),
+            };
+            let planner = Planner::with_options(PlannerOptions {
+                harmonic_key_shift: true,
+                stem_playback: true,
+                outgoing_entry_sec: entry,
+                earliest_outgoing_sec: earliest,
+                ..Default::default()
+            });
+            let plan = planner.plan_with_following(&ctx, tracks.get(i + 2));
+            offset = plan.incoming_offset_end;
+            entry = established_entry(&plan, &tracks[i + 1]);
+            earliest = plan.t_end_b + offset.rate;
+            out.push(serde_json::to_string(&plan).unwrap());
+        }
+        if let Some(s) = &session {
+            // Every track's power and instrument caches must be populated in the shared session.
+            for t in &tracks {
+                let tc =
+                    s.0.shared
+                        .tracks
+                        .get(&(t as *const _ as usize))
+                        .expect("track registered");
+                assert!(tc.power.get().is_some());
+            }
+        }
+        out
+    };
+
+    assert_eq!(run_sequence(false), run_sequence(true));
 }

@@ -10,6 +10,9 @@ mod drum_build;
 mod gain;
 #[path = "automation/performance.rs"]
 mod performance;
+#[cfg(test)]
+#[path = "automation/stem_publication.rs"]
+mod stem_publication;
 pub use performance::{EnginePerformanceLane, EnginePerformanceMove};
 
 const STEP: usize = 32;
@@ -17,9 +20,9 @@ const STEP: usize = 32;
 const INSERT: usize = 3;
 const XF: u32 = 1;
 fn bit(index: usize, lane: usize) -> u32 {
-    1 << (1 + index * 11 + lane)
+    1 << (1 + index * 13 + lane)
 }
-// per physical deck: gain, EQ, filter, send, rate, pitch, loop, four stems.
+// per physical deck: gain, EQ, filter, send, rate, pitch, loop, six stems.
 
 #[derive(Default)]
 pub(super) struct AutomationShared {
@@ -109,7 +112,7 @@ struct DeckRejoin {
     send: u32,
     rate: u32,
     pitch: u32,
-    stems: [u32; 4],
+    stems: [u32; 6],
 }
 #[derive(Clone, Copy, Default)]
 struct RejoinRt {
@@ -152,7 +155,8 @@ struct SendRestore {
 }
 #[derive(Clone, Copy)]
 struct DeckPoint {
-    stems: Option<[u32; 4]>,
+    stems: Option<[u32; 6]>,
+    six: bool,
     gain: u32,
     compensation: i32,
     // Temporary dB offsets: low/mid/high, then vocals/drums/instruments/bass.
@@ -197,7 +201,7 @@ struct DensePlan {
     sample_rate: u32,
     points: Vec<Point>,
     gain_revision: Option<u64>,
-    gain_sources: Option<gain::Sources>,
+    source_ids: Option<gain::SourceIds>,
     reset_incoming: bool,
 }
 fn db(db: f32) -> u32 {
@@ -251,13 +255,12 @@ impl DensePlan {
         // Pin the source identities before deriving any envelope state. Host
         // edits and source publication use this short gate; DSP preparation
         // does not hold it. An intervening edit discards only compensation.
-        let sources = {
+        let (sources, controls_current) = {
             let _control = shared.automation.control.lock().expect("prepare sources");
-            if revision == shared.automation.gain_revision.load(Ordering::Acquire) {
-                gain::Sources::capture(slots)
-            } else {
-                None
-            }
+            (
+                gain::Sources::capture(slots),
+                revision == shared.automation.gain_revision.load(Ordering::Acquire),
+            )
         };
         let invalid = || EngineError::Protocol("invalid automix envelope or timing");
         let summary = plan.summary.as_ref().ok_or_else(invalid)?;
@@ -335,12 +338,13 @@ impl DensePlan {
             return Err(invalid());
         }
         let lanes = &plan.lanes;
-        if let Some(stems) = &plan.stem_mix {
-            if stems
-                .outgoing
-                .iter()
-                .chain(&stems.incoming)
-                .any(|l| !valid_line(l, 0., 1.))
+        if plan.stem_mix.is_some() && plan.six_stem_mix.is_some() {
+            return Err(invalid());
+        }
+        for incoming in [false, true] {
+            if plan
+                .stem_lines(incoming)
+                .is_some_and(|lines| lines.iter().any(|l| !valid_line(l, 0., 1.)))
             {
                 return Err(invalid());
             }
@@ -465,11 +469,34 @@ impl DensePlan {
         let fader_b = b.fader.load(Ordering::Relaxed) as f32 / 1000.;
         let fader_match = 20. * (fader_a.max(0.001) / fader_b.max(0.001)).log10();
         let mut points = Vec::with_capacity(total_frames.div_ceil(STEP) + 1);
-        let stem_ready = [a.stems_ready(), b.stems_ready()];
+        // Use the same pinned buffers for readiness and preview. A second
+        // try_lock during playback could transiently report zero lanes.
+        let stem_lanes = sources.as_ref().map_or([0; 2], gain::Sources::lanes);
+        let stem_ready = stem_lanes.iter().all(|&n| n >= 3);
+        let source_ids = if plan.six_stem_mix.is_some() {
+            Some(
+                sources
+                    .as_ref()
+                    .filter(|_| stem_lanes == [6, 6])
+                    .map(|s| s.ids.clone())
+                    .ok_or(EngineError::Protocol(
+                        "six-stem plan requires both six-stem sources",
+                    ))?,
+            )
+        } else {
+            None
+        };
+        if plan.stem_mix.is_some()
+            && (shared.stem_layout.load(Ordering::Acquire) == 6 || stem_lanes.contains(&6))
+        {
+            return Err(EngineError::Protocol(
+                "four-stem plan cannot drive a six-stem source",
+            ));
+        }
         // A stem-layered plan only avoids the tonal clash because stem
         // envelopes suppress it; without both aligned stem buffers it must be
         // rejected rather than silently degraded to full-spectrum overlap.
-        if plan.requires_stems && !(a.four_stems_ready() && b.four_stems_ready()) {
+        if plan.requires_stems && stem_lanes.iter().any(|&n| n < 4) {
             return Err(EngineError::Protocol(
                 "automix plan requires stem playback on both decks",
             ));
@@ -543,13 +570,16 @@ impl DensePlan {
                 };
                 let base_fader = if index == 0 { fader_a } else { fader_b };
                 DeckPoint {
+                    six: plan.six_stem_mix.is_some(),
                     stems: plan
-                        .stem_mix
-                        .as_ref()
-                        .filter(|_| stem_ready.iter().all(|r| *r))
-                        .map(|s| {
-                            let lines = if index == 0 { &s.outgoing } else { &s.incoming };
-                            std::array::from_fn(|i| (lines[i].sample(u) * 1000.).round() as u32)
+                        .stem_lines(index != 0)
+                        .filter(|_| stem_ready)
+                        .map(|lines| {
+                            std::array::from_fn(|i| {
+                                lines
+                                    .get(i)
+                                    .map_or(1000, |l| (l.sample(u) * 1000.).round() as u32)
+                            })
                         }),
                     gain: db(level - attenuation - post_comp_db),
                     compensation: 0,
@@ -721,10 +751,12 @@ impl DensePlan {
             outgoing,
             points,
             gain_revision: None,
-            gain_sources: None,
+            source_ids,
             reset_incoming: false,
         };
-        gain::compile(&mut dense, slots, shared, sources, revision);
+        if controls_current {
+            gain::compile(&mut dense, slots, shared, sources, revision);
+        }
         if a.playhead_frames() > start_frame + 1.0 {
             return Err(EngineError::Protocol(
                 "automix start passed during preparation; replan",
@@ -898,9 +930,17 @@ impl Engine {
                 "automix start passed before publication; replan",
             ));
         }
+        // Both checks use the same snapshot under the publication gate.
+        // Stale six-lane automation invalidates the plan. On an ordinary
+        // mix a source change can only invalidate optional compensation.
+        let sources_match = dense.source_ids.as_ref().is_some_and(|s| s.matches([a, b]));
         if a.track_id.load(Ordering::Relaxed) != pair.0 .0 as u64
             || b.track_id.load(Ordering::Relaxed) != pair.1 .0 as u64
             || b.playing.load(Ordering::Relaxed)
+            || (dense.plan.six_stem_mix.is_some() && !sources_match)
+            || (dense.plan.stem_mix.is_some()
+                && (self.shared.stem_layout.load(Ordering::Acquire) == 6
+                    || [a, b].iter().any(|d| d.stem_lanes() == 6)))
             || dense
                 .drum_build
                 .as_ref()
@@ -945,12 +985,11 @@ impl Engine {
         for band in 0..3 {
             b.eq_db[band].store(staged.eq[band], Ordering::Relaxed);
             b.eq_kill[band].store(false, Ordering::Relaxed);
-            if let Some(stems) = staged.stems {
-                b.stem_gain[band].store(stems[band], Ordering::Relaxed);
-            }
         }
         if let Some(stems) = staged.stems {
-            b.stem_gain[3].store(stems[3], Ordering::Relaxed);
+            for (slot, value) in b.stem_gain.iter().zip(stems) {
+                slot.store(value, Ordering::Relaxed);
+            }
         }
         let shared = &self.shared.automation;
         let overlap_bar = dense.plan.overlap_end_bar();
@@ -973,8 +1012,14 @@ impl Engine {
             .store(if glides { bit(incoming, 4) } else { 0 }, Ordering::Release);
         shared.recovery_dependencies.store(
             if recovers {
-                [1, 2, 4, 6, 7, 8, 9, 10]
+                let last_stem = if dense.plan.six_stem_mix.is_some() {
+                    12
+                } else {
+                    10
+                };
+                [1, 2, 4, 6]
                     .into_iter()
+                    .chain(7..=last_stem)
                     .fold(0, |mask, lane| mask | bit(incoming, lane))
             } else {
                 0
@@ -991,13 +1036,9 @@ impl Engine {
             .map_err(|_| EngineError::Protocol("automix lock poisoned"))?;
         retired.retain(|p| Arc::strong_count(p) > 1);
         let id = dense.id;
-        let gain_valid = dense.gain_revision.is_none_or(|r| {
-            r == shared.gain_revision.load(Ordering::Acquire)
-                && dense
-                    .gain_sources
-                    .as_ref()
-                    .is_some_and(|s| s.matches([a, b]))
-        });
+        let gain_valid = dense
+            .gain_revision
+            .is_none_or(|r| r == shared.gain_revision.load(Ordering::Acquire) && sources_match);
         shared.drum_decks.store(0, Ordering::Release);
         shared
             .send_preset
@@ -1182,6 +1223,9 @@ impl Engine {
                 | Command::SetXfCurve { .. }
                 | Command::SetXfReverse { .. }
                 | Command::SetStemGain { .. }
+                | Command::SetStemBacking { .. }
+                | Command::SetStemEq { .. }
+                | Command::SetStemMuted { .. }
                 | Command::SetEq { .. }
                 | Command::SetEqKill { .. }
                 | Command::SetChannelFilter { .. }
@@ -1237,7 +1281,21 @@ impl Engine {
             Command::SetChannelGain { deck, .. } | Command::SetChannelFader { deck, .. } => {
                 bit(deck.index(), 0)
             }
-            Command::SetStemGain { deck, stem, .. } => bit(deck.index(), 7 + stem.index()),
+            Command::SetStemBacking { deck, .. } => [2, 4, 5]
+                .into_iter()
+                .fold(0, |m, i| m | bit(deck.index(), 7 + i)),
+            Command::SetStemGain { deck, stem, .. } | Command::SetStemMuted { deck, stem, .. } => {
+                bit(deck.index(), 7 + stem.index())
+            }
+            // The EQ changes what masks a solo pitch glide. The fader
+            // remains automated, including its return to unity.
+            Command::SetStemEq { deck, stem, .. }
+                if auto.recovery_dependencies.load(Ordering::Acquire)
+                    & bit(deck.index(), 7 + stem.index())
+                    != 0 =>
+            {
+                auto.recovery_pitch.load(Ordering::Acquire)
+            }
             Command::SetEq { deck, .. } | Command::SetEqKill { deck, .. } => bit(deck.index(), 1),
             Command::SetFilter { deck, .. } | Command::SetChannelFilter { deck, .. } => {
                 bit(deck.index(), 2)
@@ -1710,7 +1768,7 @@ impl Shared {
                     s.keylock.store(locked, Ordering::Relaxed);
                 }
             }
-            for stem in 0..4 {
+            for stem in 0..6 {
                 d.stems[stem] = s.stem_gain[stem].load(Ordering::Relaxed);
             }
         }
@@ -1757,14 +1815,14 @@ impl Shared {
         if rejoin.mask & bit(incoming, 6) != 0 {
             b.loop_on.store(false, Ordering::Relaxed);
         }
-        for i in 0..4 {
+        for i in 0..6 {
             if rejoin.mask & bit(incoming, 7 + i) != 0 {
                 let target = staged.stems.map_or(1000, |s| s[i]);
                 b.stem_gain[i].store(target, Ordering::Relaxed);
                 b.stem_stretch_gain[i].store(target, Ordering::Relaxed);
             }
         }
-        for lane in 0..11 {
+        for lane in 0..13 {
             rejoin.mask &= !bit(incoming, lane);
         }
         if rejoin.mask & XF != 0 {
@@ -1812,7 +1870,7 @@ impl Shared {
         if rejoin.mask & bit(out, 6) != 0 {
             a.loop_on.store(false, Ordering::Relaxed);
         }
-        for i in 0..4 {
+        for i in 0..6 {
             if rejoin.mask & bit(out, 7 + i) != 0 {
                 let value = lerp_u32(from.stems[i], 1000, alpha);
                 a.stem_gain[i].store(value, Ordering::Relaxed);
@@ -1880,7 +1938,7 @@ impl Shared {
                     .min(plan.points.len() - 1);
                 let adv_stems = plan.points[adv_idx].decks[relative].stems.unwrap_or(stems);
                 let mut any_stem_auto = false;
-                for i in 0..4 {
+                for i in 0..6 {
                     let m = bit(index, 7 + i);
                     if cancelled & m == 0 {
                         s.stem_gain[i].store(blend(m, from.stems[i], stems[i]), Ordering::Relaxed);
@@ -1897,7 +1955,7 @@ impl Shared {
             } else {
                 s.stem_stretch_active.store(false, Ordering::Release);
                 if rejoin_alpha.is_some() {
-                    for i in 0..4 {
+                    for i in 0..6 {
                         let m = bit(index, 7 + i);
                         if cancelled & m == 0 && rejoin.mask & m != 0 {
                             let value = blend(m, from.stems[i], 1000);
@@ -2092,7 +2150,7 @@ mod tests {
             partial: true,
         }
     }
-    fn setup(outgoing: DeckId) -> (Engine, MixPlan) {
+    pub(super) fn setup(outgoing: DeckId) -> (Engine, MixPlan) {
         let engine = super::super::tests::test_engine(48000);
         engine.shared.decks[outgoing.index()]
             .track_id
@@ -2596,10 +2654,63 @@ mod tests {
         assert!(!snapshot.automix_on);
     }
     #[test]
+    fn late_rack_events_cannot_override_a_four_stem_performance() {
+        use mixless_protocol::{EqBand, StemKind};
+        let (engine, plan) = setup(DeckId::A);
+        let pause = || {
+            engine
+                .dispatch(Command::PlayPause { deck: DeckId::A })
+                .unwrap()
+        };
+        pause();
+        assert!(engine.try_select_stem_layout(false));
+        pause();
+        engine.load_plan(plan).unwrap();
+        let auto = &engine.shared.automation;
+        let revision = auto.gain_revision.load(Ordering::Acquire);
+        let deck = DeckId::B;
+        for cmd in [
+            Command::SetStemGain {
+                deck,
+                stem: StemKind::Keys,
+                value: 0.,
+            },
+            Command::SetStemMuted {
+                deck,
+                stem: StemKind::Drums,
+                muted: true,
+            },
+            Command::SetStemEq {
+                deck,
+                stem: StemKind::Vocals,
+                band: EqBand::Mid,
+                db: -6.,
+            },
+            Command::SetStemBacking { deck, value: 0. },
+        ] {
+            engine.dispatch(cmd).unwrap();
+        }
+        assert_eq!(auto.cancelled.load(Ordering::Acquire), 0);
+        assert_eq!(auto.gain_revision.load(Ordering::Acquire), revision);
+        assert_eq!(engine.snapshot().deck(deck).stem_levels(), [1.; 6]);
+    }
+
+    #[test]
     fn solo_pitch_recovery_completes_but_mask_takeover_and_skip_hold_actual_pitch() {
         for outgoing in [DeckId::A, DeckId::B] {
-            for action in 0..4 {
+            for action in 0..8 {
+                use mixless_protocol::{EqBand, SixStemMix, StemKind};
                 let (engine, mut plan) = transport_fixture();
+                if action >= 4 {
+                    for deck in [DeckId::A, DeckId::B] {
+                        attach_silent_stems(&engine, deck, true);
+                    }
+                    plan.six_stem_mix = Some(Box::new(SixStemMix {
+                        outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
+                        incoming: std::array::from_fn(|_| Polyline::constant(1.)),
+                    }));
+                    plan.requires_stems = true;
+                }
                 let incoming = if outgoing == DeckId::A {
                     DeckId::B
                 } else {
@@ -2649,6 +2760,36 @@ mod tests {
                         LaneId::EqB
                     }),
                     3 => engine.dispatch(Command::SkipAutomix).unwrap(),
+                    4 => engine
+                        .dispatch(Command::SetStemGain {
+                            deck: incoming,
+                            stem: StemKind::Keys,
+                            value: 0.5,
+                        })
+                        .unwrap(),
+                    5 => engine
+                        .dispatch(Command::SetStemMuted {
+                            deck: incoming,
+                            stem: StemKind::Sfx,
+                            muted: true,
+                        })
+                        .unwrap(),
+                    6 | 7 => {
+                        let deck = if action == 6 { incoming } else { outgoing };
+                        engine
+                            .dispatch(Command::SetStemEq {
+                                deck,
+                                stem: StemKind::Keys,
+                                band: EqBand::Mid,
+                                db: -8.,
+                            })
+                            .unwrap();
+                        assert_eq!(
+                            engine.shared.automation.cancelled.load(Ordering::Acquire)
+                                & bit(deck.index(), 7 + StemKind::Keys.index()),
+                            0
+                        );
+                    }
                     _ => (),
                 }
                 let audio = engine.render_offline(4 * 48000);
@@ -2657,7 +2798,7 @@ mod tests {
                 assert!(!snapshot.automix_on);
                 assert_eq!(
                     snapshot.deck(incoming).pitch_semitones,
-                    if action == 0 { 0. } else { pitch }
+                    if matches!(action, 0 | 7) { 0. } else { pitch }
                 );
                 assert!(!snapshot.deck(outgoing).playing);
                 assert!(snapshot.deck(incoming).playing);
@@ -2871,6 +3012,20 @@ mod tests {
         assert!(engine.prepare_plan_on(plan, DeckId::A).is_err());
         assert!(!engine.snapshot().automix_on);
     }
+    pub(super) fn attach_silent_stems(engine: &Engine, deck: DeckId, six: bool) {
+        let id = engine.snapshot().deck(deck).track_id.unwrap();
+        let source = engine.stem_source(deck, id).unwrap();
+        let lane = || vec![0.; source.samples.len()];
+        let stems = if six {
+            crate::StemBuffer::six(source.sample_rate, lane(), lane(), lane(), lane(), lane())
+        } else {
+            crate::StemBuffer::with_bass(source.sample_rate, lane(), lane(), lane())
+        };
+        assert!(engine
+            .attach_stems(deck, id, &source, Arc::new(stems.unwrap()))
+            .unwrap());
+    }
+
     #[test]
     fn automix_skip_stop_invalid_and_stale_plan() {
         let (engine, plan) = setup(DeckId::A);

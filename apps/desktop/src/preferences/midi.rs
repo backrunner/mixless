@@ -96,8 +96,10 @@ impl Preferences {
     }
 
     fn midi_targets(&self) -> Vec<MidiTarget> {
+        let six = self.core.six_stems();
         MidiTarget::all()
             .into_iter()
+            .filter(|t| six || !t.requires_six_stems())
             .filter(|t| self.midi_group.is_none_or(|g| t.group() == g))
             .collect()
     }
@@ -175,10 +177,12 @@ impl Preferences {
         self.controller_device = Some(message.device_id.clone());
         self.binding.device_id = Some(message.device_id);
         self.binding.set_address(message.address);
-        let moved = self.source_conflict().map(|b| b.target.label());
+        let moved = self
+            .source_conflict()
+            .map(|b| b.target.label_for(self.core.six_stems()));
         let success = format!(
             "Mapped {}: {}{}",
-            self.binding.target.label(),
+            self.binding.target.label_for(self.core.six_stems()),
             self.binding_text(&self.binding),
             moved.map_or(String::new(), |from| format!(" (moved from {from})")),
         );
@@ -205,7 +209,10 @@ impl Preferences {
                 ControlKind::Button | ControlKind::Momentary => "Press a MIDI button to bind",
             };
             (
-                format!("{}: {action}…", self.binding.target.label()),
+                format!(
+                    "{}: {action}…",
+                    self.binding.target.label_for(self.core.six_stems())
+                ),
                 theme::ACCENT,
             )
         } else if let Some((feedback, error)) = &self.midi_feedback {
@@ -324,13 +331,14 @@ impl Preferences {
             .collect();
         let selected = self.binding.target.clone();
         let state = cx.entity();
+        let six = self.core.six_stems();
         let table = gpui::uniform_list("midi-control-list", targets.len(), move |range, _, _| {
             range
                 .map(|index| {
                     let target = targets[index].clone();
                     let mapped = &sources[index];
                     let address = mapped.first().cloned().unwrap_or("—".into());
-                    let tooltip = format!("{}\n{}", target.label(), address);
+                    let tooltip = format!("{}\n{}", target.label_for(six), address);
                     let active = selected == target;
                     let state = state.clone();
                     div()
@@ -353,7 +361,7 @@ impl Preferences {
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::LINE_SOFT))
                         .child(
-                            ellipsized_text(target.label())
+                            ellipsized_text(target.label_for(six))
                                 .flex_1()
                                 .min_w_0()
                                 .w_0()
@@ -507,7 +515,7 @@ impl Preferences {
                     div()
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(self.binding.target.label()),
+                        .child(self.binding.target.label_for(self.core.six_stems())),
                 )
                 .child(
                     div()
@@ -612,7 +620,7 @@ impl Preferences {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.binding.target.label()),
+                    .child(self.binding.target.label_for(self.core.six_stems())),
             )
             .when(assigned.len() > 1, |el| {
                 el.child(
@@ -802,7 +810,7 @@ impl Preferences {
                         .text_color(theme::WARN)
                         .child(format!(
                             "This input controls {}. Assign will move it here.",
-                            other.target.label()
+                            other.target.label_for(self.core.six_stems())
                         )),
                 )
             })

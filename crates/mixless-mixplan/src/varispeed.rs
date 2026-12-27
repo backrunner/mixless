@@ -22,17 +22,16 @@ impl SpeedMatch {
     pub fn clock_fits(
         &self,
         clock: &mixless_protocol::Polyline,
-        source: &mixless_protocol::Polyline,
+        source: &[(f32, f32)],
         rate: &mixless_protocol::Polyline,
         pb: f32,
     ) -> bool {
-        if source.nodes.len() < 2 || source.nodes.len() != clock.nodes.len() {
+        if source.len() < 2 || source.len() != clock.nodes.len() {
             return false;
         }
         let mut low = f32::INFINITY;
         let mut high = 0f32;
         let actual = source
-            .nodes
             .windows(2)
             .zip(clock.nodes.windows(2))
             .map(|(s, t)| (s[1].1 - s[0].1) / (t[1].1 - t[0].1));

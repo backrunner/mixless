@@ -52,11 +52,9 @@ pub(super) fn arrange(
         .any(|l| l.sample(end_bar).abs() > 0.001)
         || plan.lanes.filter_b.lp_hz.sample_log(end_bar) < 19999.
         || plan.lanes.filter_b.hp_hz.sample_log(end_bar) > 20.01
-        || plan.stem_mix.as_ref().is_some_and(|s| {
-            s.incoming
-                .iter()
-                .any(|l| (l.sample(end_bar) - 1.).abs() > 0.001)
-        })
+        || plan
+            .stem_lines(true)
+            .is_some_and(|lines| lines.iter().any(|l| (l.sample(end_bar) - 1.).abs() > 0.001))
     {
         return;
     }
@@ -163,7 +161,11 @@ pub(super) fn arrange(
             return;
         }
     }
-    append(plan, b, target, window, planner.options.stem_playback);
+    // An appended solo must never make a dry six-stem pair depend on
+    // unavailable source buffers or change the mixer's lane count.
+    let mask =
+        planner.options.stem_playback && (!planner.options.six_stems || crate::six::ready(ctx));
+    append(plan, b, target, window, mask);
 }
 
 pub(super) fn departure(
@@ -275,17 +277,28 @@ fn append(plan: &mut MixPlan, b: &TrackAnalysis, target: f32, w: window::Window,
         extend(line, shaped(0., -cut));
     }
     if stems {
-        let mix = plan
-            .stem_mix
-            .get_or_insert_with(|| mixless_protocol::StemMix {
-                outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
-                incoming: std::array::from_fn(|_| Polyline::constant(1.)),
-            });
-        for i in [0, 2, 3] {
-            extend(
-                &mut mix.incoming[i],
-                shaped(1., 10_f32.powf(-depth.min(3.) / 20.)),
-            );
+        let mask = |lane: &mut Polyline| {
+            extend(lane, shaped(1., 10_f32.powf(-depth.min(3.) / 20.)));
+        };
+        if b.stems.as_ref().is_some_and(|s| s.six_lanes()) {
+            let mix = plan
+                .six_stem_mix
+                .get_or_insert_with(|| Box::new(crate::six::unity()));
+            // The kit and SFX stay open through a solo pitch restoration.
+            use mixless_protocol::StemKind::{Bass, Instruments, Keys, Vocals};
+            for stem in [Vocals, Instruments, Bass, Keys] {
+                mask(&mut mix.incoming[stem.index()]);
+            }
+        } else {
+            let mix = plan
+                .stem_mix
+                .get_or_insert_with(|| mixless_protocol::StemMix {
+                    outgoing: std::array::from_fn(|_| Polyline::constant(1.)),
+                    incoming: std::array::from_fn(|_| Polyline::constant(1.)),
+                });
+            for i in [0, 2, 3] {
+                mask(&mut mix.incoming[i]);
+            }
         }
         plan.requires_stems = true;
     }

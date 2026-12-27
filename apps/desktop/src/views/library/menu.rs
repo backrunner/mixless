@@ -108,7 +108,7 @@ impl UiState {
                         el.tooltip(|_, cx| {
                             cx.new(|_| {
                                 crate::views::TextTip(
-                                    "Reanalyze audio; keep manually placed cues.".into(),
+                                    "Keep manual cues and update stems if six-stem analysis is enabled.".into(),
                                 )
                             })
                             .into()
