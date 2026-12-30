@@ -2,33 +2,97 @@ name: Rust
 on: [push, pull_request]
 permissions:
   contents: read
+
+concurrency:
+  group: rust-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
 jobs:
-  check:
-    runs-on: macos-latest
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test NI source inspector
-        run: |
-          python3 -B -m unittest discover -s crates/mixless-controllers/research/ni -p 'test_*.py'
+        run: python3 -B -m unittest discover -s crates/mixless-controllers/research/ni -p 'test_*.py'
       - name: Test AutoMix evaluation observer
         run: python3 -B -m unittest discover -s scripts/automix_eval -p 'test_*.py'
-      - name: Install stable Rust
+
+  # Keep the native inference and desktop tests on Apple Silicon. Try the
+  # other macOS image on a rerun in case one runner pool is saturated.
+  workspace:
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - &rust
+        name: Install stable Rust
         run: rustup update stable && rustup default stable
-      - name: Install WebAssembly C toolchain
-        run: |
-          brew install llvm lld
-          "$(brew --prefix llvm)/bin/clang" --print-targets
-          "$(brew --prefix lld)/bin/wasm-ld" --version
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: ImageOS
+          cache-bin: false
       - name: Test workspace crates
         run: cargo test --locked --workspace --exclude mixless-desktop
-      - name: Test AutoMix rendered audio measurements
-        run: cargo test --locked -p mixless-analyze --example perceptual-bench
+
+  desktop:
+    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - *rust
+      - *cache
       - name: Test desktop and updater
         run: cargo test --locked -p mixless-desktop
+
+  perceptual:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *rust
+      - *cache
+      - name: Test AutoMix rendered audio measurements
+        run: cargo test --locked -p mixless-analyze --example perceptual-bench
+
+  controllers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CLANG: /usr/bin/clang-18
+      WASM_LD: /usr/bin/wasm-ld-18
+    steps:
+      - *checkout
+      - *rust
+      - *cache
+      - name: Install audio, HID and WebAssembly build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config clang-18 lld-18
+          "$CLANG" --print-targets
+          "$WASM_LD" --version
       - name: Test controller development tools
         run: cargo test --locked -p mixless-controllers --features tools
       - name: Compile and replay independent HID example
-        run: |
-          CLANG="$(brew --prefix llvm)/bin/clang" \
-          WASM_LD="$(brew --prefix lld)/bin/wasm-ld" \
-          python3 crates/mixless-controllers/sdk/verify-example.py
+        run: python3 -B crates/mixless-controllers/sdk/verify-example.py
+
+  # Preserve the existing required check even when a runner never starts.
+  check:
+    needs: [python, workspace, desktop, perceptual, controllers]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all test jobs to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
